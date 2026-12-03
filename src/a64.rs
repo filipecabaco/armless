@@ -697,7 +697,19 @@ impl<H: Host> Cpu<H> {
                         let page = (pa >> 12) as u32;
                         self.jit
                             .invalidate_page_by(page as usize, crate::jit::Inval::IcLocal);
-                        self.machine.invalidate_code(page, self.index);
+                        // The other CPUs are told only of a page one of them holds code from
+                        // (`code_pages`, as a device's DMA is): a guest's own JIT invalidates far
+                        // more pages than armless ever ran (Bun's JavaScriptCore: two million in
+                        // one command), and each entry costs every CPU, past CODE_RING all its code.
+                        // The flag is cleared as every CPU drops the page; decoding it again sets it.
+                        let held = self
+                            .machine
+                            .code_pages
+                            .get(page as usize)
+                            .is_none_or(|f| f.swap(0, std::sync::atomic::Ordering::Relaxed) != 0);
+                        if held {
+                            self.machine.invalidate_code(page, self.index);
+                        }
                         // The block running may be this page's: an ISB after must leave it
                         self.set_irq_dirty();
                     }

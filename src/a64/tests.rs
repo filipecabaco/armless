@@ -252,3 +252,31 @@ fn a_store_exclusive_to_where_its_load_was_succeeds_and_an_unaligned_one_never_s
     assert!(c.execute(STXR_X0).is_err());
     assert_eq!(c.read(0x1008, 8, false).unwrap(), 0x1234);
 }
+
+/// With several CPUs, an IC IVAU tells the others of a page one of them holds code from
+/// (`Machine::code_pages`), once, and of none other: a guest's own JIT invalidates far more pages
+/// than any CPU ran, and each entry would cost every CPU.
+#[test]
+fn ic_ivau_tells_the_other_cpus_only_of_pages_they_hold_code_from() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let m = std::sync::Arc::new(crate::smp::Machine::new(1 << 20, 2));
+    let mut c = Cpu::new_smp(m.clone(), 0, NoDevices); // EL1, the MMU off: VA = PA
+    let gen = || m.code_inval.lock().gen;
+    let before = gen();
+
+    // No CPU holds code from page 1: nothing to tell
+    c.x[5] = 0x1000;
+    assert_eq!(run(&mut c, msr(sr::IC_IVAU)), Ok(()));
+    assert_eq!(gen(), before, "a page no CPU holds code from was broadcast");
+
+    // Some CPU holds code from page 2: the others are told, and it holds none since
+    m.code_pages[2].store(1, Relaxed);
+    c.x[5] = 0x2040;
+    assert_eq!(run(&mut c, msr(sr::IC_IVAU)), Ok(()));
+    assert_eq!(gen(), before + 1);
+    assert_eq!(m.code_inval.lock().ring[before as usize % crate::smp::CODE_RING], 2);
+    assert_eq!(m.code_pages[2].load(Relaxed), 0);
+    // Again, with no CPU having decoded it since: nothing more
+    assert_eq!(run(&mut c, msr(sr::IC_IVAU)), Ok(()));
+    assert_eq!(gen(), before + 1);
+}
