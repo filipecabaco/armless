@@ -1362,7 +1362,7 @@ impl<H: Host> Cpu<H> {
             slot = self.jit.pre.alloc(page);
             self.jit.code_page[page] |= 2;
             // Stores to the page, here or by a device, must drop what was decoded from it.
-            self.machine.code_pages[page].store(1, Ordering::Relaxed);
+            self.machine.hold_code(page);
             for f in self.fast.iter_mut() {
                 f.forget_write_page(base);
             }

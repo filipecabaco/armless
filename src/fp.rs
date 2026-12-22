@@ -1165,6 +1165,17 @@ pub fn f16_to_f64(st: &mut Fpst, h: u16, ahp: bool) -> f64 {
     }
 }
 
+/// f32 -> half precision, by way of f64 (exact, after FZ flushed a subnormal input).
+pub fn f32_to_f16(st: &mut Fpst, a: f32, ahp: bool) -> u16 {
+    if ahp && a.is_nan() {
+        // The alternative format has no NaN: a zero of the NaN's own sign, whatever DN says
+        st.flag(IOC);
+        return ((a.to_bits() >> 31) as u16) << 15;
+    }
+    let w = f32_to_f64(st, a);
+    f64_to_f16(st, w, ahp)
+}
+
 /// f64 -> IEEE half precision with the FPCR rounding mode.
 pub fn f64_to_f16(st: &mut Fpst, a: f64, ahp: bool) -> u16 {
     // FZ flushes a subnormal double (FPUnpack), as for any other conversion

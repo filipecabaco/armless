@@ -213,8 +213,17 @@ impl Process {
                 return v(-EINVAL);
             }
         }
+        // An address first: what can fail with the frames made is only the mapping of them
+        let at = match fixed {
+            Some(at) => at,
+            None => match self.p.mm.borrow_mut().alloc(len) {
+                Some(at) => at,
+                None => return v(-ENOMEM),
+            },
+        };
         let mut frames = s.frames.clone();
-        if frames.is_empty() {
+        let first = frames.is_empty();
+        if first {
             let mut f = self.frames.borrow_mut();
             for _ in 0..len / PAGE {
                 match f.alloc() {
@@ -228,13 +237,6 @@ impl Process {
                 }
             }
         }
-        let at = match fixed {
-            Some(at) => at,
-            None => match self.p.mm.borrow_mut().alloc(len) {
-                Some(at) => at,
-                None => return v(-ENOMEM),
-            },
-        };
         let prot = if flags & SHM_RDONLY != 0 { PROT_READ } else { PROT_READ | PROT_WRITE };
         self.map_area(at, at + len, prot, true, None);
         let mapped = {
@@ -243,6 +245,11 @@ impl Process {
         };
         if !mapped {
             let _ = self.sys_munmap(at, len);
+            if first {
+                // The segment never had them
+                let mut f = self.frames.borrow_mut();
+                frames.into_iter().for_each(|pa| f.decref(pa));
+            }
             return v(-ENOMEM);
         }
         let (now, pid) = (self.now_secs(), self.p.pid);

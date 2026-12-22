@@ -746,6 +746,9 @@ impl<H: Host> Cpu<H> {
         // flush_all may have removed the page info
         let page_pa = page_key >> 2;
         let mut page = [0u8; 0x1000];
+        if self.mem.holds(page_pa, 0x1000) {
+            self.machine.hold_code((page_pa >> 12) as usize);
+        }
         if !self.mem.read(page_pa, &mut page) {
             self.jit.free.push(slot);
             return Compile::Declined;
@@ -775,7 +778,6 @@ impl<H: Host> Cpu<H> {
             }
         }
         self.jit.code_page[page] |= 1;
-        self.machine.code_pages[page].store(1, std::sync::atomic::Ordering::Relaxed);
         let keys = self.jit.page_keys.entry(page as u32).or_default();
         if !keys.contains(&page_key) {
             keys.push(page_key);

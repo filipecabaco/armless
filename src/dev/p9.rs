@@ -66,6 +66,27 @@ struct Parked {
     blobs: Vec<String>,
 }
 
+/// A write that failed: with what, where in the file, and what the budget had used then
+struct Refused {
+    errno: u32,
+    at: u64,
+    used: i64,
+}
+
+/// A write that may have more to come: where in the file it started and from where in the
+/// guest's memory, and where in the file its last piece ended
+struct Unfinished {
+    start: u64,
+    at: u64,
+    end: u64,
+}
+
+/// The files `P9::unfinished` keeps at most
+const UNFINISHED_MAX: usize = 64;
+const PAGE: u64 = 4096;
+/// What precedes a Twrite's data: size, type, tag, fid, offset, count
+const WRITE_HEADER: u32 = 4 + 1 + 2 + 4 + 8 + 4;
+
 pub struct P9 {
     tag: Vec<u8>,
     pub fs: Fs,
@@ -77,9 +98,15 @@ pub struct P9 {
     /// A restored tree may hold files that nothing here names or has open (`load`): they are
     /// freed at the guest's first request.
     collect: bool,
-    /// Files whose last write found no room, with what the write budget had used then: the next
-    /// write to one is refused too, unless room was made meanwhile (`write`).
-    full: HashMap<Ino, i64>,
+    /// Files with a write that failed: one from the start of it again is refused too, unless it
+    /// was for want of room and some was made meanwhile (`write`).
+    full: HashMap<Ino, Refused>,
+    /// Where the data of the request being answered is in the guest's memory, if that is in a
+    /// buffer of its own (Linux's zero-copy requests: the user's pages)
+    data_at: Option<u64>,
+    /// Files whose last write was of data up to the end of a page: the client may send the rest
+    /// of the same write next (`goes_on`). Kept while there is a budget.
+    unfinished: HashMap<Ino, Unfinished>,
 }
 
 /// Request reader.
@@ -126,6 +153,8 @@ impl P9 {
             requested: HashSet::new(),
             collect: false,
             full: HashMap::new(),
+            data_at: None,
+            unfinished: HashMap::new(),
         }
     }
 
@@ -144,24 +173,63 @@ impl P9 {
         }
         self.parked.clear();
         self.full.clear();
+        self.unfinished.clear();
     }
 
-    /// A Twrite's data into the file. Refused for want of room, it takes the file's next write
-    /// with it: Linux sends one large write as several Twrites, and when a later one of them
-    /// fails it counts the earlier ones as progress and sends the whole again. Those rewrite what
-    /// is there, which takes no room, so it would fail at the same place and be retried for ever
-    /// (6.18's netfs, under cache=loose and cache=none alike). An error on the first Twrite of
-    /// the retry is what ends it.
+    /// A Twrite's data into the file. One refused takes the file's next write with it, if that
+    /// is from before the place and no farther than one large write (`msize`) starts: Linux sends
+    /// that as several Twrites, and when a later one of them fails it counts the earlier ones as
+    /// progress and sends the whole again. Those rewrite what is there, so it would fail at the
+    /// same place and be retried for ever (6.18's netfs, under cache=loose and cache=none alike).
+    /// An error on the first Twrite of the retry is what ends it.
+    ///
+    /// And one that finds no room in the middle of a large write (`goes_on`) is taken all the
+    /// same, a little past the budget, to refuse the next that begins one: 6.18's retry of an
+    /// unbuffered write (`netfs_unbuffered_write`) drops the request once too often, and the
+    /// guest's kernel oopses, whatever the retry is answered.
     fn write(&mut self, ino: Ino, offset: u64, data: &[u8], now: u64) -> Res<usize> {
-        let used = self.fs.write_budget().map_or(0, |b| b.used());
-        if self.full.remove(&ino).is_some_and(|then| used >= then) {
-            return Err(fs::ENOSPC.into());
+        let budget = self.fs.write_budget().map(|b| b.used());
+        let used = budget.unwrap_or(0);
+        let retried = self.full.get(&ino).is_some_and(|r| {
+            offset < r.at && r.at - offset <= self.msize as u64
+        });
+        if retried {
+            let r = self.full.remove(&ino).unwrap();
+            if r.errno != fs::ENOSPC || used >= r.used {
+                return Err(r.errno.into());
+            }
         }
-        let written = self.fs.write(ino, offset, data, now);
-        if written == Err(Fail::Errno(fs::ENOSPC)) {
-            self.full.insert(ino, used);
+        let goes_on = budget.is_some() && self.goes_on(ino, offset, data.len());
+        let mut written = self.fs.write(ino, offset, data, now);
+        if goes_on && written == Err(Fail::Errno(fs::ENOSPC)) {
+            let more = 2 * self.msize as u64;
+            written = self.fs.write_past_budget(more, |fs| fs.write(ino, offset, data, now));
+        }
+        if let Err(Fail::Errno(errno)) = written {
+            self.full.insert(ino, Refused { errno, at: offset, used });
         }
         written
+    }
+
+    /// Whether a Twrite (of data at `data_at`) may be one more piece of the write the file's last
+    /// one was part of; and notes this one, for the next. Linux sends an unbuffered write in
+    /// pieces of the user's pages: each but the last ends at the end of a page, and each but the
+    /// first starts at the start of one. Where all are whole pages, a new write is one from the
+    /// same buffer again, and `msize - 24` bytes after the start of a write begins another
+    /// request, whose failure alone is not retried.
+    fn goes_on(&mut self, ino: Ino, offset: u64, len: usize) -> bool {
+        let last = self.unfinished.remove(&ino).filter(|l| l.end == offset);
+        let page = |at: u64| at.is_multiple_of(PAGE);
+        let last = last.filter(|l| self.data_at.is_none_or(|at| page(at) && at != l.at));
+        if let Some(at) = self.data_at.filter(|at| page(at + len as u64)) {
+            if self.unfinished.len() >= UNFINISHED_MAX {
+                self.unfinished.clear();
+            }
+            let (start, at) = last.as_ref().map_or((offset, at), |l| (l.start, l.at));
+            let end = offset.saturating_add(len as u64);
+            self.unfinished.insert(ino, Unfinished { start, at, end });
+        }
+        last.is_some_and(|l| !(offset - l.start).is_multiple_of(self.msize as u64 - 24))
     }
 
     pub fn notify(&mut self, io: &Io, t: &mut Transport, q: usize) {
@@ -200,6 +268,7 @@ impl P9 {
                 t.complete(io, 0, p.chain.head, n as u32);
             }
         }
+        self.data_at = chain.data_after(WRITE_HEADER);
         match self.handle(io, &request) {
             Ok(response) => {
                 let n = chain.write_all(io, &response);
@@ -779,6 +848,7 @@ mod tests {
     #[test]
     fn a_write_retried_after_no_room_is_refused_from_its_start() {
         let mut p = P9::new("t", Fs::from_json(br#"{"version":3,"fsroot":[]}"#).unwrap());
+        p.msize = 128 * 1024 + 24;
         p.fs.set_write_limit(Some(3 * 4096 + 1000));
         let f = p.fs.create(fs::ROOT, b"f", fs::S_IFREG | 0o644, 0, 0, 0).unwrap();
         let page = [7u8; 4096];
@@ -796,6 +866,83 @@ mod tests {
         assert_eq!(put(&mut p, 3), full);
         p.fs.truncate(f, 4096).unwrap();
         assert_eq!(put(&mut p, 0), Ok(4096));
+    }
+
+    #[test]
+    fn any_failed_write_is_refused_from_its_start_and_no_other_is() {
+        let mut p = P9::new("t", Fs::from_json(br#"{"version":3,"fsroot":[]}"#).unwrap());
+        p.msize = 128 * 1024 + 24;
+        p.fs.set_write_limit(Some(3 * 4096 + 1000));
+        let f = p.fs.create(fs::ROOT, b"f", fs::S_IFREG | 0o644, 0, 0, 0).unwrap();
+        let page = [7u8; 4096];
+        let full = Err(Fail::Errno(fs::ENOSPC));
+        for k in 0..3 {
+            assert_eq!(p.write(f, k * 4096, &page, 0), Ok(4096));
+        }
+        assert_eq!(p.write(f, 3 * 4096, &page, 0), full);
+        // Another request of the same write, sent before the failure was answered
+        assert_eq!(p.write(f, 4 * 4096, &page, 0), full);
+        assert_eq!(p.write(f, 0, &page, 0), full);
+        assert_eq!(p.write(f, 0, &page, 0), Ok(4096));
+
+        // At the largest size of a file
+        let mut p = P9::new("t", Fs::from_json(br#"{"version":3,"fsroot":[]}"#).unwrap());
+        let g = p.fs.create(fs::ROOT, b"g", fs::S_IFREG | 0o644, 0, 0, 0).unwrap();
+        let max = 1u64 << 31;
+        assert_eq!(p.write(g, max - 8, &[1; 8], 0), Ok(8));
+        assert_eq!(p.write(g, max - 4, &[1; 8], 0), Err(Fail::Errno(fs::EFBIG)));
+        assert_eq!(p.write(g, 0, &[1; 8], 0), Ok(8), "nowhere near what failed");
+        assert_eq!(p.write(g, max - 8, &[1; 4], 0), Err(Fail::Errno(fs::EFBIG)));
+        assert_eq!(p.write(g, max - 8, &[1; 4], 0), Ok(4));
+    }
+
+    #[test]
+    fn no_room_is_said_at_the_start_of_a_write_and_not_in_the_middle() {
+        let new = || {
+            let mut p = P9::new("t", Fs::from_json(br#"{"version":3,"fsroot":[]}"#).unwrap());
+            p.msize = 128 * 1024 + 24;
+            p.fs.set_write_limit(Some(10 * 4096 + 1000));
+            let f = p.fs.create(fs::ROOT, b"f", fs::S_IFREG | 0o644, 0, 0, 0).unwrap();
+            (p, f)
+        };
+        let put = |p: &mut P9, f: Ino, offset: u64, at: Option<u64>, len: usize| {
+            p.data_at = at;
+            p.write(f, offset, &vec![7; len], 0)
+        };
+        let full = || Err(Fail::Errno(fs::ENOSPC));
+        // Three pages at a time, from the same three: refused at the start of the fifth write
+        let (mut p, f) = new();
+        for k in 0..12 {
+            assert_eq!(put(&mut p, f, k * 4096, Some((k % 3) << 12), 4096), Ok(4096), "{k}");
+        }
+        assert_eq!(put(&mut p, f, 12 * 4096, Some(0), 4096), full());
+        // One write of more than a request holds: at the start of the second request
+        let (mut p, f) = new();
+        for k in 0..32 {
+            assert_eq!(put(&mut p, f, k << 12, Some(k << 12), 4096), Ok(4096), "{k}");
+        }
+        assert_eq!(put(&mut p, f, 32 << 12, Some(32 << 12), 4096), full());
+        // 5000 bytes from the middle of a page: two pieces
+        let (mut p, f) = new();
+        for k in 0..9 {
+            assert_eq!(put(&mut p, f, k * 5000, Some(0x100), 3840), if k < 8 { Ok(3840) } else { full() });
+            if k < 8 {
+                assert_eq!(put(&mut p, f, k * 5000 + 3840, None, 1160), Ok(1160), "{k}");
+            }
+        }
+        // And no farther past the limit than that, however it is asked
+        let (mut p, f) = new();
+        let mut held = 0;
+        for k in 0..400 {
+            let g = p.fs.create(fs::ROOT, format!("{k}").as_bytes(), fs::S_IFREG, 0, 0, 0);
+            for i in 0..31 {
+                let Ok(g) = g else { break };
+                let _ = put(&mut p, g, i << 12, Some(i << 12), 4096);
+            }
+            p.fs.truncate(f, 0).unwrap();
+            held = held.max(p.fs.write_budget().unwrap().used());
+        }
+        assert!(held <= 10 * 4096 + 1000 + 2 * p.msize as i64, "{held}");
     }
 
     #[test]

@@ -86,6 +86,9 @@ impl<H: Host> Cpu<H> {
         if bit(insn, 24) {
             // 0x0F / 0x1F groups: modified immediate, shift by immediate, indexed
             if bit(insn, 10) {
+                if bit(insn, 23) {
+                    return Err(Event::undefined());
+                }
                 if field(insn, 19, 4) == 0 {
                     if scalar {
                         return Err(Event::undefined());
@@ -962,9 +965,7 @@ impl<H: Host> Cpu<H> {
                     } else if sz {
                         fp::f64_to_f32(st, f64::from_bits(x)).to_bits() as u64
                     } else {
-                        let f = f32::from_bits(x as u32);
-                        let w = fp::f32_to_f64(st, f);
-                        fp::f64_to_f16(st, w, ahp) as u64
+                        fp::f32_to_f16(st, f32::from_bits(x as u32), ahp) as u64
                     };
                     set_elem(&mut r, base + i, nsize, v);
                 }

@@ -2030,7 +2030,12 @@ impl Process {
                     done += 1;
                 },
                 Err(r) if done == 0 => return r,
-                Err(_) => break,
+                Err(_) => {
+                    // (What this one needs, the call that has it first waits for: the others
+                    // would go twice)
+                    self.need.borrow_mut().clear();
+                    break;
+                },
             }
         }
         Ret::Val(done as i64)

@@ -354,14 +354,14 @@
       this.held = true;
     }
     accept() {
-      if (this.decided && !this.held) return;
+      if (this.state === "closed" || (this.decided && !this.held)) return;
       this.decided = true;
       this.held = false;
       this.state = "open";
       this.vm._call("armless_tcp_accept", this.id);
     }
     refuse() {
-      if (this.decided && !this.held) return;
+      if (this.state === "closed" || (this.decided && !this.held)) return;
       this.decided = true;
       this.held = false;
       this.state = "closed";
@@ -1531,6 +1531,7 @@
         const was_partial = this._partial;
         try {
           await this._restore(src);
+          this._drop_connections();
           this._seed();
           this.user = false;
           this._user_idle = false;
@@ -1564,8 +1565,14 @@
         this.exports.armless_smp_stop();
       }
       this._end_workers();
-      // The guest's connections end with it: what holds something for one (a WebSocket, a GPU
-      // device) lets it go
+      this._drop_connections();
+    }
+
+    /**
+     * The machine's connections are gone (it is, or a restore replaced it): what holds something
+     * for one (a WebSocket, a GPU device) lets it go, and nothing late reaches a new one of its id.
+     */
+    _drop_connections() {
       for (const conn of [...this._conns.values()]) {
         if (conn.state === "closed") continue;
         conn.state = "closed";
@@ -1573,6 +1580,7 @@
       }
       this._conns.clear();
       for (const w of this._web?.values() || []) {
+        w.dropped = true;
         w.abort?.abort();
         if (w.socket && w.socket.readyState <= 1) w.socket.close();
       }
@@ -1731,7 +1739,7 @@
             break;
           }
           w.socket.send(port ? new TextDecoder().decode(data) : data.slice());
-          (w.sent ??= this._consume_when_sent(w.socket, id))(n);
+          (w.sent ??= this._consume_when_sent(w.socket, id, () => !w.dropped))(n);
           break;
         }
         case 12: {

@@ -130,7 +130,8 @@ impl<H: Host> Cpu<H> {
             0b100 => self.logical_imm(insn),
             0b101 => self.move_wide(insn),
             0b110 => self.bitfield_imm(insn),
-            _ => self.extr(insn),
+            0b111 => self.extr(insn),
+            _ => Err(Event::undefined()), // FEAT_MTE's ADDG and SUBG, FEAT_CSSC's SMAX and others
         }
     }
 
@@ -702,17 +703,22 @@ impl<H: Host> Cpu<H> {
                     // A VA that doesn't translate faults, for the guest to map the page (or its
                     // access flag) and make the invalidation again. As any cache maintenance by
                     // VA, the abort says CM and WnR.
-                    let pa = self
-                        .translate(self.xr(rt), crate::mmu::Access::Read, false)
-                        .map_err(|e| match e {
-                            Event::Sync { ec, iss, far, ret_next } => Event::Sync {
-                                ec,
-                                iss: iss | 1 << 8 | 1 << 6,
-                                far,
-                                ret_next,
+                    // One that does but isn't EL0's to read (code may be execute-only) doesn't.
+                    let (va, acc) = (self.xr(rt), crate::mmu::Access::Read);
+                    let pa = match self.translate(va, acc, false) {
+                        Err(Event::Sync { ec, iss, far, ret_next }) => match self.walk(va, acc) {
+                            Ok(w) => w.pa,
+                            Err(_) => {
+                                return Err(Event::Sync {
+                                    ec,
+                                    iss: iss | 1 << 8 | 1 << 6,
+                                    far,
+                                    ret_next,
+                                })
                             },
-                            e => e,
-                        })?;
+                        },
+                        pa => pa?,
+                    };
                     let page = (pa >> 12) as u32;
                     self.jit
                         .invalidate_page_by(page as usize, crate::jit::Inval::IcLocal);
@@ -1025,6 +1031,15 @@ impl<H: Host> Cpu<H> {
         }
     }
 
+    /// Before an LSE atomic that is a load-acquire (`acquire`), with several CPUs: a full fence, as
+    /// before LDAR, for what it reads not to be from before an earlier store-release. The host's
+    /// own atomics order it only with stores that are atomic there, which a guest's STLR is not.
+    fn fence_acquiring_atomic(&self, acquire: bool) {
+        if acquire && self.machine.ncpus > 1 {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// LDADD, LDCLR, LDEOR, LDSET, LD{S,U}{MAX,MIN} and SWP (LSE), with their acquire and
     /// release forms; ST<op> is LD<op> with XZR as the destination.
     fn atomic_memop(&mut self, insn: u32) -> Res<()> {
@@ -1041,6 +1056,7 @@ impl<H: Host> Cpu<H> {
         let v = self.xr(rs) & mask;
         let addr = self.xs(field(insn, 5, 5));
         let s = |x: u64| sext(x, bits);
+        self.fence_acquiring_atomic(bit(insn, 23));
         let old = self.atomic_rmw(addr, bytes, |old| {
             Some(match (o3, opc) {
                 (true, _) => v,
@@ -1066,6 +1082,7 @@ impl<H: Host> Cpu<H> {
         let mask = crate::bits::ones(bytes * 8);
         let (cmp, new) = (self.xr(rs) & mask, self.xr(rt) & mask);
         let addr = self.xs(field(insn, 5, 5));
+        self.fence_acquiring_atomic(bit(insn, 22));
         let old = self.atomic_rmw(addr, bytes, |old| (old == cmp).then_some(new))?;
         self.wr(rs, old);
         Ok(())
@@ -1080,6 +1097,7 @@ impl<H: Host> Cpu<H> {
             return Err(Event::undefined());
         }
         let addr = self.xs(field(insn, 5, 5));
+        self.fence_acquiring_atomic(bit(insn, 22));
         if !wide {
             // Two words: one 64-bit compare-and-swap, the first register at the lower address.
             let pair = |r: u32, cpu: &Self| (cpu.xr(r) as u32 as u64) | (cpu.xr(r + 1) << 32);

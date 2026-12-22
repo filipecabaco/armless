@@ -178,6 +178,35 @@ fn ic_ivau_of_an_address_that_does_not_translate_faults() {
     assert_eq!(c.pc, CODE + 4);
 }
 
+/// Whether IC IVAU of an address EL0 may not read faults is the implementation's to choose, and
+/// the ones Linux and its programs know do not: code may be execute-only.
+#[test]
+fn ic_ivau_of_a_page_el0_may_not_read_does_not_fault() {
+    const IC_IVAU_X0: u32 = 0xd50b_7520;
+    const EL0: u64 = 1 << 6;
+    let m = Arc::new(Machine::new(16 << 20, 2));
+    let mut c = C::new_smp(m.clone(), 0, TestHost::default());
+    program(&m, CODE, &[IC_IVAU_X0]);
+    identity(&mut c, TCR);
+    // The first GiB EL0's to run, and at the second GiB again, for EL0 to execute but not to read
+    put(&c, TABLE, 1 | AF | EL0);
+    put(&c, TABLE + 8, 1 | AF);
+    c.tlb_flush();
+    c.sys.sctlr |= 1 << 26; // UCI
+    c.sys.vbar = 0x8000;
+    for va in [0x4000_0000 + CODE, CODE] {
+        c.el = 0;
+        c.pc = CODE;
+        c.x[0] = va;
+        let held = &m.code_pages[(CODE >> 12) as usize];
+        held.store(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(c.step().is_ok());
+        assert_eq!((c.pc, c.el, c.sys.esr), (CODE + 4, 0, 0), "{va:#x}");
+        // and the invalidation was made
+        assert_eq!(held.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+}
+
 // ------------------------------------------------------------- between CPUs
 
 fn enable(c: &mut C, jit: bool) {
@@ -271,6 +300,24 @@ fn a_load_acquire_is_not_reordered_with_an_earlier_store_release() {
     }
 }
 
+/// The same with atomics that acquire: the store-release is before what they read, too.
+#[test]
+fn an_acquiring_atomic_is_not_reordered_with_an_earlier_store_release() {
+    // CASA's compare value is w5: what an earlier round read, mostly not what is there
+    #[rustfmt::skip]
+    let atomics = [
+        ("ldaddal wzr, w5, [x1]", 0xb8ff_0025),
+        ("ldadda wzr, w5, [x1]", 0xb8bf_0025),
+        ("casal w5, wzr, [x1]", 0x88e5_fc3f),
+        ("casa w5, wzr, [x1]", 0x88e5_7c3f),
+    ];
+    for jit in [false, true] {
+        for (name, insn) in atomics {
+            assert_eq!(both_miss(insn, jit), 0, "stlr; {name}, jit={jit}");
+        }
+    }
+}
+
 /// CPU 0 counts in the high half of 16 bytes with `pair`, a loop of `x11` rounds that leaves the
 /// low half as it found it, while CPU 1 counts in the low half with LDADD: no count may be lost.
 fn pairs_and_adds(pair: &[u32]) {
@@ -341,4 +388,58 @@ fn the_16_byte_compare_and_swap_returns_what_was_there() {
     assert_eq!(ram.load(16, 8), 1);
     assert_eq!(ram.cmpxchg128(8, 0, 1), None, "unaligned");
     assert_eq!(ram.cmpxchg128(4096, 0, 1), None, "past RAM");
+}
+
+/// CPU 1 patches an instruction (a NOP and a branch over the next two, by turns: what may be
+/// patched while it runs) and invalidates it, as CPU 0 decodes its page anew. Once both are done,
+/// CPU 0 runs what was written.
+#[test]
+fn an_instruction_patched_as_another_cpu_decodes_it_is_not_missed() {
+    const ROUNDS: u64 = 200_000;
+    const PATCHED: u64 = 0x5000;
+    const NOP: u32 = 0xd503_201f;
+    const B_12: u32 = 0x1400_0003;
+    const STALE: u64 = 0x20_0000;
+    // The two meet: ldaddal x6, x10, [x7]; ldr x10, [x7]; cmp x10, x9; b.lt .-8; add x9, x9, #2
+    const MEET: [u32; 5] = [0xf8e6_00ea, 0xf940_00ea, 0xeb09_015f, 0x54ff_ffcb, 0x9100_0929];
+    const BLR_X0: u32 = 0xd63f_0000;
+    const IC_IVAU_X0: u32 = 0xd50b_7520;
+    const DSB_ISH: u32 = 0xd503_3b9f;
+    const ISB: u32 = 0xd503_3fdf;
+    let mut reader = vec![IC_IVAU_X0, DSB_ISH, ISB];
+    reader.extend(MEET);
+    reader.push(BLR_X0);
+    reader.extend(MEET);
+    reader.extend([ISB, BLR_X0]);
+    // cmp x5, x12; cinc x13, x13, ne; eor x12, x12, #3; subs x11, x11, #1; b.ne reader;
+    // str x13, [x2]; hlt #1
+    reader.extend([
+        0xeb0c_00bf, 0x9a8d_05ad, 0xd240_058c, 0xf100_056b, 0x54ff_fd81, 0xf900_004d, 0xd440_0020,
+    ]);
+    let mut writer = MEET.to_vec();
+    // A little later each round: and x14, x11, #63; subs x14, x14, #1; b.pl .-4
+    writer.extend([0x9240_156e, 0xf100_05ce, 0x54ff_ffe5]);
+    // str w3, [x0]; dsb ish; ic ivau, x0; dsb ish; eor w3, w3, w4
+    writer.extend([0xb900_0003, DSB_ISH, IC_IVAU_X0, DSB_ISH, 0x4a04_0063]);
+    writer.extend(MEET);
+    // subs x11, x11, #1; b.ne writer; hlt #1
+    writer.extend([0xf100_056b, 0x54ff_fda1, 0xd440_0020]);
+    let m = Arc::new(Machine::new(16 << 20, 2));
+    program(&m, CODE, &reader);
+    program(&m, CODE + 0x1000, &writer);
+    // nop; mov x5, #1; ret; mov x5, #2; ret
+    program(&m, PATCHED, &[NOP, 0xd280_0025, 0xd65f_03c0, 0xd280_0045, 0xd65f_03c0]);
+    two_cpus(&m, false, |i, c| {
+        c.pc = CODE + 0x1000 * i as u64;
+        c.x[0] = PATCHED;
+        c.x[2] = STALE;
+        c.x[3] = B_12 as u64;
+        c.x[4] = (B_12 ^ NOP) as u64;
+        c.x[6] = 1;
+        c.x[7] = 0x21_0000;
+        c.x[9] = 2;
+        c.x[11] = ROUNDS;
+        c.x[12] = 2;
+    });
+    assert_eq!(m.mem.load(STALE, 8), 0, "ran the instruction before the patch");
 }

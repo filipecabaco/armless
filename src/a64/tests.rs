@@ -280,3 +280,56 @@ fn ic_ivau_tells_the_other_cpus_only_of_pages_they_hold_code_from() {
     assert_eq!(run(&mut c, msr(sr::IC_IVAU)), Ok(()));
     assert_eq!(gen(), before + 1);
 }
+
+/// Encodings next to allocated ones, which real CPUs without the features that have since taken
+/// some of them refuse: a program may probe for a feature by running it.
+#[test]
+fn unallocated_data_processing_is_undefined() {
+    let mut c = el0(0, 0);
+    c.sys.cpacr = 3 << 20;
+    for insn in [
+        0x91c0_0420, // SMAX x0, x1, #1 (FEAT_CSSC), beside EXTR
+        0x9180_0420, // ADDG x0, x1, #0, #1 (FEAT_MTE)
+        0x0fa0_1420, // SSRA's opcode, a shift by immediate with bit 23 set
+        0x5fc0_5420, // SHL's, scalar
+        0x0f80_e420, // MOVI's
+        0x3f03_1020, // FMADD s0, s1, s3, s4 with the S bit
+    ] {
+        undefined(&mut c, insn);
+        // and the decoded page has no leaf of its own for the first two
+        if insn >> 24 == 0x91 {
+            assert_eq!(crate::predecode::leaf_of(insn), crate::predecode::leaf_of(0));
+        }
+    }
+}
+
+/// Single to half precision, scalar and vector: a NaN becomes a zero of its sign in the
+/// alternative format, default NaNs or not, and FZ flushes a subnormal before the rounding.
+#[test]
+fn fcvt_single_to_half_keeps_a_nans_sign_and_flushes_subnormals() {
+    use crate::fp::{IDC, IOC, IXC, UFC};
+    const FCVT_H0_S1: u32 = 0x1e23_c020;
+    const FCVTN_V0_V1: u32 = 0x0e21_6820;
+    const AHP: u64 = 1 << 26;
+    const DN: u64 = 1 << 25;
+    const FZ: u64 = 1 << 24;
+    const TO_PLUS_INF: u64 = 1 << 22;
+    let mut c = el0(0, 0);
+    c.sys.cpacr = 3 << 20;
+    for (fpcr, single, half, flags) in [
+        (AHP | DN, 0xffd2_001du32, 0x8000u16, IOC),
+        (AHP, 0xffd2_001d, 0x8000, IOC),
+        (DN, 0xffd2_001d, 0x7e00, 0),
+        (FZ | TO_PLUS_INF, 0x007f_ffff, 0, IDC),
+        (TO_PLUS_INF, 0x007f_ffff, 1, UFC | IXC),
+    ] {
+        for insn in [FCVT_H0_S1, FCVTN_V0_V1] {
+            c.sys.fpcr = fpcr;
+            c.sys.fpsr = 0;
+            c.vreg[1] = single as u128;
+            assert!(c.execute(insn).is_ok());
+            let got = (c.vreg[0], c.sys.fpsr);
+            assert_eq!(got, (half as u128, flags), "{insn:#x} {fpcr:#x} {single:#x}");
+        }
+    }
+}

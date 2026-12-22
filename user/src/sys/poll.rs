@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::errno::{EBADF, EEXIST, EFAULT, EINVAL, ELOOP, ENOENT};
 use crate::files::{Desc, Kind, Watches, O_CLOEXEC, PIPE_BUF_MAX};
 use crate::host::Instant;
-use crate::{Process, Ret};
+use crate::{Process, Ret, RETRY_AT_DEADLINE};
 
 use super::Ready;
 
@@ -25,9 +25,18 @@ impl Process {
     }
 
     /// What description `id` is ready for, `depth` epoll instances down from the one asked
+    #[inline]
     fn ready_desc(&self, id: u32, seen: &mut Seen, depth: usize) -> Option<Ready> {
-        let d = self.files.descs.get(&id)?;
-        Some(match &d.kind {
+        Some(match &self.files.descs.get(&id)?.kind {
+            Kind::Epoll { watch } => (self.epoll_readable(id, watch, seen, depth), false, false),
+            kind => self.ready_kind(kind),
+        })
+    }
+
+    /// What a description of any kind but an epoll instance is ready for
+    #[inline]
+    fn ready_kind(&self, kind: &Kind) -> Ready {
+        match kind {
             Kind::Tty => (self.tty.readable(), true, self.tty.closed),
             Kind::PipeRead(p) => {
                 let p = self.files.pipes.get(p);
@@ -55,9 +64,8 @@ impl Process {
             ),
             Kind::TimerFd(t) => (t.readable(Instant::now()), false, false),
             Kind::Sock(id) => self.sock_ready(*id),
-            Kind::Epoll { watch } => (self.epoll_readable(id, watch, seen, depth), false, false),
             _ => (true, true, false),
-        })
+        }
     }
 
     /// Whether epoll instance `id` has something to report. (Its depth is bounded: epoll_ctl
@@ -235,7 +243,9 @@ impl Process {
                 count += 1;
             }
         }
-        if count > 0 || wait.is_some_and(|d| d.is_zero()) {
+        // At the deadline: no descriptor ready, the sets cleared
+        let over = self.resume_deadline.is_some_and(|d| d <= Instant::now());
+        if count > 0 || over || wait.is_some_and(|d| d.is_zero()) {
             for (at, set) in [
                 (rset, &ro),
                 (wset, &wo),
@@ -252,17 +262,9 @@ impl Process {
         let deadline = self
             .resume_deadline
             .or_else(|| wait.and_then(|d| Instant::now().checked_add(d)));
-        // At the deadline: no descriptor ready, the sets cleared
-        for at in [rset, wset, eset] {
-            if at != 0 && deadline.is_some_and(|d| d <= Instant::now()) {
-                for i in 0..words {
-                    self.put_u64(at.wrapping_add(8 * i), 0);
-                }
-            }
-        }
         Ret::Retry {
             deadline,
-            on_timeout: 0,
+            on_timeout: RETRY_AT_DEADLINE,
         }
     }
 
@@ -315,12 +317,16 @@ impl Process {
             } else {
                 got
             };
+            let armed = report != 0 && w.events & 0x3fff != 0;
             if take {
-                // What it is no longer ready for may be reported again once it is
+                // What it is no longer ready for may be reported again once it is; more input is
+                // no news once told (or if nobody asked), but is while there is no room to tell
                 w.last &= got;
-                w.epoch = epoch;
+                if !armed || ready.len() < max {
+                    w.epoch = epoch;
+                }
             }
-            if report == 0 || w.events & 0x3fff == 0 || ready.len() >= max {
+            if !armed || ready.len() >= max {
                 continue;
             }
             if take {
@@ -397,7 +403,15 @@ impl Process {
     pub(super) fn sys_epoll_pwait(&mut self, nr: u64, a: &[u64; 6]) -> Ret {
         let v = Ret::Val;
         let fd0 = a[0] as i32;
-        let ready = self.epoll_ready(fd0, a[2] as usize, true);
+        if a[2] as i32 <= 0 {
+            return v(-EINVAL);
+        }
+        match self.files.get(fd0).map(|d| &d.kind) {
+            None => return v(-EBADF),
+            Some(Kind::Epoll { .. }) => {},
+            Some(_) => return v(-EINVAL),
+        }
+        let ready = self.epoll_ready(fd0, a[2] as i32 as usize, true);
         if !ready.is_empty() {
             let n = ready.len();
             for (i, &(ev, data)) in ready[..n].iter().enumerate() {

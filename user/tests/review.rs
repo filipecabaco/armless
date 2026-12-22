@@ -12,7 +12,7 @@ use prog::{ok, run, start, Prog, BASE, CODE, D, DATA, I, W, X};
 
 type Machine = Vm<armless::platform::NativePlatform>;
 
-const EPERM_EAGAIN: i64 = -11;
+const EAGAIN: i64 = -11;
 const ENOENT: i64 = -2;
 const EFAULT: i64 = -14;
 const EEXIST: i64 = -17;
@@ -34,9 +34,14 @@ const MAP2: u64 = 0x2000_0000;
 
 /// A machine with an empty filesystem
 fn machine() -> Machine {
+    machine_of(1, br#"{"version":3,"fsroot":[]}"#)
+}
+
+/// A machine of `cpus` CPUs with the filesystem `tree`
+fn machine_of(cpus: usize, tree: &[u8]) -> Machine {
     let config = Config {
         memory_size: 128 << 20,
-        cpus: 1,
+        cpus,
         devices: armless::dev::DeviceConfig {
             console: false,
             net: true,
@@ -45,7 +50,7 @@ fn machine() -> Machine {
         },
     };
     let vm = armless::runner::new_vm(config).unwrap().0;
-    vm.board.load_filesystem(br#"{"version":3,"fsroot":[]}"#).unwrap();
+    vm.board.load_filesystem(tree).unwrap();
     vm
 }
 
@@ -294,7 +299,7 @@ fn numbers_that_overflow_are_refused() {
     p.sys(19, &[I(0), I(0x800)]).expect(4);
     p.sys(64, &[I(4), D(0x108), I(8)]).expect(EINVAL);
     p.sys(64, &[I(4), D(0x110), I(8)]).expect(8);
-    p.sys(64, &[I(4), D(0x118), I(8)]).expect(EPERM_EAGAIN);
+    p.sys(64, &[I(4), D(0x118), I(8)]).expect(EAGAIN);
     // utimensat's times at the end of memory
     p.sys(88, &[I(AT_FDCWD), D(0x140), I(u64::MAX - 3), I(0)]).expect(EFAULT);
     // epoll_wait's events at the end of memory, with two to give
@@ -447,4 +452,304 @@ fn a_restored_program_still_reads_a_file_it_unlinked() {
     let (out, status) = run(&mut proc, &mut vm);
     ok(&status);
     assert_eq!(out, b"AAAA");
+}
+
+/// Maps a file of the code `mov w0, #42; ret` at MAP with the protection `prot`, untouched, and
+/// makes `ic ivau` on it
+fn invalidate_untouched(prot: u64) -> Prog {
+    let mut p = Prog::default();
+    p.put(0x140, &[0x5280_0540u32, 0xd65f_03c0].map(u32::to_le_bytes).concat());
+    open(&mut p, 0x180, "/code", 3);
+    p.sys(64, &[I(3), D(0x140), I(8)]).expect(8);
+    p.sys(222, &[I(MAP), I(4096), I(prot), I(SHARED_FIXED), I(3), I(0)]).expect_wide(MAP);
+    p.li(9, MAP);
+    p.code.push(0xd50b_7529); // ic ivau, x9
+    p.code.extend([0xd503_3b9f, 0xd503_3fdf]); // dsb ish; isb
+    p
+}
+
+/// Runs `p` on several CPUs for at most this long
+fn on_two(p: Prog) -> Option<Status> {
+    let mut vm = machine_of(2, br#"{"version":3,"fsroot":[]}"#);
+    let mut proc = start(&mut vm, p);
+    let begun = std::time::Instant::now();
+    while begun.elapsed() < Duration::from_secs(5) {
+        match proc.run_on(&mut vm.cpus, Duration::from_millis(20)) {
+            Status::Running | Status::Idle(_) => {},
+            s => return Some(s),
+        }
+    }
+    None
+}
+
+#[test]
+fn code_is_invalidated_on_a_page_not_yet_touched() {
+    // Read and execute (a JIT's other mapping of its code), and execute alone
+    for prot in [5, 4] {
+        let mut p = invalidate_untouched(prot);
+        for _ in 0..2 {
+            p.li(9, MAP);
+            p.code.push(0xd63f_0120); // blr x9
+            p.expect(42);
+            // Again, with the page mapped
+            p.li(9, MAP);
+            p.code.push(0xd50b_7529);
+        }
+        let status = on_two(p);
+        assert!(matches!(status, Some(Status::Exited(0))), "{prot}: {status:?}");
+    }
+}
+
+#[test]
+fn a_page_mapped_only_to_execute_can_be_read() {
+    // As Linux has it on a CPU without enhanced PAN: PROT_EXEC gives reads too
+    let mut p = invalidate_untouched(4);
+    p.li(9, MAP);
+    p.code.push(0xd63f_0120); // blr x9
+    p.expect(42);
+    p.li(9, MAP);
+    p.code.push(0xb940_0120); // ldr w0, [x9]
+    p.expect_wide(0x5280_0540);
+    let status = on_two(p);
+    assert!(matches!(status, Some(Status::Exited(0))), "{status:?}");
+}
+
+#[test]
+fn invalidating_code_where_nothing_can_be_read_is_a_segfault() {
+    let status = on_two(invalidate_untouched(0));
+    assert!(!matches!(status, None | Some(Status::Exited(0))), "{status:?}");
+    let mut p = Prog::default();
+    p.li(9, MAP);
+    p.code.push(0xd50b_7529);
+    let status = on_two(p);
+    assert!(!matches!(status, None | Some(Status::Exited(0))), "{status:?}");
+}
+
+const EBADF: i64 = -9;
+
+#[test]
+fn epoll_pwait_refuses_what_is_no_epoll() {
+    let mut p = Prog::default();
+    p.sys(59, &[D(0), I(0)]).expect(0);
+    p.sys(20, &[I(0)]).expect(5);
+    p.sys(22, &[I(77), D(0x200), I(4), I(0), I(0), I(8)]).expect(EBADF);
+    p.sys(22, &[I(3), D(0x200), I(4), I(0), I(0), I(8)]).expect(EINVAL);
+    p.sys(22, &[I(5), D(0x200), I(0), I(0), I(0), I(8)]).expect(EINVAL);
+    p.sys(22, &[I(5), D(0x200), I(-1i32 as u32 as u64), I(0), I(0), I(8)]).expect(EINVAL);
+    ok(&go(p).1);
+}
+
+#[test]
+fn an_edge_there_was_no_room_to_report_is_reported_next() {
+    let mut p = Prog::default();
+    // EPOLLIN | EPOLLET
+    p.put(0x100, &event(1 | 1 << 31, 7)).put(0x140, &1u64.to_le_bytes());
+    p.sys(20, &[I(0)]).expect(3);
+    for fd in [4, 5] {
+        p.sys(19, &[I(0), I(0)]).expect(fd);
+        p.sys(21, &[I(3), I(ADD), I(fd as u64), D(0x100)]).expect(0);
+    }
+    let write = |p: &mut Prog| {
+        for fd in [4, 5] {
+            p.sys(64, &[I(fd), D(0x140), I(8)]).expect(8);
+        }
+    };
+    let wait = |p: &mut Prog, max: u64, n: i64| {
+        p.sys(22, &[I(3), D(0x200), I(max), I(0), I(0), I(8)]).expect(n);
+    };
+    write(&mut p);
+    wait(&mut p, 4, 2);
+    wait(&mut p, 4, 0);
+    // Again, neither read meanwhile, and told one at a time
+    write(&mut p);
+    wait(&mut p, 1, 1);
+    wait(&mut p, 1, 1);
+    wait(&mut p, 1, 0);
+    ok(&go(p).1);
+}
+
+#[test]
+fn select_clears_its_sets_when_its_time_is_up() {
+    let mut p = Prog::default();
+    p.put(0x150, &[0u64, 20_000_000].map(u64::to_le_bytes).concat());
+    p.put(0x300, &(1u64 << 3).to_le_bytes()).put(0x380, &(1u64 << 3).to_le_bytes());
+    p.sys(59, &[D(0), I(0)]).expect(0);
+    p.sys(72, &[I(4), D(0x300), I(0), D(0x380), D(0x150), I(0)]).expect(0);
+    p.is(0x300, 0);
+    p.is(0x380, 0);
+    ok(&go(p).1);
+}
+
+#[test]
+fn a_raw_terminal_read_waits_as_long_as_vtime_says() {
+    let mut p = Prog::default();
+    // struct termios: raw (no ICANON), VTIME (cc[5]) 2 tenths of a second, VMIN (cc[6]) 0
+    let mut termios = vec![0u8; 36];
+    termios[17 + 5] = 2;
+    p.put(0x100, &termios);
+    p.put(0x140, &[0, 0, 0, 0, 1, 0, 0, 0]);
+    p.put(0x150, &[0u8; 16]);
+    p.sys(29, &[I(0), I(0x5402), D(0x100)]).expect(0);
+    // Nothing typed: poll has nothing to say, and the read gives nothing in the end
+    p.sys(73, &[D(0x140), I(1), D(0x150), I(0)]).expect(0);
+    p.sys(63, &[I(0), D(0x200), I(16)]).expect(0);
+    let begun = std::time::Instant::now();
+    ok(&go(p).1);
+    assert!(begun.elapsed() >= Duration::from_millis(200), "it did not wait");
+}
+
+#[test]
+fn the_break_does_not_grow_over_a_mapping() {
+    let mut p = Prog::default();
+    p.sys(214, &[I(0)]).save(0x300);
+    let at = |p: &mut Prog, pages: u32, slot: u32| {
+        p.arg(0, X(0x300));
+        p.code.push(0x9140_0000 | pages << 10); // add x0, x0, #pages, lsl #12
+        p.save(slot);
+    };
+    at(&mut p, 2, 0x308);
+    at(&mut p, 4, 0x310);
+    at(&mut p, 1, 0x318);
+    p.sys(222, &[X(0x308), I(4096), I(RW), I(PRIVATE_FIXED | 0x20), I(!0), I(0)]);
+    p.sys(214, &[X(0x310)]).save(0x320);
+    p.sys(214, &[X(0x318)]).save(0x328);
+    p.out(0x300, 48);
+    let (out, status) = go(p);
+    ok(&status);
+    let v: Vec<u64> = out.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    assert_eq!(v[4], v[0], "it grew over the mapping");
+    assert_eq!(v[5], v[3]);
+}
+
+/// A machine with a file /lazy of one page, "lazy" and zeros, in a blob
+fn lazy_machine() -> Machine {
+    machine_of(1, br#"{"version":3,"fsroot":[["lazy",4096,0,33188,0,0,"lazy-blob"]]}"#)
+}
+
+/// Runs to its end, or until it waits for something else than a blob, giving it those it asks for
+fn run_serving(proc: &mut Process, vm: &mut Machine) -> (Vec<u8>, Status) {
+    let mut out = Vec::new();
+    let begun = std::time::Instant::now();
+    loop {
+        let status = proc.run_on(&mut vm.cpus, Duration::from_millis(20));
+        out.extend(proc.take_output());
+        for e in vm.board.events() {
+            if let armless::Event::Blob(name) = e {
+                let mut page = b"lazy".to_vec();
+                page.resize(4096, 0);
+                vm.board.provide_raw_blob(&name, page).unwrap();
+            }
+        }
+        match status {
+            Status::Running => {},
+            Status::Idle(_) if proc.waiting_on_blobs() => {},
+            s => return (out, s),
+        }
+        assert!(begun.elapsed() < Duration::from_secs(10), "still waiting");
+    }
+}
+
+#[test]
+fn what_a_shared_mapping_wrote_outlives_a_restore_that_has_not_the_files_blob() {
+    let mut p = Prog::default();
+    p.put(0x140, b"MINE");
+    p.put(0x150, &[0u64, 200_000_000].map(u64::to_le_bytes).concat());
+    open(&mut p, 0x180, "/lazy", 3);
+    map(&mut p, MAP, 4096, SHARED_FIXED, 3);
+    p.sys(67, &[I(3), I(MAP + 4), I(4), I(0)]).expect(4);
+    // nanosleep: the state is saved in it
+    p.sys(101, &[D(0x150), I(0)]).expect(0);
+    p.sys(215, &[I(MAP), I(4096)]).expect(0);
+    p.sys(67, &[I(3), D(0x200), I(8), I(0)]).expect(8);
+    p.out(0x200, 8);
+
+    let mut vm = lazy_machine();
+    let mut proc = start(&mut vm, p);
+    let (_, status) = run_serving(&mut proc, &mut vm);
+    assert!(matches!(status, Status::Idle(_)), "it did not sleep: {status:?}");
+    let saved = proc.save(&vm.cpus[0]);
+    let state = vm.save_state();
+    drop((proc, vm));
+    let mut vm = lazy_machine();
+    vm.load_state(&state).unwrap();
+    let board = Some(vm.board.clone());
+    let mut proc = Process::restore(&mut vm.cpus[0], board, &saved, Duration::ZERO).unwrap();
+    let mut out = Vec::new();
+    let mut status = Status::Running;
+    while !matches!(status, Status::Exited(_) | Status::Fault(_)) {
+        let (o, s) = run_serving(&mut proc, &mut vm);
+        out.extend(o);
+        status = s;
+    }
+    ok(&status);
+    assert_eq!(out, b"lazylazy");
+}
+
+#[test]
+fn requests_and_messages_are_made_once_though_a_later_one_waits_for_a_blob() {
+    let mut p = Prog::default();
+    open(&mut p, 0x180, "/lazy", 3);
+    open(&mut p, 0x190, "/out", 4);
+    p.sys(222, &[I(MAP), I(4096), I(1), I(PRIVATE_FIXED), I(3), I(0)]).expect_wide(MAP);
+    // Two struct iocb, IOCB_CMD_PWRITE to /out: of memory that is there, and of the mapping
+    for (i, buf) in [DATA + 0x180, MAP].into_iter().enumerate() {
+        let mut b = vec![0u8; 64];
+        b[16] = 1;
+        b[20] = 4;
+        b[24..32].copy_from_slice(&buf.to_le_bytes());
+        b[32] = 4;
+        p.put(0x400 + 64 * i as u32, &b);
+    }
+    p.put(0x500, &[DATA + 0x400, DATA + 0x440].map(u64::to_le_bytes).concat());
+    p.sys(0, &[I(8), D(0x510)]).expect(0);
+    p.sys(2, &[X(0x510), I(2), D(0x500)]).expect(1);
+    p.sys(2, &[X(0x510), I(1), D(0x508)]).expect(1);
+    p.sys(4, &[X(0x510), I(0), I(8), D(0x600), I(0)]).expect(2);
+    ok(&{
+        let mut vm = lazy_machine();
+        let mut proc = start(&mut vm, p);
+        run_serving(&mut proc, &mut vm).1
+    });
+
+    // sendmmsg: the same of two datagrams
+    let mut p = Prog::default();
+    open(&mut p, 0x180, "/lazy", 3);
+    p.sys(222, &[I(MAP), I(4096), I(1), I(PRIVATE_FIXED), I(3), I(0)]).expect_wide(MAP);
+    p.sys(199, &[I(1), I(2), I(0), D(0)]).expect(0);
+    for (i, buf) in [DATA + 0x180, MAP].into_iter().enumerate() {
+        let iov = 0x500 + 16 * i as u32;
+        p.put(iov, &[buf, 4].map(u64::to_le_bytes).concat());
+        let mut m = vec![0u8; 64];
+        m[16..24].copy_from_slice(&(DATA + iov as u64).to_le_bytes());
+        m[24] = 1;
+        p.put(0x400 + 64 * i as u32, &m);
+    }
+    p.sys(269, &[W(0), D(0x400), I(2), I(0)]).expect(1);
+    p.sys(269, &[W(0), D(0x440), I(1), I(0)]).expect(1);
+    for got in [4, 4, EAGAIN] {
+        p.sys(207, &[W(4), D(0x600), I(16), I(0x40), I(0), I(0)]).expect(got);
+    }
+    ok(&{
+        let mut vm = lazy_machine();
+        let mut proc = start(&mut vm, p);
+        run_serving(&mut proc, &mut vm).1
+    });
+}
+
+#[test]
+fn a_shared_segment_with_no_room_for_its_page_tables_keeps_none_of_its_frames() {
+    // Frames for all of the segment, but not for the tables that would map it (`left` of them)
+    let prog = |size: u64| {
+        let mut p = Prog::default();
+        p.sys(194, &[I(0), I(size), I(0o1600)]).expect(0); // shmget(IPC_PRIVATE)
+        p.sys(196, &[I(0), I(0), I(0)]).expect(-12); // shmat: ENOMEM
+        p.sys(194, &[I(0), I(16 << 20), I(0o1600)]).expect(1);
+        p.sys(196, &[I(1), I(0), I(0)]).save(0x100);
+        p.sys(197, &[X(0x100)]).expect(0); // shmdt: it was attached
+        p
+    };
+    let used = start(&mut machine(), prog(1 << 20)).frames_in_use();
+    let left = 24;
+    let (_, status) = go(prog((128 << 20) - (used + left) * 4096));
+    ok(&status);
 }

@@ -62,6 +62,15 @@ impl Chain {
         out
     }
 
+    /// Where what the driver gave to read goes on after the first `n` bytes, if they fill a
+    /// buffer and it goes on in another.
+    pub fn data_after(&self, n: u32) -> Option<u64> {
+        match self.readable[..] {
+            [(_, len), (addr, _), ..] if len == n => Some(addr),
+            _ => None,
+        }
+    }
+
     /// Fill the writable buffers from `data`; returns the bytes written.
     pub fn write_all(&self, io: &Io, data: &[u8]) -> usize {
         let mut at = 0;

@@ -1421,6 +1421,40 @@ fn the_host_starts_a_process_with_pipes_and_takes_its_output_and_status() {
 }
 
 #[test]
+fn a_started_process_released_while_it_runs_goes_when_it_ends() {
+    let mut p = Prog::default();
+    p.sys(173, &[]); // getppid: 0 for the one the host started
+    let at = p.code.len();
+    p.code.push(0); // cbnz x0: the first process's part
+    p.sys(63, &[I(0), D(0x300), I(4)]).expect(0); // its stdin closed: the end
+    p.sys(94, &[I(3)]);
+    p.code[at] = 0xb500_0000 | ((p.code.len() - at) as u32) << 5;
+    // The first process, once the terminal has a line: is anything left of the other?
+    p.sys(63, &[I(0), D(0x300), I(4)]).expect(1);
+    p.put(0x200, b"/proc/1001/stat\0");
+    p.sys(56, &[I(-100i64 as u64), D(0x200), I(0), I(0)]).expect(-2); // openat: ENOENT
+    let mut vm = machine_with_prog(&p.elf());
+    let board = vm.board.clone();
+    let mut proc = Process::exec(&mut vm.cpus[0], board, &["/usr/bin/prog".into()], &[], "/").unwrap();
+    let ms = std::time::Duration::from_millis(20);
+    let mut step = |proc: &mut Process| proc.run_on(&mut vm.cpus, ms);
+    step(&mut proc);
+    let pid = proc.spawn(&["prog".into()], &["PATH=/usr/bin".into()], "/tmp", None).unwrap();
+    assert_eq!(pid, 1001);
+    step(&mut proc);
+    assert_eq!(proc.processes(), 2, "it waits for its stdin");
+    proc.spawn_release(pid);
+    let begun = std::time::Instant::now();
+    while proc.processes() > 1 {
+        step(&mut proc);
+        assert!(begun.elapsed() < std::time::Duration::from_secs(5), "still there");
+    }
+    proc.input(b"\n");
+    let (_, status) = run(&mut proc, &mut vm);
+    ok(&status);
+}
+
+#[test]
 fn the_host_is_told_what_a_started_process_has_for_it_and_a_snapshot_waits_for_its_release() {
     // The same program as above: it prints "out\n", reads its stdin to the end, and exits 3
     let mut p = Prog::default();

@@ -106,7 +106,13 @@ impl Process {
                 Some(iocb) => self.aio_one(id, iocb),
             };
             if let Err(r) = r {
-                return if i > 0 { Ret::Val(i as i64) } else { r };
+                if i > 0 {
+                    // (What this one needs, the call that has it first waits for: the others
+                    // would run twice)
+                    self.need.borrow_mut().clear();
+                    return Ret::Val(i as i64);
+                }
+                return r;
             }
         }
         Ret::Val(nr as i64)
@@ -170,6 +176,10 @@ impl Process {
             Ret::Val(r) => r,
             r => return Err(r),
         };
+        if !self.need.borrow().is_empty() {
+            // Its buffer is not there yet: the call runs again once it is
+            return v(res);
+        }
         self.aio_done(id, [data, iocb, res as u64, 0], flags, resfd);
         Ok(())
     }
