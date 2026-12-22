@@ -357,7 +357,8 @@ pub(crate) fn leaf_of(insn: u32) -> u8 {
             0b100 => LOGICAL_IMM,
             0b101 => MOVE_WIDE,
             0b110 => BITFIELD_IMM,
-            _ => EXTR,
+            0b111 => EXTR,
+            _ => GENERIC,
         },
         0b1010 | 0b1011 => {
             if insn & 0x7c00_0000 == 0x1400_0000 {

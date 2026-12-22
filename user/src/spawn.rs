@@ -303,8 +303,8 @@ impl Process {
         }
     }
 
-    /// Done with process `pid` (`spawn`'s): its pipes' host ends let go, and the process, once it
-    /// has ended, taken away (as its parent's wait would)
+    /// Done with process `pid` (`spawn`'s): its pipes' host ends let go, and the process taken
+    /// away (as its parent's wait would) if it has ended, or when it does
     pub fn spawn_release(&mut self, pid: i64) {
         let Some(s) = self.spawned.remove(&pid) else {
             return;
@@ -319,6 +319,9 @@ impl Process {
             } else {
                 self.procs.remove(&pid);
             }
+        } else if let Some(p) = self.proc_mut(pid) {
+            // Nobody waits for it: it goes as it ends
+            p.orphan = true;
         }
         self.poke();
     }

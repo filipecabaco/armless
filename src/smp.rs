@@ -368,6 +368,14 @@ pub struct Machine {
 }
 
 impl Machine {
+    /// A CPU is about to read code from `page`, to keep it decoded or translated. The flag is
+    /// seen before the page is read (hence the fence): a CPU that then writes the code and
+    /// invalidates it either finds the flag, and tells this one, or wrote before the read.
+    pub fn hold_code(&self, page: usize) {
+        self.code_pages[page].store(1, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+
     /// Counter ticks in `ns` nanoseconds, at `timer_freq`.
     pub fn ticks_in_ns(&self, ns: u64) -> u64 {
         (ns as u128 * self.timer_freq.load(Ordering::Relaxed) as u128 / 1_000_000_000) as u64

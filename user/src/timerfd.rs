@@ -114,7 +114,7 @@ impl Process {
         let Some(t) = self.timerfd(fd) else {
             return Ret::Val(if self.files.get(fd).is_some() { -EINVAL } else { -EBADF });
         };
-        let (Some(every), Some(value)) = (self.timespec_checked(new), self.timespec_checked(new + 16)) else {
+        let (Some(every), Some(value)) = (self.timespec_checked(new), self.timespec_checked(new.wrapping_add(16))) else {
             return Ret::Val(-EINVAL);
         };
         if old != 0 && !self.put_timerfd_spec(old, &t) {

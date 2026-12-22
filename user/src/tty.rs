@@ -258,12 +258,10 @@ impl Tty {
         out
     }
 
-    /// Whether a read would return now (data, an end of input, or a closed terminal).
+    /// Whether a read has something to give now (data, an end of input, or a closed terminal; a
+    /// raw read with VMIN 0 returns without, which is not that).
     pub fn readable(&self) -> bool {
-        !self.queue.is_empty()
-            || self.eofs > 0
-            || self.closed
-            || (!self.canonical() && self.termios.cc[VMIN] == 0)
+        !self.queue.is_empty() || self.eofs > 0 || self.closed
     }
 
     pub fn pending(&self) -> usize {
@@ -271,14 +269,15 @@ impl Tty {
     }
 
     /// A read of up to `max` bytes, or None when it must wait. In canonical mode at most a line;
-    /// in raw mode what is there (VMIN 0: even nothing).
+    /// in raw mode what is there (VMIN and VTIME 0: even nothing).
     pub fn read(&mut self, max: usize) -> Option<Vec<u8>> {
         if self.queue.is_empty() {
             if self.eofs > 0 {
                 self.eofs -= 1;
                 return Some(Vec::new());
             }
-            if self.closed || (!self.canonical() && self.termios.cc[VMIN] == 0) {
+            let cc = &self.termios.cc;
+            if self.closed || (!self.canonical() && cc[VMIN] == 0 && cc[VTIME] == 0) {
                 return Some(Vec::new());
             }
             return None;

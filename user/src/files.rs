@@ -540,7 +540,7 @@ impl Files {
     /// description counts at least the descriptors that refer to it, each pipe at least the ends
     /// it has, and none is near overflowing when counted once more.
     /// Gives the watches with no description (`UNKNOWN_DESC`) the one their number has in
-    /// `tables`; those of a number no table has are dropped.
+    /// a table of `tables` that has their epoll instance too; those with none are dropped.
     pub fn resolve_watches<'a>(
         &mut self,
         tables: impl Iterator<Item = &'a BTreeMap<i32, (u32, bool)>> + Clone,
@@ -560,7 +560,8 @@ impl Files {
                 .collect();
             for fd in unknown {
                 let w = watch.remove(&(fd, UNKNOWN_DESC)).expect("listed above");
-                if let Some(&(d, _)) = tables.clone().find_map(|t| t.get(&fd)) {
+                let mut its = tables.clone().filter(|t| t.values().any(|(d, _)| d == ep));
+                if let Some(&(d, _)) = its.find_map(|t| t.get(&fd)) {
                     watch.insert((fd, d), w);
                 }
             }
@@ -1064,6 +1065,22 @@ mod tests {
             path_of(&fs, resolve(&fs, ROOT, b"/lib", true).unwrap()),
             Ok(b"/usr/lib".to_vec())
         );
+    }
+
+    #[test]
+    fn a_watch_of_an_older_state_is_of_the_process_that_has_its_epoll() {
+        let mut f = Files::default();
+        let other = f.add(Kind::Event { count: 0 }, 0);
+        let its = f.add(Kind::Event { count: 0 }, 0);
+        let w = Watch { events: 1, data: 7, last: 0, epoch: 0 };
+        let watch = [((5, UNKNOWN_DESC), w), ((6, UNKNOWN_DESC), w)].into();
+        let ep = f.add(Kind::Epoll { watch }, 0);
+        // The first process has no epoll instance, and another file as its descriptor 5
+        let first = BTreeMap::from([(5, (other, false)), (6, (other, false))]);
+        let second = BTreeMap::from([(4, (ep, false)), (5, (its, false))]);
+        f.resolve_watches([&first, &second].into_iter());
+        let Kind::Epoll { watch } = &f.descs[&ep].kind else { unreachable!() };
+        assert_eq!(watch.keys().collect::<Vec<_>>(), [&(5, its)]);
     }
 
     #[test]

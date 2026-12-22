@@ -1221,6 +1221,19 @@ impl Fs {
         r
     }
 
+    /// `f`, with the write budget larger by `more` bytes meanwhile.
+    pub(crate) fn write_past_budget<T>(&mut self, more: u64, f: impl FnOnce(&mut Self) -> T) -> T {
+        let limit = self.budget.map(|b| b.limit);
+        if let Some(b) = &mut self.budget {
+            b.limit = b.limit.saturating_add(more);
+        }
+        let r = f(self);
+        if let (Some(b), Some(limit)) = (&mut self.budget, limit) {
+            b.limit = limit;
+        }
+        r
+    }
+
     pub fn write(&mut self, ino: Ino, offset: u64, bytes: &[u8], now: u64) -> Res<usize> {
         let end = offset
             .checked_add(bytes.len() as u64)

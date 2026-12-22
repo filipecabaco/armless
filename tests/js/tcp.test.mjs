@@ -73,3 +73,50 @@ test("a tunnel's data is consumed as its WebSocket sends it", async () => {
   await new Promise((r) => setTimeout(r, 20));
   assert.deepEqual(consumed, [[5, 2000], [5, 1000]]);
 });
+
+test("a restore ends the page's connections, and nothing late reaches a new one of the same id", async () => {
+  const sockets = [];
+  class FakeSocket {
+    constructor() { this.readyState = 0; this.bufferedAmount = 0; sockets.push(this); }
+    send(b) { this.bufferedAmount += b.length; }
+    close() { this.readyState = 2; }
+  }
+  const { vm, calls, consumed } = machine({ WebSocket: FakeSocket, tunnels: [{ port: 5432, url: "wss://gw.example/db" }] });
+  vm.ready = Promise.resolve();
+  vm._exclusive = (fn) => fn();
+  vm._restore = async () => {};
+  vm._seed = () => {};
+  let old;
+  const closed = [];
+  vm.on("tcp-connection", (c) => { if (c.port !== 80) return; c.accept(); old ??= c; c.on("close", () => closed.push(c.id)); });
+  open(vm, 5, "db.example", 5432); // its WebSocket opens
+  open(vm, 6, "db.example", 5432); // its WebSocket is still connecting
+  open(vm, 7, "page.example", 80);
+  await new Promise((r) => setTimeout(r, 0));
+  sockets[0].readyState = 1;
+  sockets[0].onopen();
+  vm._event(6, 5, 0, new Uint8Array(3000));
+  const web = { socket: new FakeSocket() };
+  vm._web.set(8, web);
+
+  await vm.restore_state(new Uint8Array(8));
+  assert.deepEqual(closed, [7]);
+  assert.deepEqual(sockets.map((s) => s.readyState), [2, 2, 2]);
+  assert.equal(vm._web.size, 0);
+
+  // The restored machine gives the same ids to its own connections
+  vm._event(4, 7, 80, new TextEncoder().encode("page.example"));
+  const now = vm._conns.get(7);
+  assert.notEqual(now, old);
+  calls.length = consumed.length = 0;
+  old.write("late");
+  old.close();
+  for (const s of sockets.slice(0, 2)) {
+    s.readyState = 3;
+    s.bufferedAmount = 0;
+    s.onclose({ code: 1005 });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(calls, []);
+  assert.equal(vm._conns.get(7), now);
+});

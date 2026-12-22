@@ -58,7 +58,7 @@ impl<H: Host> Cpu<H> {
         if bit(insn, 31) && !conversion {
             return Err(Event::undefined()); // M bit
         }
-        if insn & 0x5f00_0000 == 0x1f00_0000 {
+        if insn & 0x7f00_0000 == 0x1f00_0000 {
             return self.fp_dp3(insn);
         }
         if bit(insn, 29) {
@@ -151,14 +151,7 @@ impl<H: Host> Cpu<H> {
                     },
                     _ => {
                         if ty == 0 {
-                            // single -> half: NaN conversion must use the single payload
-                            let s = f32::from_bits(a as u32);
-                            if s.is_nan() {
-                                let w = fp::f32_to_f64(st, s);
-                                fp::f64_to_f16(st, w, ahp) as u64
-                            } else {
-                                fp::f64_to_f16(st, s as f64, ahp) as u64
-                            }
+                            fp::f32_to_f16(st, f32::from_bits(a as u32), ahp) as u64
                         } else {
                             // double -> half rounds once from the double value
                             fp::f64_to_f16(st, v, ahp) as u64

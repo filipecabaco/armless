@@ -20,7 +20,7 @@ pub mod virtio;
 pub mod web;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::board;
@@ -225,6 +225,8 @@ impl Io {
         if len == 0 {
             return;
         }
+        // What was written is seen before the flags are read (`Machine::hold_code`)
+        fence(Ordering::SeqCst);
         let first = addr >> 12;
         let last = (addr + len - 1) >> 12;
         for p in first..=last {
@@ -500,6 +502,45 @@ mod outbox_tests {
 #[cfg(test)]
 mod io_tests {
     use super::*;
+
+    /// Code a device writes as a CPU reads it to keep it: the CPU is told, or read what was written
+    #[test]
+    fn a_cpu_that_kept_code_from_before_a_device_wrote_it_is_told() {
+        const ROUNDS: u64 = 200_000;
+        const AT: u64 = 0x3000;
+        let io = Io::new(Arc::new(crate::smp::Machine::new(1 << 20, 2)), || 0);
+        let turn = AtomicU64::new(0);
+        let read = AtomicU64::new(0);
+        let gen = || io.machine.code_inval.lock().gen;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 1..=ROUNDS {
+                    while turn.load(Ordering::Acquire) != 2 * i - 1 {
+                        std::hint::spin_loop();
+                    }
+                    io.machine.hold_code((AT >> 12) as usize);
+                    read.store(io.mem.load(AT, 8), Ordering::Relaxed);
+                    turn.store(2 * i, Ordering::Release);
+                }
+            });
+            let mut stale = 0;
+            for i in 1..=ROUNDS {
+                let before = gen();
+                turn.store(2 * i - 1, Ordering::Release);
+                // (At every distance from the other thread's read)
+                for n in 0..i % 256 {
+                    std::hint::black_box(n);
+                }
+                io.write(AT, &i.to_le_bytes());
+                while turn.load(Ordering::Acquire) != 2 * i {
+                    std::hint::spin_loop();
+                }
+                stale += u32::from(read.load(Ordering::Relaxed) != i && gen() == before);
+                io.machine.code_pages[(AT >> 12) as usize].store(0, Ordering::Relaxed);
+            }
+            assert_eq!(stale, 0, "rounds of {ROUNDS} that left the CPU with old code");
+        });
+    }
 
     /// What the guest reports free is zeroed and loses its compiled code everywhere; a range
     /// that isn't all RAM is refused, untouched.

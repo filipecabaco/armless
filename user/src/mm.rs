@@ -30,9 +30,10 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{fence, Ordering};
 
 use armless::cpu::Cpu;
-use armless::dev::fs::{Ino, EIO};
+use armless::dev::fs::{Fail, Ino, EIO};
 use armless::{Host, Ram};
 
 use crate::errno::{EBADF, EEXIST, EFAULT, EINVAL, ENODEV, ENOMEM, EOVERFLOW};
@@ -72,7 +73,8 @@ fn bits(prot: u8, writable: bool) -> u64 {
     let mut d = VALID | MEM;
     if prot & (PROT_READ | PROT_WRITE) != 0 && writable && prot & PROT_WRITE != 0 {
         d |= AP_EL0;
-    } else if prot & (PROT_READ | PROT_WRITE) != 0 {
+    } else if prot != 0 {
+        // (Execute alone too: Linux lets it be read on a CPU without enhanced PAN)
         d |= AP_EL0 | AP_RO;
     } else {
         d |= AP_RO;
@@ -109,6 +111,22 @@ pub(crate) struct Frames {
     /// Drops what the CPUs decoded or compiled from a physical page
     purge: Box<dyn Fn(u64) + Send>,
     pub(crate) live: u64,
+}
+
+/// Drops what the CPUs of `cpu`'s machine decoded or compiled from a page of RAM (`Frames::purge`).
+pub(crate) fn purge_code<H: Host>(cpu: &Cpu<H>) -> Box<dyn Fn(u64) + Send> {
+    let machine = cpu.machine.clone();
+    Box::new(move |page| {
+        // What was written is seen before the flag is read (`Machine::hold_code`)
+        if machine.ncpus > 1 {
+            fence(Ordering::SeqCst);
+        }
+        let flag = &machine.code_pages[page as usize];
+        if flag.load(Ordering::Relaxed) != 0 {
+            flag.store(0, Ordering::Relaxed);
+            machine.invalidate_code(page as u32, usize::MAX);
+        }
+    })
 }
 
 impl Frames {
@@ -1484,21 +1502,31 @@ impl Process {
     }
 
     /// Writes the page of a shared mapping (`key`: file and offset, in the frame `pa`) back to
-    /// its file, as far as the file goes, if a mapping could have written it
-    fn write_back(&self, key: (Ino, u64), pa: u64, now: u64) {
+    /// its file, as far as the file goes, if a mapping could have written it. False if the file
+    /// needs a blob first, which is asked for.
+    fn write_back(&self, key: (Ino, u64), pa: u64, now: u64) -> bool {
         if !self.file_pages_written.borrow().contains(&key) {
-            return;
+            return true;
         }
         let (ino, off) = key;
         let mut page = vec![0u8; PAGE as usize];
         self.ram.read(pa, &mut page);
-        self.fs(|fs| {
+        let r = self.fs(|fs| {
             let size = fs.get(ino).map_or(0, |i| i.size);
             let n = size.saturating_sub(off).min(PAGE) as usize;
             if n > 0 {
-                let _ = fs.write(ino, off, &page[..n], now);
+                fs.write(ino, off, &page[..n], now)
+            } else {
+                Ok(0)
             }
         });
+        match r {
+            Some(Err(Fail::Need(blobs))) => {
+                self.want_blobs(&blobs);
+                false
+            },
+            _ => true,
+        }
     }
 
     /// What shared mappings wrote, in the files (`of`: of one file, between two offsets): for
@@ -1560,7 +1588,8 @@ impl Process {
     /// The shared file pages no mapping holds any more (the table's is their last reference)
     /// written back to their files, as far as each file goes, and let go with the table's hold on
     /// the file: after an unmap, an exec or a process's end. (While they are here, read and write
-    /// go through them: `overlay_file_pages`, `update_file_pages`.)
+    /// go through them: `overlay_file_pages`, `update_file_pages`; so does one whose file can't
+    /// be written yet, until a later call.)
     pub(crate) fn trim_file_pages(&self) {
         self.trim_page_cache();
         if self.file_pages.borrow().is_empty() {
@@ -1577,7 +1606,9 @@ impl Process {
         };
         let now = self.now_secs();
         for (key, pa) in unmapped {
-            self.write_back(key, pa, now);
+            if !self.write_back(key, pa, now) {
+                continue;
+            }
             self.file_pages.borrow_mut().remove(&key);
             self.file_pages_written.borrow_mut().remove(&key);
             self.frames.borrow_mut().decref(pa);
@@ -1859,7 +1890,8 @@ impl Process {
         // An instruction or data abort from EL0, a translation or a permission fault
         let acc = match ec {
             0x20 => Some(Acc::Exec),
-            0x24 if esr & (1 << 6) != 0 => Some(Acc::Write),
+            // (Cache maintenance, CM, says WnR too, and needs no more than a read)
+            0x24 if esr & (1 << 6 | 1 << 8) == 1 << 6 => Some(Acc::Write),
             0x24 => Some(Acc::Read),
             _ => None,
         };
@@ -2011,6 +2043,10 @@ impl Process {
             if now < was {
                 mm.unmap(&mut f, now, was);
             } else if now > was {
+                // (Something mapped in the way: no more, as on Linux)
+                if mm.overlaps(was, now) {
+                    return old as i64;
+                }
                 mm.insert(
                     was,
                     now,
@@ -2139,7 +2175,7 @@ impl Process {
             mm.protect(&mut self.frames.borrow_mut(), addr, b, prot as u8 & 7);
         }
         drop(mm);
-        if prot as u8 & PROT_WRITE != 0 {
+        if prot as u8 & PROT_WRITE != 0 && !self.file_pages.borrow().is_empty() {
             for (ino, a, b) in self.shared_files(addr, b) {
                 let pages = self.shared_pages(ino, a, b);
                 let mut written = self.file_pages_written.borrow_mut();

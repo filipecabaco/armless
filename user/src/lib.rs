@@ -773,14 +773,7 @@ impl Process {
         let layout = Layout::of(&image, board.as_deref())?;
         // What the CPUs decoded from a page of RAM is dropped when its frame is freed or the host
         // writes it
-        let machine = cpu.machine.clone();
-        let purge = Box::new(move |page: u64| {
-            let flag = &machine.code_pages[page as usize];
-            if flag.load(Ordering::Relaxed) != 0 {
-                flag.store(0, Ordering::Relaxed);
-                machine.invalidate_code(page as u32, usize::MAX);
-            }
-        });
+        let purge = mm::purge_code(cpu);
         // A machine restored from a snapshot holds the saved program's memory: a program started
         // on it instead (a fresh one, on the snapshot's filesystem) gets RAM that is zero, as
         // the frames take every frame they never handed out to be, and none of what the CPUs
@@ -1801,14 +1794,7 @@ impl Process {
                 ram.len()
             ));
         }
-        let machine = cpu.machine.clone();
-        let purge = Box::new(move |page: u64| {
-            let flag = &machine.code_pages[page as usize];
-            if flag.load(Ordering::Relaxed) != 0 {
-                flag.store(0, Ordering::Relaxed);
-                machine.invalidate_code(page as u32, usize::MAX);
-            }
-        });
+        let purge = mm::purge_code(cpu);
         let mut frames = mm::Frames::new(ram.alias(), purge);
         frames.load(&mut r)?;
         let _asid = r.u()?;
@@ -2018,7 +2004,7 @@ impl Process {
         }
         files.check_refs(all.values().map(|p| &p.fds))?;
         // Watches of a state that did not say which description they are of: the one the number
-        // is now, in the first process that has it
+        // is now, in the first process that has both it and the epoll instance
         files.resolve_watches(all.values().map(|p| &p.fds));
         // The first process is the one that runs
         let mut first = all.remove(&INIT).ok_or("no first process")?;
