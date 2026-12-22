@@ -106,10 +106,14 @@ fn align(n: usize) -> usize {
 
 /// What the kernel answers to the requests in `req` (one or more netlink messages) from port
 /// `pid`: the bytes of one datagram.
+const REPLY_MAX: usize = 64 << 10;
+
 pub(crate) fn answer(req: &[u8], pid: u32, network: bool, guest: [u8; 4], router: [u8; 4]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut at = 0;
-    while at + 16 <= req.len() {
+    // (Requests past a reply of `REPLY_MAX` bytes go unanswered: one send of many dumps would
+    // otherwise make many times its size)
+    while at + 16 <= req.len() && out.len() < REPLY_MAX {
         let u32_at = |o: usize| u32::from_le_bytes(req[o..o + 4].try_into().unwrap());
         let u16_at = |o: usize| u16::from_le_bytes(req[o..o + 2].try_into().unwrap());
         let len = u32_at(at) as usize;

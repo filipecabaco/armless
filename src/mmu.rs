@@ -91,8 +91,9 @@ impl Tlb {
     }
 }
 
-/// Page number ignoring the top byte (TBI) part of a TLB tag.
-const PAGE_MASK: u64 = 0x000f_ffff_ffff_ffff;
+/// The bits of a tag (`va >> 12`) that a TLBI by VA names, VA[55:12]. The top byte is left out: the
+/// fast tables are tagged with the address as used, a pointer tag (TBI) included.
+const PAGE_MASK: u64 = 0x0000_0fff_ffff_ffff;
 
 /// Outcome of a table walk.
 pub struct Walk {
@@ -193,6 +194,23 @@ impl<H: Host> Cpu<H> {
         self.fast[1].flush();
     }
 
+    /// The PC a branch or exception return to `pc` leaves: where TBI applies to instruction
+    /// addresses (TBI set, TBID clear) the top byte is replaced by copies of bit 55.
+    pub(crate) fn clean_pc(&self, pc: u64) -> u64 {
+        if !self.mmu_enabled() {
+            return pc;
+        }
+        let upper = pc & (1 << 55) != 0;
+        let (tbi, tbid) = if upper { (38, 52) } else { (37, 51) };
+        if self.sys.tcr & (1 << tbi) == 0 || self.sys.tcr & (1 << tbid) != 0 {
+            pc
+        } else if upper {
+            pc | 0xff00_0000_0000_0000
+        } else {
+            pc & 0x00ff_ffff_ffff_ffff
+        }
+    }
+
     /// The TLB key: the VA page, ignoring the top byte where TBI applies.
     fn tlb_key(&self, va: u64, acc: Access) -> u64 {
         self.strip_tag(va, acc) >> 12
@@ -275,10 +293,12 @@ impl<H: Host> Cpu<H> {
             let shift = 12 + 9 * (3 - level);
             let index = (va_in >> shift) & 0x1ff;
             let desc_addr = table.wrapping_add(index * 8);
-            let desc = match self.phys_read(desc_addr, 8) {
-                Some(d) if self.mem.holds(desc_addr, 8) => d,
-                _ => return Err(Fault::Translation(level as u8)),
-            };
+            // Tables are in RAM. Checked before the load: a device read has effects (an
+            // interrupt acknowledged, say), which no walk may cause.
+            if !self.mem.holds(desc_addr, 8) {
+                return Err(Fault::Translation(level as u8));
+            }
+            let desc = self.mem.load(desc_addr, 8);
             if desc & 1 == 0 {
                 return Err(Fault::Translation(level as u8));
             }

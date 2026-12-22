@@ -4,7 +4,7 @@
 //! parked (its descriptor chain held) and the blobs requested; it is answered
 //! once they have all arrived.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::fs::{self, Fail, Fs, Ino, Res};
 use super::virtio::{Chain, Transport};
@@ -74,6 +74,12 @@ pub struct P9 {
     parked: Vec<Parked>,
     /// Blobs requested from the host and not yet answered.
     requested: HashSet<String>,
+    /// A restored tree may hold files that nothing here names or has open (`load`): they are
+    /// freed at the guest's first request.
+    collect: bool,
+    /// Files whose last write found no room, with what the write budget had used then: the next
+    /// write to one is refused too, unless room was made meanwhile (`write`).
+    full: HashMap<Ino, i64>,
 }
 
 /// Request reader.
@@ -118,6 +124,8 @@ impl P9 {
             msize: 8192,
             parked: Vec::new(),
             requested: HashSet::new(),
+            collect: false,
+            full: HashMap::new(),
         }
     }
 
@@ -135,16 +143,41 @@ impl P9 {
             self.fs.drop_ref(f.ino);
         }
         self.parked.clear();
+        self.full.clear();
+    }
+
+    /// A Twrite's data into the file. Refused for want of room, it takes the file's next write
+    /// with it: Linux sends one large write as several Twrites, and when a later one of them
+    /// fails it counts the earlier ones as progress and sends the whole again. Those rewrite what
+    /// is there, which takes no room, so it would fail at the same place and be retried for ever
+    /// (6.18's netfs, under cache=loose and cache=none alike). An error on the first Twrite of
+    /// the retry is what ends it.
+    fn write(&mut self, ino: Ino, offset: u64, data: &[u8], now: u64) -> Res<usize> {
+        let used = self.fs.write_budget().map_or(0, |b| b.used());
+        if self.full.remove(&ino).is_some_and(|then| used >= then) {
+            return Err(fs::ENOSPC.into());
+        }
+        let written = self.fs.write(ino, offset, data, now);
+        if written == Err(Fail::Errno(fs::ENOSPC)) {
+            self.full.insert(ino, used);
+        }
+        written
     }
 
     pub fn notify(&mut self, io: &Io, t: &mut Transport, q: usize) {
         if q != 0 {
             return;
         }
+        if std::mem::take(&mut self.collect) {
+            self.fs.collect();
+        }
         while let Some(chain) = t.queues[0].pop(io) {
-            // No request is longer than the largest msize (the guest's size field says the
-            // rest, and a request cut short is answered with an error)
-            let request = chain.read_up_to(io, MAX_MSIZE as usize);
+            // As long as its size field says, and no request is longer than the largest msize: a
+            // parked one keeps no more than that of what the descriptors claim (one cut short is
+            // answered with an error)
+            let size = chain.read_up_to(io, 4);
+            let size = <[u8; 4]>::try_from(size).map_or(0, u32::from_le_bytes);
+            let request = chain.read_up_to(io, size.clamp(7, MAX_MSIZE) as usize);
             self.serve(io, t, chain, request);
         }
     }
@@ -170,6 +203,17 @@ impl P9 {
         match self.handle(io, &request) {
             Ok(response) => {
                 let n = chain.write_all(io, &response);
+                t.complete(io, 0, chain.head, n as u32);
+            },
+            // A driver has at most a queue's worth of requests in flight: one that offers the
+            // same buffers again without waiting for them can't pile up more here
+            Err(_) if self.parked.len() >= t.queues[0].max as usize => {
+                let mut w = W::new();
+                w.u32(11);
+                w.u8(TLERROR + 1);
+                w.0.extend_from_slice(request.get(5..7).unwrap_or(&[0, 0]));
+                w.u32(fs::EAGAIN);
+                let n = chain.write_all(io, &w.0);
                 t.complete(io, 0, chain.head, n as u32);
             },
             Err(blobs) => {
@@ -334,6 +378,7 @@ impl P9 {
                 let ino = self.fid(fid)?.ino;
                 if flags & O_TRUNC != 0 && !self.fs.inode(ino)?.is_dir() {
                     self.fs.truncate(ino, 0)?;
+                    self.full.remove(&ino);
                 }
                 self.fids.get_mut(&fid).unwrap().open = true;
                 self.qid(w, ino)?;
@@ -350,6 +395,7 @@ impl P9 {
                 let ino =
                     self.fs
                         .create(dir, name, fs::S_IFREG | (mode & 0o7777), uid, gid, now)?;
+                self.full.remove(&ino);
                 self.set_fid(fid, ino, uid);
                 self.fids.get_mut(&fid).unwrap().open = true;
                 self.qid(w, ino)?;
@@ -425,6 +471,7 @@ impl P9 {
                         return Err(fs::EISDIR.into());
                     }
                     self.fs.truncate(ino, size)?;
+                    self.full.remove(&ino);
                 }
                 let i = self.fs.get_mut(ino).ok_or(Fail::Errno(fs::ENOENT))?;
                 if valid & 1 != 0 {
@@ -549,7 +596,7 @@ impl P9 {
                 let offset = r.u64()?;
                 let count = r.u32()? as usize;
                 let data = r.take(count)?;
-                let n = self.fs.write(ino, offset, data, now)?;
+                let n = self.write(ino, offset, data, now)?;
                 w.u32(n as u32);
             },
             TCLUNK => {
@@ -614,13 +661,21 @@ impl P9 {
     }
 
     pub fn load(&mut self, r: &mut R) -> Option<()> {
-        // The host's budget for file contents is this machine's, not the snapshot's. The files go
-        // before the snapshot's are made, so the two are never held at once: the RAM is the
-        // snapshot's already, and a load that fails leaves a machine to restore again, not this one.
-        let limit = self.fs.cache_limit();
+        // The host's limits (the cache's budget, the write budget, files' allowances) are this
+        // machine's, not the snapshot's. The files go before the snapshot's are made, so the two
+        // are never held at once: the RAM is the snapshot's already, and a load that fails leaves a
+        // machine to restore again, not this one.
+        let limits = self.fs.host_limits();
         self.fs = Fs::empty();
-        self.fs = Fs::load(r)?;
-        self.fs.set_cache_limit(limit);
+        let loaded = Fs::load(r);
+        let ok = loaded.is_some();
+        if let Some(fs) = loaded {
+            self.fs = fs;
+        }
+        self.fs.set_host_limits(limits);
+        if !ok {
+            return None;
+        }
         // As a Tversion would: the replies size their payloads from it
         self.msize = r.u32()?.clamp(4096, MAX_MSIZE);
         self.fids.clear();
@@ -633,7 +688,10 @@ impl P9 {
             // don't say, and then everything is root's, as it used to be
             self.fids.insert(id, Fid { ino, open, uid: 0 });
         }
-        self.fs.collect();
+        // Not collected here: a user-mode process (armless-user) holds files that were removed
+        // while open, and takes its references only after the machine's state is loaded. A kernel
+        // guest's are all in the fids above, and what nothing holds goes at its first request.
+        self.collect = true;
         self.parked.clear();
         for _ in 0..r.u32()? {
             let mut chain = Chain {
@@ -699,6 +757,106 @@ mod tests {
         assert_eq!(r[4], TREAD + 1);
         assert_eq!(&r[7..11], &4u32.to_le_bytes());
         assert_eq!(&r[11..], b"bcde");
+    }
+
+    #[test]
+    fn a_restore_keeps_a_removed_file_until_the_guest_uses_the_filesystem() {
+        let mut p = P9::new("t", Fs::from_json(br#"{"version":3,"fsroot":[]}"#).unwrap());
+        let f = p.fs.create(fs::ROOT, b"f", fs::S_IFREG | 0o644, 0, 0, 0).unwrap();
+        p.fs.write(f, 0, b"abc", 0).unwrap();
+        // Held by something that is not a fid, as a user-mode process holds it
+        p.fs.add_ref(f);
+        p.fs.unlink(fs::ROOT, b"f", false, 0).unwrap();
+        let mut w = W::new();
+        p.save(&mut w);
+        p.load(&mut R(&w.0)).unwrap();
+        assert!(p.fs.get(f).is_some(), "there for its holder to take again");
+        let io = Io::new(Arc::new(crate::smp::Machine::new(1 << 20, 1)), || 0);
+        p.notify(&io, &mut Transport::new(40, 0, &[128]), 0);
+        assert!(p.fs.get(f).is_none(), "nothing took it: a kernel guest's use frees it");
+    }
+
+    #[test]
+    fn a_write_retried_after_no_room_is_refused_from_its_start() {
+        let mut p = P9::new("t", Fs::from_json(br#"{"version":3,"fsroot":[]}"#).unwrap());
+        p.fs.set_write_limit(Some(3 * 4096 + 1000));
+        let f = p.fs.create(fs::ROOT, b"f", fs::S_IFREG | 0o644, 0, 0, 0).unwrap();
+        let page = [7u8; 4096];
+        let put = |p: &mut P9, k: u64| p.write(f, k * 4096, &page, 0);
+        let full = Err(Fail::Errno(fs::ENOSPC));
+        for k in 0..3 {
+            assert_eq!(put(&mut p, k), Ok(4096));
+        }
+        assert_eq!(put(&mut p, 3), full);
+        // The same again, as Linux retries it: the first page takes no room, and is refused
+        assert_eq!(put(&mut p, 0), full);
+        // Once: the file can still be written in place
+        assert_eq!(put(&mut p, 0), Ok(4096));
+        // Room made in between, and nothing is refused
+        assert_eq!(put(&mut p, 3), full);
+        p.fs.truncate(f, 4096).unwrap();
+        assert_eq!(put(&mut p, 0), Ok(4096));
+    }
+
+    #[test]
+    fn requests_waiting_for_a_blob_are_bounded() {
+        let json = br#"{"version":3,"fsroot":[["f",3,0,33188,0,0,"a"]]}"#;
+        let mut p = P9::new("t", Fs::from_json(json).unwrap());
+        let io = Io::new(Arc::new(crate::smp::Machine::new(4 << 20, 1)), || 0);
+        let f = p.fs.lookup_path("/f").unwrap();
+        p.set_fid(7, f, 0);
+        let mut t = Transport::new(40, 0, &[128]);
+        t.status = 4;
+        let q = &mut t.queues[0];
+        (q.desc, q.avail, q.used, q.ready) = (0x1000, 0x2000, 0x3000, true);
+        // One chain, its readable part claiming far more than the request's size field
+        io.write(0x1_0000, &tread(7, 0, 3));
+        for (i, (addr, len, flags)) in
+            [(0x1_0000u64, 512u32 << 10, 1u16), (0x10_0000, 4096, 2)].into_iter().enumerate()
+        {
+            let mut d = [0u8; 16];
+            d[..8].copy_from_slice(&addr.to_le_bytes());
+            d[8..12].copy_from_slice(&len.to_le_bytes());
+            d[12..14].copy_from_slice(&flags.to_le_bytes());
+            d[14..].copy_from_slice(&1u16.to_le_bytes());
+            io.write(0x1000 + 16 * i as u64, &d);
+        }
+        // Offered again and again, never waiting for an answer
+        for round in 1..=3 {
+            io.write_u16(0x2002, 128 * round);
+            p.notify(&io, &mut t, 0);
+        }
+        assert_eq!(p.parked.len(), 128);
+        assert!(p.parked.iter().all(|p| p.request.len() == 23));
+        assert_eq!(t.queues[0].used_idx, 256, "the rest were answered at once");
+        let mut reply = [0u8; 11];
+        io.read(0x10_0000, &mut reply);
+        assert_eq!((reply[4], &reply[7..]), (TLERROR + 1, &fs::EAGAIN.to_le_bytes()[..]));
+    }
+
+    #[test]
+    fn a_restore_keeps_the_hosts_write_budget_and_allowances() {
+        let json = br#"{"version":3,"fsroot":[["log",0,0,33188,0,0]]}"#;
+        let mut p = P9::new("t", Fs::from_json(json).unwrap());
+        p.fs.set_write_limit(Some(1 << 20));
+        let log = p.fs.lookup_path("/log").unwrap();
+        p.fs.set_allowance(log, Some(100));
+        let mut w = W::new();
+        p.save(&mut w);
+        // Written after the snapshot: not part of what the restored tree holds
+        let f = p.fs.create(fs::ROOT, b"x", fs::S_IFREG | 0o644, 0, 0, 0).unwrap();
+        p.fs.write(f, 0, &[1; 1000], 0).unwrap();
+        let before = p.fs.write_budget().unwrap();
+        p.load(&mut R(&w.0)).unwrap();
+        let after = p.fs.write_budget().expect("still set");
+        assert_eq!((after.limit, after.used()), (1 << 20, 0));
+        assert!(before.used() > 1000);
+        let log = p.fs.lookup_path("/log").unwrap();
+        p.fs.write(log, 0, &[1; 50], 0).unwrap();
+        assert_eq!(p.fs.write_budget().unwrap().used(), 0, "the log is still outside it");
+        // A load that fails leaves them too
+        assert!(p.load(&mut R(&w.0[..4])).is_none());
+        assert_eq!(p.fs.write_budget().map(|b| b.limit), Some(1 << 20));
     }
 
     #[test]

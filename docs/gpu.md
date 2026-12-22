@@ -171,6 +171,11 @@ the GPU works waits in its own socket buffer. The bytes of a frame still arrivin
 the queue drains, so any frame gets through. Natively the host reads the connection as it runs
 the commands, which holds the guest back the same way.
 
+A shader is at most 256 KiB, with at most 4,096 operators in one statement and 1,024
+`else if`s natively: the compiler recurses over what it parses, and a shader that nested deeper
+could take the host process down. The page's host has the size limit (its compiler is the
+browser's).
+
 ## The protocol
 
 Little-endian. Every message is a `u32` length and that many bytes; a command's first byte is

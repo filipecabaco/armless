@@ -27,6 +27,7 @@ pub const S_IFLNK: u32 = 0o120000;
 pub const ENOENT: u32 = 2;
 pub const EIO: u32 = 5;
 pub const EBADF: u32 = 9;
+pub const EAGAIN: u32 = 11;
 pub const EEXIST: u32 = 17;
 pub const EXDEV: u32 = 18;
 pub const ENOTDIR: u32 = 20;
@@ -244,6 +245,15 @@ pub struct Stats {
     pub written_capacity: usize,
 }
 
+/// What the host set on a file system, which a new tree for the same machine keeps: see
+/// `Fs::host_limits`.
+pub(crate) struct HostLimits {
+    cache: usize,
+    budget: Option<WriteBudget>,
+    /// Allowances by the file's path (inode numbers are the tree's own)
+    allowances: Vec<(Vec<Vec<u8>>, u64)>,
+}
+
 pub struct Fs {
     inodes: Vec<Option<Inode>>,
     free: Vec<Ino>,
@@ -385,7 +395,8 @@ impl Fs {
             let ino = self.alloc(inode);
             self.link_into(dir, name.as_bytes(), ino);
             if is_dir {
-                self.get_mut(dir).unwrap().nlink += 1;
+                let d = self.get_mut(dir).unwrap();
+                d.nlink = d.nlink.saturating_add(1);
                 if let Some(children) = target.and_then(Json::as_arr) {
                     self.add_children(ino, children)?;
                 }
@@ -459,7 +470,7 @@ impl Fs {
     /// budget (`set_cache_limit`). Setting it again starts the count again from here.
     pub fn set_write_limit(&mut self, limit: Option<u64>) {
         self.budget = limit.map(|limit| {
-            let held = (0..self.inodes.len() as Ino).map(|i| self.held_by_ino(i)).sum();
+            let held = self.held();
             WriteBudget { limit, base: held, held, hit: false }
         });
     }
@@ -490,6 +501,60 @@ impl Fs {
     /// The write budget and what is used of it, if one is set.
     pub fn write_budget(&self) -> Option<WriteBudget> {
         self.budget
+    }
+
+    /// The names that lead from the root to `ino` (None if no directory names it).
+    fn names_of(&self, mut ino: Ino) -> Option<Vec<Vec<u8>>> {
+        let mut names = Vec::new();
+        while ino != ROOT {
+            if names.len() > self.inodes.len() {
+                return None;
+            }
+            let (dir, name) = self.inodes.iter().enumerate().find_map(|(dir, i)| {
+                let Content::Dir { entries, .. } = &i.as_ref()?.content else {
+                    return None;
+                };
+                let (name, _) = entries.iter().find(|&(_, &child)| child == ino)?;
+                Some((dir as Ino, name.clone()))
+            })?;
+            names.push(name);
+            ino = dir;
+        }
+        names.reverse();
+        Some(names)
+    }
+
+    /// What the host set, to put on the tree that replaces this one (`set_host_limits`).
+    pub(crate) fn host_limits(&self) -> HostLimits {
+        HostLimits {
+            cache: self.max_cached,
+            budget: self.budget,
+            allowances: self
+                .allowances
+                .iter()
+                .filter_map(|(&ino, &max)| Some((self.names_of(ino)?, max)))
+                .collect(),
+        }
+    }
+
+    /// Another tree's limits on this one, a restored snapshot's: the write budget keeps what it
+    /// was measured from, so what this tree holds beyond that counts as written. Allowances go to
+    /// the files at the same paths.
+    pub(crate) fn set_host_limits(&mut self, limits: HostLimits) {
+        self.set_cache_limit(limits.cache);
+        self.allowances.clear();
+        for (names, max) in limits.allowances {
+            let ino = names.iter().try_fold(ROOT, |dir, name| self.lookup(dir, name).ok());
+            if let Some(ino) = ino {
+                self.allowances.insert(ino, max);
+            }
+        }
+        self.budget = limits.budget.map(|b| WriteBudget { held: self.held(), ..b });
+    }
+
+    /// What every inode holds in memory for the budget.
+    fn held(&self) -> u64 {
+        (0..self.inodes.len() as Ino).map(|i| self.held_by_ino(i)).sum()
     }
 
     /// What an inode holds in memory for the budget.
@@ -679,7 +744,7 @@ impl Fs {
         self.link_into(dir, name, ino);
         let d = self.inode_mut(dir)?;
         if is_dir {
-            d.nlink += 1;
+            d.nlink = d.nlink.saturating_add(1);
         }
         d.mtime = t;
         d.ctime = t;
@@ -715,7 +780,7 @@ impl Fs {
         self.reserve(ENTRY_COST + name.len() as u64)?;
         self.link_into(dir, name, target);
         let i = self.inode_mut(target)?;
-        i.nlink += 1;
+        i.nlink = i.nlink.saturating_add(1);
         i.ctime = (now, 0);
         Ok(())
     }
@@ -768,7 +833,7 @@ impl Fs {
         self.unlink_from(dir, name)?;
         let d = self.inode_mut(dir)?;
         if is_dir {
-            d.nlink -= 1;
+            d.nlink = d.nlink.saturating_sub(1);
         }
         d.mtime = (now, 0);
         d.ctime = (now, 0);
@@ -779,8 +844,11 @@ impl Fs {
         Ok(())
     }
 
+    /// Whether directory `a` is `b` or above it. A chain of parents that never reaches the root (a
+    /// snapshot's, or a removed directory's) counts as yes: the caller then refuses.
     fn is_ancestor(&self, a: Ino, mut b: Ino) -> bool {
-        for _ in 0..4096 {
+        // No chain without a cycle is longer than there are inodes
+        for _ in 0..=self.inodes.len() {
             if a == b {
                 return true;
             }
@@ -789,7 +857,7 @@ impl Fs {
             }
             b = self.parent(b);
         }
-        false
+        true
     }
 
     pub fn rename(
@@ -800,6 +868,8 @@ impl Fs {
         nname: &[u8],
         now: u64,
     ) -> Res<()> {
+        // "." and ".." name a directory that stays where it is: moved, it would have two names
+        Self::check_name(oname)?;
         Self::check_name(nname)?;
         let ino = self.lookup(odir, oname)?;
         if odir == ndir && oname == nname {
@@ -827,8 +897,10 @@ impl Fs {
             if let Content::Dir { parent, .. } = &mut self.inode_mut(ino)?.content {
                 *parent = ndir;
             }
-            self.inode_mut(odir)?.nlink -= 1;
-            self.inode_mut(ndir)?.nlink += 1;
+            let from = self.inode_mut(odir)?;
+            from.nlink = from.nlink.saturating_sub(1);
+            let to = self.inode_mut(ndir)?;
+            to.nlink = to.nlink.saturating_add(1);
         }
         for d in [odir, ndir] {
             let d = self.inode_mut(d)?;
@@ -1696,6 +1768,43 @@ fn blob_name(name: String) -> Option<String> {
         && !name.contains("..")
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b));
     ok.then_some(name)
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use super::*;
+
+    fn dir(fs: &mut Fs, at: Ino, name: &str) -> Ino {
+        fs.create(at, name.as_bytes(), S_IFDIR | 0o755, 0, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn dot_and_dot_dot_cannot_be_renamed() {
+        let mut fs = Fs::empty();
+        let a = dir(&mut fs, ROOT, "a");
+        let b = dir(&mut fs, a, "b");
+        let c = dir(&mut fs, ROOT, "c");
+        for old in [b"..".as_slice(), b".", b""] {
+            assert_eq!(fs.rename(b, old, c, b"x", 0), Err(Fail::Errno(EINVAL)), "{old:?}");
+        }
+        assert!(fs.lookup(c, b"x").is_err());
+        assert_eq!((fs.get(a).unwrap().nlink, fs.get(b).unwrap().nlink), (3, 2));
+    }
+
+    #[test]
+    fn a_deep_directory_cannot_be_moved_under_itself() {
+        let mut fs = Fs::empty();
+        let top = dir(&mut fs, ROOT, "top");
+        let mut at = top;
+        for _ in 0..5000 {
+            at = dir(&mut fs, at, "d");
+        }
+        assert_eq!(fs.rename(ROOT, b"top", at, b"loop", 0), Err(Fail::Errno(EINVAL)));
+        assert_eq!(fs.lookup(ROOT, b"top"), Ok(top));
+        // An unrelated directory still moves down there
+        dir(&mut fs, ROOT, "other");
+        fs.rename(ROOT, b"other", at, b"other", 0).unwrap();
+    }
 }
 
 #[cfg(test)]

@@ -208,7 +208,11 @@ impl Gic {
                 // Acknowledging consumes the latched pending state; a level
                 // input that is still high stays pending through `line`.
                 s.latched = false;
-                self.cpu[cpu].active_stack.push(i);
+                // Once in the stack, whatever the guest did to its active bit in between: the
+                // stack never holds more than there are interrupts
+                let stack = &mut self.cpu[cpu].active_stack;
+                stack.retain(|&a| a != i);
+                stack.push(i);
                 // Other targets of an SPI must stop seeing it.
                 (i, self.audience(cpu, u) & !(1 << cpu))
             },
@@ -491,9 +495,16 @@ impl Gic {
             }
             let n = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
             c.active_stack.clear();
+            if n > NUM_IRQS {
+                return None;
+            }
             for _ in 0..n {
-                c.active_stack
-                    .push(u32::from_le_bytes(take(4)?.try_into().ok()?));
+                let id = u32::from_le_bytes(take(4)?.try_into().ok()?);
+                // Interrupts are looked up by these
+                if id as usize >= NUM_IRQS {
+                    return None;
+                }
+                c.active_stack.push(id);
             }
         }
         // The CPUs the snapshot lacks: as a new machine's, whatever they held before
@@ -559,6 +570,51 @@ mod tests {
         assert_eq!((c.enabled, c.pmr, c.bpr), (fresh.enabled, fresh.pmr, fresh.bpr));
         assert!(c.active_stack.is_empty());
         assert!(c.banked.iter().zip(&fresh.banked).all(|(a, b)| a.flags() == b.flags()));
+    }
+
+    #[test]
+    fn a_snapshot_cannot_name_an_interrupt_that_does_not_exist() {
+        let mut saved = Gic::new(1);
+        saved.dist_write(0, 0, 4, 1);
+        saved.cpu_write(0, 0, 1);
+        let mut out = Vec::new();
+        saved.save(&mut out);
+        // Distributor, CPU count, the interface's registers and banked interrupts, then the stack
+        let at = 2 + 9 + 2 * NUM_BANKED;
+        for stack in [&[1, NUM_IRQS as u32][..], &[1, 65535], &[NUM_IRQS as u32 + 1]] {
+            let mut bad = out[..at].to_vec();
+            for v in stack {
+                bad.extend_from_slice(&v.to_le_bytes());
+            }
+            bad.extend_from_slice(&out[at + 4..]);
+            let mut g = Gic::new(1);
+            assert!(g.load(&mut bad.as_slice()).is_none(), "{stack:?}");
+            // What was loaded of it is still safe to run on
+            g.cpu_read(0, 0x14);
+            g.irq_asserted(0);
+        }
+    }
+
+    #[test]
+    fn an_interrupt_is_in_the_active_stack_once() {
+        let mut g = Gic::new(1);
+        g.dist_write(0, 0, 4, 1);
+        g.cpu_write(0, 0, 1);
+        g.cpu_write(0, 4, 0xf0);
+        g.dist_write(0, 0x104, 4, 1 << 8);
+        g.dist_write(0, 0x400 + 40, 1, 0x80);
+        g.set_line(0, 40, true);
+        for _ in 0..3 {
+            assert_eq!(g.cpu_read(0, 0x0c).0, 40);
+            // Deactivated behind the stack's back, at a priority that lets it in again
+            g.dist_write(0, 0x384, 4, 1 << 8);
+            g.dist_write(0, 0x400 + 40, 1, 0xa0);
+            assert_eq!(g.cpu_read(0, 0x0c).0, SPURIOUS as u64);
+            g.dist_write(0, 0x400 + 40, 1, 0x80);
+            g.cpu[0].active_stack.iter().for_each(|&i| assert_eq!(i, 40));
+            assert!(g.cpu[0].active_stack.len() <= 1);
+            g.cpu_write(0, 0x10, 40);
+        }
     }
 
     #[test]

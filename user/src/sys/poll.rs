@@ -1,18 +1,32 @@
 //! Waiting on descriptors: what each is ready for, ppoll, pselect6 and epoll.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-use crate::errno::{EBADF, EFAULT, EINVAL};
-use crate::files::{Desc, Kind, O_CLOEXEC, PIPE_BUF_MAX};
+use crate::errno::{EBADF, EEXIST, EFAULT, EINVAL, ELOOP, ENOENT};
+use crate::files::{Desc, Kind, Watches, O_CLOEXEC, PIPE_BUF_MAX};
 use crate::host::Instant;
 use crate::{Process, Ret};
 
 use super::Ready;
 
+/// The most epoll instances in a chain, each watching the next: Linux's (EP_MAX_NESTS 4, and
+/// the one at the end)
+const EPOLL_CHAIN_MAX: usize = 5;
+
+/// Whether an epoll instance is readable, by its description: each is looked at once a call
+type Seen = BTreeMap<u32, bool>;
+
 
 impl Process {
     pub(super) fn ready(&self, fd: i32) -> Option<Ready> {
-        let d = self.files.get(fd)?;
+        let d = self.files.desc_of(fd)?;
+        self.ready_desc(d, &mut Seen::new(), 0)
+    }
+
+    /// What description `id` is ready for, `depth` epoll instances down from the one asked
+    fn ready_desc(&self, id: u32, seen: &mut Seen, depth: usize) -> Option<Ready> {
+        let d = self.files.descs.get(&id)?;
         Some(match &d.kind {
             Kind::Tty => (self.tty.readable(), true, self.tty.closed),
             Kind::PipeRead(p) => {
@@ -41,16 +55,82 @@ impl Process {
             ),
             Kind::TimerFd(t) => (t.readable(Instant::now()), false, false),
             Kind::Sock(id) => self.sock_ready(*id),
-            Kind::Epoll { watch } => (
-                watch.iter().any(|(&f, w)| {
-                    self.ready(f)
-                        .is_some_and(|r| r.0 && w.events & 1 != 0 || r.1 && w.events & 4 != 0)
-                }),
-                false,
-                false,
-            ),
+            Kind::Epoll { watch } => (self.epoll_readable(id, watch, seen, depth), false, false),
             _ => (true, true, false),
         })
+    }
+
+    /// Whether epoll instance `id` has something to report. (Its depth is bounded: epoll_ctl
+    /// makes no longer chain and no loop, but a restored state is not taken at its word.)
+    fn epoll_readable(&self, id: u32, watch: &Watches, seen: &mut Seen, depth: usize) -> bool {
+        if let Some(&r) = seen.get(&id) {
+            return r;
+        }
+        if depth >= EPOLL_CHAIN_MAX {
+            return false;
+        }
+        seen.insert(id, false);
+        let readable = watch.iter().any(|(&(_, d), w)| {
+            self.ready_desc(d, seen, depth + 1)
+                .is_some_and(|r| r.0 && w.events & 1 != 0 || r.1 && w.events & 4 != 0)
+        });
+        seen.insert(id, readable);
+        readable
+    }
+
+    /// The epoll instances that description `id` watches
+    fn watched_epolls(&self, id: u32) -> Vec<u32> {
+        match self.files.descs.get(&id).map(|d| &d.kind) {
+            Some(Kind::Epoll { watch }) => watch
+                .keys()
+                .map(|&(_, d)| d)
+                .filter(|d| self.files.epolls.contains(d))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The longest chain of epoll instances from `id` on (itself counted) by `next`, and whether
+    /// `avoid` is in one. Past `EPOLL_CHAIN_MAX` the length says no more.
+    fn epoll_chain(
+        id: u32,
+        next: &dyn Fn(u32) -> Vec<u32>,
+        avoid: u32,
+        seen: &mut BTreeMap<u32, usize>,
+        depth: usize,
+    ) -> Option<usize> {
+        if id == avoid {
+            return None;
+        }
+        if let Some(&n) = seen.get(&id) {
+            return Some(n);
+        }
+        if depth >= EPOLL_CHAIN_MAX {
+            return Some(1);
+        }
+        let mut longest = 0;
+        for n in next(id) {
+            longest = longest.max(Self::epoll_chain(n, next, avoid, seen, depth + 1)?);
+        }
+        seen.insert(id, longest + 1);
+        Some(longest + 1)
+    }
+
+    /// Whether epoll instance `ep` may watch epoll instance `target`: no loop, and no chain
+    /// longer than Linux takes (ELOOP)
+    fn epoll_may_watch(&self, ep: u32, target: u32) -> bool {
+        // From the target down, which must not reach `ep`; and from `ep` up, to what watches it
+        let below = |d| self.watched_epolls(d);
+        let Some(down) = Self::epoll_chain(target, &below, ep, &mut BTreeMap::new(), 0) else {
+            return false;
+        };
+        let above = |d| {
+            (self.files.epolls.iter().copied())
+                .filter(|&e| self.watched_epolls(e).contains(&d))
+                .collect()
+        };
+        Self::epoll_chain(ep, &above, target, &mut BTreeMap::new(), 0)
+            .is_some_and(|up| up + down <= EPOLL_CHAIN_MAX)
     }
 
     /// ppoll: struct pollfd { int fd; short events; short revents }
@@ -199,9 +279,10 @@ impl Process {
             return Vec::new();
         };
         let epoch = self.epoch;
-        let mut now: Vec<(i32, u32)> = Vec::new();
-        for (&fd, w) in watch {
-            let Some((r, wr, hup)) = self.ready(fd) else {
+        let mut now: Vec<((i32, u32), u32)> = Vec::new();
+        let mut seen = Seen::new();
+        for (&key, w) in watch {
+            let Some((r, wr, hup)) = self.ready_desc(key.1, &mut seen, 1) else {
                 continue;
             };
             let mut got = 0;
@@ -214,7 +295,7 @@ impl Process {
             if hup {
                 got |= 0x10 | (w.events & 0x2000); // EPOLLHUP, EPOLLRDHUP
             }
-            now.push((fd, got));
+            now.push((key, got));
         }
         let Some(Desc {
             kind: Kind::Epoll { watch },
@@ -224,8 +305,8 @@ impl Process {
             return Vec::new();
         };
         let mut ready = Vec::new();
-        for (fd, got) in now {
-            let w = watch.get_mut(&fd).unwrap();
+        for (key, got) in now {
+            let w = watch.get_mut(&key).unwrap();
             // Edge-triggered: what it became ready for since it was last reported, and more input
             // in a descriptor that was never drained (a write to an eventfd that nobody reads is
             // an edge each time, as the kernel counts every wakeup of the file)
@@ -273,30 +354,39 @@ impl Process {
             self.u32_at(a[3]).unwrap_or(0),
             self.u64_at(a[3].wrapping_add(8)).unwrap_or(0),
         );
-        if self.files.get(a[2] as i32).is_none() {
+        let (op, fd) = (a[1], a[2] as i32);
+        let (Some(ep), Some(target)) = (self.files.desc_of(fd0), self.files.desc_of(fd)) else {
             return v(-EBADF);
+        };
+        if !self.files.epolls.contains(&ep) || ep == target {
+            return v(-EINVAL);
         }
+        if op == 1 && self.files.epolls.contains(&target) && !self.epoll_may_watch(ep, target) {
+            return v(-ELOOP);
+        }
+        let epoch = self.epoch;
         let Some(Desc {
             kind: Kind::Epoll { watch },
             ..
-        }) = self.files.get_mut(fd0)
+        }) = self.files.descs.get_mut(&ep)
         else {
-            return v(-EBADF);
+            return v(-EINVAL);
         };
-        match a[1] {
+        let key = (fd, target);
+        let new = crate::files::Watch {
+            events: ev,
+            data,
+            last: 0,
+            epoch,
+        };
+        match op {
+            1 if watch.contains_key(&key) => return v(-EEXIST),
+            2 | 3 if !watch.contains_key(&key) => return v(-ENOENT),
             1 | 3 => {
-                watch.insert(
-                    a[2] as i32,
-                    crate::files::Watch {
-                        events: ev,
-                        data,
-                        last: 0,
-                        epoch: self.epoch,
-                    },
-                );
+                watch.insert(key, new);
             },
             2 => {
-                watch.remove(&(a[2] as i32));
+                watch.remove(&key);
             },
             _ => return v(-EINVAL),
         }
@@ -312,7 +402,7 @@ impl Process {
             let n = ready.len();
             for (i, &(ev, data)) in ready[..n].iter().enumerate() {
                 // struct epoll_event on arm64: u32 events, 4 bytes of padding, u64 data
-                let at = a[1] + 16 * i as u64;
+                let at = a[1].wrapping_add(16 * i as u64);
                 self.put_u32(at, ev);
                 self.put_u64(at.wrapping_add(8), data);
             }

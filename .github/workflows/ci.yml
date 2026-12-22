@@ -52,7 +52,7 @@ jobs:
           rustup target add wasm32-unknown-unknown
           rustup component add rust-src
       # The dependencies, compiled: restored everywhere, saved by main only (build/ is the target dir)
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> build"
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -143,7 +143,7 @@ jobs:
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
       # The dependencies, compiled: restored everywhere, saved by main only (build/ is the target dir)
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> build"
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -164,6 +164,8 @@ jobs:
     env:
       LINUX_VERSION: 6.18.60
       LINUX_SHA256: 3c2f44ef6acc021a7ad444d9a2e6ec1ef488ff09368793d0004a6080f69d621e
+      BUSYBOX_VERSION: 1.36.1
+      BUSYBOX_SHA256: b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314
     steps:
       - uses: actions/checkout@v7
       # Ubuntu packages, from GitHub's cache (the packages job fetched them there)
@@ -178,7 +180,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> build"
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -205,8 +207,10 @@ jobs:
         run: sh tests/linux/free-pages.sh build-linux
       - name: Build busybox + glibc rootfs
         run: |
-          git clone --depth 1 https://github.com/mirror/busybox "$RUNNER_TEMP/busybox"
-          sh tests/linux/build-rootfs.sh "$RUNNER_TEMP/busybox" build-linux
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/busybox.tar.bz2" "https://busybox.net/downloads/busybox-$BUSYBOX_VERSION.tar.bz2"
+          echo "$BUSYBOX_SHA256  $RUNNER_TEMP/busybox.tar.bz2" | sha256sum -c -
+          tar xjf "$RUNNER_TEMP/busybox.tar.bz2" -C "$RUNNER_TEMP"
+          sh tests/linux/build-rootfs.sh "$RUNNER_TEMP/busybox-$BUSYBOX_VERSION" build-linux
       - name: Userspace matches qemu-aarch64
         run: |
           if ! sh tests/linux/userspace.sh build-linux > userspace.log 2>&1; then
@@ -288,7 +292,7 @@ jobs:
         run: |
           rustup target add wasm32-unknown-unknown
       # The classes build the same thing: one of them saves the cache they all restore
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> build"
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.classes == 'int' }}
@@ -334,7 +338,7 @@ jobs:
           sudo pip install --break-system-packages zstandard
           rustup target add wasm32-unknown-unknown
           rustup component add rust-src
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> build"
           save-if: ${{ github.ref == 'refs/heads/main' }}

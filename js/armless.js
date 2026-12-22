@@ -168,10 +168,25 @@
       () => new Promise((r) => setImmediate(r)) :
       () => new Promise((r) => { const ch = new MessageChannel(); ch.port1.onmessage = () => r(); ch.port2.postMessage(0); });
 
-    listen(async (msg) => {
+    // A trap (or anything thrown) ends this CPU: said to the page, and counted as exited so a pause
+    // doesn't wait for it. In a browser a rejected promise would never reach worker.onerror.
+    listen((msg) => {
       if (!msg || !msg.module) return;
-      const { memory, index } = msg;
       const ctrl = new Int32Array(msg.ctrl);
+      let dead = false;
+      const crashed = (err) => {
+        if (dead) return;
+        dead = true;
+        post({ t: "error", msg: `armless: CPU ${msg.index} crashed: ${err && err.stack || err}` });
+        Atomics.add(ctrl, 3, 1);
+        Atomics.notify(ctrl, 3);
+        post({ t: "exit" });
+      };
+      cpu(msg, ctrl, crashed).catch(crashed);
+    });
+
+    async function cpu(msg, ctrl, crashed) {
+      const { memory, index } = msg;
       // This CPU's words of the shared statistics (same layout as STAT_*: this is stringified)
       const stat = new Float64Array(msg.stats, index * 8 * 8, 8);
       const offset = performance.timeOrigin - msg.time_origin;
@@ -209,8 +224,12 @@
           compiling++;
           WebAssembly.instantiate(code, { e: jit_imports }).then((r) => {
             compiling--;
-            table.set(slot, r.instance.exports.f);
-            exports.armless_jit_ready(slot);
+            try {
+              table.set(slot, r.instance.exports.f);
+              exports.armless_jit_ready(slot);
+            } catch (err) {
+              crashed(err);
+            }
           }, (err) => {
             compiling--;
             post({ t: "log", msg: `armless: JIT module failed on CPU ${index}: ${err}` });
@@ -289,7 +308,7 @@
       Atomics.add(ctrl, 3, 1);
       Atomics.notify(ctrl, 3);
       post({ t: "exit" });
-    });
+    }
   }
 
   function worker_source() {
@@ -404,7 +423,9 @@
       tunnels: (o.tunnels || []).map((t) => ({ ...t, host: t.host?.toLowerCase() })),
       // What the guest's requests and WebSockets may reach: `allow({ url, host, port, kind })`
       // (true, false or a promise of one) decides alone; otherwise private, loopback and
-      // link-local destinations are refused unless `allow_private`
+      // link-local destinations are refused unless `allow_private`.
+      // In a browser fetch() follows redirects out of sight: `allow` can't stop the request a
+      // redirect makes, only (asked again, with where it ended) keep the answer from the guest
       allow: typeof o.allow === "function" ? o.allow : null,
       allow_private: !!o.allow_private,
     };
@@ -539,8 +560,16 @@
       super();
       this.options = options = { memory_mb: 512, cpus: 1, console: true, jit: true, autostart: true, ...options };
       this.cpus = options.cpus | 0 || 1;
+      // The CPUs are to run (they may be held still by a save or a restore: see _exclusive)
       this.running = false;
       this.stopped = false;
+      this.destroyed = false;
+      // A CPU trapped: the machine can't run, be saved or restored
+      this.crashed = false;
+      // A restore failed part way: the machine can't run until one succeeds
+      this._partial = false;
+      this._held = false;
+      this._queue = Promise.resolve();
       // Running a program with no kernel (the `user` or `user_state` option)
       this.user = false;
       this._conns = new Map();
@@ -553,6 +582,8 @@
       this._interval = null;
       this._draining = false;
       this.ready = this._init().catch((e) => {
+        // What fails because destroy() came first is no one's error
+        if (this.destroyed) return this;
         this.emit("error", e);
         throw e;
       });
@@ -571,6 +602,7 @@
       const src = smp ? (o.wasm_smp || String(o.wasm || "armless.wasm").replace(/armless\.wasm$/, "armless-smp.wasm")) :
         (o.wasm || "armless.wasm");
       this.module = await compile(src);
+      if (this.destroyed) return this;
       this.table = new WebAssembly.Table({ element: "anyfunc", initial: TABLE_SIZE });
       const env = {
         __indirect_function_table: this.table,
@@ -587,6 +619,7 @@
         env.memory = this.memory;
       }
       this.instance = await WebAssembly.instantiate(this.module, { env });
+      if (this.destroyed) return this;
       const e = this.exports = this.instance.exports;
       if (!smp) this.memory = e.memory;
       if (e.__wasm_init_tls) {
@@ -603,6 +636,7 @@
       // RAM past 3 GiB goes on above 4 GiB, in memories of its own (4 GiB each)
       const banks = e.armless_banks_needed ? e.armless_banks_needed(o.memory_mb) : 0;
       if (banks) await this._make_banks(banks, smp);
+      if (this.destroyed) return this;
 
       const flags = (o.console !== false ? DEV_CONSOLE : 0) | (o.filesystem ? DEV_FS : 0) | (o.network ? DEV_NET : 0)
         | (o.free_page_reporting ? DEV_BALLOON : 0);
@@ -618,6 +652,8 @@
       }
       // Decompressed file contents kept in this page (the guest caches what it uses itself)
       if (o.fs_cache_mb != null) e.armless_set_fs_cache(o.fs_cache_mb >>> 0);
+      // What the guest's writes to the filesystem may keep in this page (no limit by default)
+      if (o.fs_write_limit_mb != null) this.set_fs_write_limit(o.fs_write_limit_mb * 2 ** 20);
       // Pre-decoded instructions each CPU keeps (24 MiB by default): what the interpreter runs from
       if (o.predecode_mb != null && e.armless_set_predecode) e.armless_set_predecode(o.predecode_mb >>> 0);
       // Testing aid: every block is compiled before it first runs
@@ -630,6 +666,7 @@
         const fsj = o.filesystem.json ?? o.filesystem.basefs;
         const json = typeof fsj === "object" && !(fsj instanceof ArrayBuffer) && !ArrayBuffer.isView(fsj) && fsj.url === undefined ?
           utf8.encode(JSON.stringify(fsj)) : await load(fsj?.url ?? fsj);
+        if (this.destroyed) return this;
         this._with_bytes(json, (p, n) => {
           if (e.armless_fs_load(p, n) !== 0) throw new Error("armless: filesystem: " + this._error());
         });
@@ -640,6 +677,7 @@
       if (user && !e.armless_user_exec) throw new Error("armless: this build has no user mode");
       if (o.initial_state) {
         await this._restore(o.initial_state.url ?? o.initial_state);
+        if (this.destroyed) return this;
         this._seed();
         if (o.user_state) await this._user_restore(o.user_state.url ?? o.user_state, o.user_asleep_ms);
       } else {
@@ -647,6 +685,7 @@
         if (o.user) await this._user_exec(o.user);
         else if (o.boot) await this._boot(o.boot);
       }
+      if (this.destroyed) return this;
       if (o.network) {
         this._web_options = web_options(o.network);
         this._web = new Map();
@@ -654,6 +693,7 @@
           const tls = this._web_options.tls;
           const json = typeof tls === "object" && !(tls instanceof ArrayBuffer) && !ArrayBuffer.isView(tls) ?
             utf8.encode(JSON.stringify(tls)) : await load(tls);
+          if (this.destroyed) return this;
           this._with_bytes(json, (p, n) => {
             if (e.armless_tls(p, n) !== 0) throw new Error("armless: tls: " + this._error());
           });
@@ -756,6 +796,17 @@
       return Object.keys(SMP_POLICIES).find((k) => SMP_POLICIES[k] === before) ?? null;
     }
 
+    /**
+     * Holds what the guest's writes to the filesystem keep in this page to `bytes` more than they
+     * keep now (null or negative: no limit, the default): a write past it fails in the guest. The
+     * limit stays across restores. Also the `fs_write_limit_mb` option.
+     */
+    set_fs_write_limit(bytes) {
+      const e = this.exports;
+      if (!e.armless_set_fs_write_limit) throw new Error("armless: this build has no filesystem write limit");
+      if (e.armless_set_fs_write_limit(bytes ?? -1) !== 0) throw new Error("armless: " + this._error());
+    }
+
     /** A sample of the memory without the scan (cheap), when `debug` is on: kept in `this.debug.samples`, the last 400. */
     _debug_sample(label) {
       if (!this.debug) return;
@@ -771,21 +822,36 @@
     async _restore(src) {
       const e = this.exports;
       let begun = false;
+      // The first bytes, kept until there are enough to tell zstd from not: a network's first
+      // chunk can be shorter than zstd's magic number
+      let head = new Uint8Array(0);
       const file = typeof src === "string" ? src : "initial_state";
+      const feed = (bytes) => this._with_bytes(bytes, (p, n) => {
+        if (e.armless_state_feed(p, n) !== 0) throw new Error("armless: snapshot: " + this._error());
+      });
+      const begin = () => {
+        begun = true;
+        const zstd = head[0] === 0x28 && head[1] === 0xb5 && head[2] === 0x2f && head[3] === 0xfd;
+        e.armless_state_begin(zstd ? 1 : 0);
+        // From here the machine may be part old, part new, until armless_state_finish
+        this._partial = true;
+        feed(head);
+      };
       await stream(src, (chunk) => {
-        if (!begun) {
-          begun = true;
-          const zstd = chunk[0] === 0x28 && chunk[1] === 0xb5 && chunk[2] === 0x2f && chunk[3] === 0xfd;
-          e.armless_state_begin(zstd ? 1 : 0);
-        }
-        this._with_bytes(chunk, (p, n) => {
-          if (e.armless_state_feed(p, n) !== 0) throw new Error("armless: snapshot: " + this._error());
-        });
+        if (this.destroyed) throw new Error("armless: destroyed");
+        if (begun) return feed(chunk);
+        const joined = new Uint8Array(head.length + chunk.length);
+        joined.set(head);
+        joined.set(chunk, head.length);
+        head = joined;
+        if (head.length >= 4) begin();
       }, (loaded, total) => {
         this.emit("progress", { file, loaded, total });
         this.emit("download-progress", { file_name: file, loaded, total, lengthComputable: total > 0 });
       });
+      if (!begun) begin();
       if (e.armless_state_finish() !== 0) throw new Error("armless: snapshot: " + this._error());
+      this._partial = false;
       this._debug_sample("restored");
     }
 
@@ -816,6 +882,7 @@
         if (r < 0) throw new Error("armless: boot: " + this._error());
         this._drain();
         await this._blobs_settled();
+        if (this.destroyed) return;
       }
     }
 
@@ -956,11 +1023,13 @@
      */
     async save_process() {
       await this.ready;
-      if (!this.user) throw new Error("armless: no user-mode process");
-      const e = this.exports;
-      const n = e.armless_user_save();
-      if (n === 0) throw new Error("armless: " + this._error());
-      return new Uint8Array(this.memory.buffer, (e.armless_buf() >>> 0), n).slice();
+      return this._exclusive(() => {
+        if (!this.user) throw new Error("armless: no user-mode process");
+        const e = this.exports;
+        const n = e.armless_user_save();
+        if (n === 0) throw new Error("armless: " + this._error());
+        return new Uint8Array(this.memory.buffer, (e.armless_buf() >>> 0), n).slice();
+      });
     }
 
     /**
@@ -1085,20 +1154,88 @@
 
     /** Start (or continue) running the machine. */
     run() {
-      if (this.running || this.stopped) return;
+      // (During a restore the machine is partial and held: it runs once the restore succeeds)
+      if (this.running || this.stopped || (this._partial && !this._held)) return;
       this.running = true;
-      if (this.cpus > 1) this._start_workers();
-      else this._schedule(0);
+      // Held still by a save or a restore: it starts them when it is done
+      if (!this._held) this._start();
       this.emit("emulator-started");
       this.emit("started");
     }
 
     /** Pause the machine (it can be continued with run()). */
     async stop() {
-      if (!this.running) return;
+      if (this.destroyed || this.crashed) return;
       this.running = false;
-      if (this.cpus > 1) await this._pause();
       this._cancel();
+      if (this.cpus === 1) return;
+      // Several CPUs: resolves once each has parked (after a save or a restore under way)
+      try {
+        await this._exclusive(() => {});
+      } catch (e) {
+        if (!this.destroyed && !this.crashed) throw e;
+      }
+    }
+
+    _start() {
+      if (this.cpus > 1) this._start_workers().catch((e) => this._fail(e));
+      else this._schedule(0);
+    }
+
+    /**
+     * Runs `fn` with the CPUs held still, one at a time: saves, restores and pauses never overlap.
+     * The CPUs go on afterwards if they are to run then (`running`, as run() and stop() left it).
+     */
+    _exclusive(fn) {
+      const alive = () => {
+        if (this.destroyed) throw new Error("armless: destroyed");
+        if (this.crashed) throw new Error("armless: the machine has crashed");
+      };
+      const done = this._queue.then(async () => {
+        alive();
+        this._held = true;
+        try {
+          this._cancel();
+          if (this.cpus > 1) await this._pause();
+          alive();
+          return await fn();
+        } finally {
+          this._held = false;
+          if (this.running && !this.stopped && !this._partial) this._start();
+        }
+      });
+      this._queue = done.then(() => {}, () => {});
+      return done;
+    }
+
+    /** A CPU trapped (or the loader failed running it): the machine stops for good. */
+    _fail(err) {
+      if (this.crashed || this.destroyed) return;
+      this.crashed = true;
+      this.running = false;
+      this.stopped = true;
+      this._cancel();
+      clearInterval(this._interval);
+      clearInterval(this._debug_timer);
+      this._end_workers();
+      const message = String(err && err.message || err);
+      this.emit("error", err instanceof Error ? err : new Error(message));
+      let pc;
+      try {
+        this._drain();
+        pc = this.exports.armless_pc();
+      } catch { /* the instance may be unusable */ }
+      this.emit("stop", { reason: "fault", pc, message });
+    }
+
+    _end_workers() {
+      if (this._ctrl) {
+        Atomics.store(this._ctrl, CTRL_QUIT, 1);
+        Atomics.notify(this._ctrl, CTRL_PAUSE);
+      }
+      // Terminated too: one may be spinning on a lock a crashed CPU holds
+      for (const w of this._workers) w.terminate();
+      this._workers = [];
     }
 
     _cancel() {
@@ -1127,7 +1264,7 @@
     }
 
     _schedule(delay) {
-      if (!this.running || this.cpus > 1) return;
+      if (!this.running || this._held || this.cpus > 1) return;
       this._cancel();
       if (delay <= 0 && typeof setImmediate === "function") {
         this._timer = setImmediate(() => this._slice());
@@ -1148,7 +1285,15 @@
 
     _slice() {
       this._timer = null;
-      if (!this.running) return;
+      if (!this.running || this._held) return;
+      try {
+        this._run_slice();
+      } catch (e) {
+        this._fail(e);
+      }
+    }
+
+    _run_slice() {
       if (this.user) return this._user_slice();
       const e = this.exports;
       const t0 = performance.now();
@@ -1192,6 +1337,8 @@
         const stack = e.armless_alloc_aligned(STACK_SIZE, 16);
         const tls = e.armless_alloc_aligned(e.__tls_size.value, e.__tls_align.value);
         const w = await spawn_worker((msg) => this._worker_message(i, msg));
+        // destroy() (or a crash) came while it started
+        if (this.destroyed || this.crashed) return w.terminate();
         this._workers.push(w);
         w.post({
           module: this.module, memory: this.memory, index: i,
@@ -1250,9 +1397,9 @@
           break;
         }
         case "log": console.warn(msg.msg); break;
-        case "error": this.emit("error", new Error(msg.msg)); break;
+        case "error": this._fail(new Error(msg.msg)); break;
         case "stop":
-          if (!this.stopped) {
+          if (!this.stopped && !this.destroyed) {
             this.exports.armless_smp_stop();
             this._stopped(msg.result);
           }
@@ -1267,7 +1414,8 @@
       Atomics.store(ctrl, CTRL_PAUSE, 1);
       const mem32 = new Int32Array(this.memory.buffer);
       for (let i = 0; i < this.cpus; i++) Atomics.notify(mem32, this.exports.armless_smp_wake_addr(i) >>> 2);
-      while (Atomics.load(ctrl, CTRL_PARKED) + Atomics.load(ctrl, CTRL_EXITED) < this.cpus) await sleep(1);
+      while (!this.destroyed && !this.crashed &&
+        Atomics.load(ctrl, CTRL_PARKED) + Atomics.load(ctrl, CTRL_EXITED) < this.cpus) await sleep(1);
     }
 
     // --------------------------------------------------------- host input
@@ -1329,10 +1477,9 @@
      */
     async save_state_pieces() {
       await this.ready;
-      const e = this.exports;
-      const was_running = this.running;
-      if (this.cpus > 1) await this._pause();
-      try {
+      return this._exclusive(() => {
+        if (this._partial) throw new Error("armless: snapshot: a restore failed, the machine is incomplete");
+        const e = this.exports;
         // A machine built before the snapshot came in pieces: the one buffer
         if (!e.armless_save_begin) {
           const n = e.armless_save_state();
@@ -1352,12 +1499,7 @@
         }
         this._debug_sample("save ends");
         return pieces;
-      } finally {
-        if (this.cpus > 1 && was_running) {
-          Atomics.store(this._ctrl, CTRL_PAUSE, 0);
-          Atomics.notify(this._ctrl, CTRL_PAUSE);
-        }
-      }
+      });
     }
 
     /** A snapshot of the machine (uncompressed), in one buffer (see save_state_pieces). */
@@ -1378,21 +1520,38 @@
      * Replace the machine's state with a snapshot (ArrayBuffer, bytes or URL), and in user mode the
      * process with `user_state`, saved with it (without one, no process runs: a kernel would).
      * `user_asleep_ms` is how long they were saved for (see `user_state` above).
+     *
+     * If it fails before the machine was touched (a snapshot that doesn't fit it), the machine
+     * goes on as it was. If it fails later, part of the old state is gone: the machine stays
+     * stopped, and run() does nothing until a restore succeeds.
      */
     async restore_state(src, { user_state, user_asleep_ms } = {}) {
       await this.ready;
-      const was_running = this.running;
-      await this.stop();
-      await this._restore(src);
-      this._seed();
-      this.user = false;
-      this._user_idle = false;
-      if (user_state) await this._user_restore(user_state.url ?? user_state, user_asleep_ms);
-      this._drain();
-      if (was_running) this.run();
+      return this._exclusive(async () => {
+        const was_partial = this._partial;
+        try {
+          await this._restore(src);
+          this._seed();
+          this.user = false;
+          this._user_idle = false;
+          if (user_state) {
+            this._partial = true;
+            await this._user_restore(user_state.url ?? user_state, user_asleep_ms);
+            this._partial = false;
+          }
+        } catch (e) {
+          // Refused by the snapshot's header (src/vm.rs, StateLoader): nothing was written yet
+          if (!was_partial && /not an armless snapshot|was saved with|restore it onto RAM/.test(e.message)) this._partial = false;
+          if (this._partial) this.running = false;
+          throw e;
+        }
+        this._drain();
+      });
     }
 
     destroy() {
+      if (this.destroyed) return;
+      this.destroyed = true;
       this.running = false;
       this.stopped = true;
       this._cancel();
@@ -1404,8 +1563,20 @@
         Atomics.notify(this._ctrl, CTRL_PAUSE);
         this.exports.armless_smp_stop();
       }
-      for (const w of this._workers) w.terminate();
-      this._workers = [];
+      this._end_workers();
+      // The guest's connections end with it: what holds something for one (a WebSocket, a GPU
+      // device) lets it go
+      for (const conn of [...this._conns.values()]) {
+        if (conn.state === "closed") continue;
+        conn.state = "closed";
+        conn.emit("close");
+      }
+      this._conns.clear();
+      for (const w of this._web?.values() || []) {
+        w.abort?.abort();
+        if (w.socket && w.socket.readyState <= 1) w.socket.close();
+      }
+      this._web?.clear();
     }
 
     /** Instructions executed so far. */
@@ -1551,8 +1722,16 @@
           break;
         }
         case 11: {
-          const socket = this._web?.get(id)?.socket;
-          if (socket?.readyState === 1) socket.send(port ? new TextDecoder().decode(data) : data.slice());
+          // A guest's WebSocket message: the guest may send more once it has left the socket's
+          // buffer (or at once when there is no open socket to take it). An empty one counts 1.
+          const w = this._web?.get(id);
+          const n = Math.max(data.length, 1);
+          if (w?.socket?.readyState !== 1) {
+            this._call("armless_tcp_consumed", id, n);
+            break;
+          }
+          w.socket.send(port ? new TextDecoder().decode(data) : data.slice());
+          (w.sent ??= this._consume_when_sent(w.socket, id))(n);
           break;
         }
         case 12: {
@@ -1582,8 +1761,13 @@
       try {
         const r = await this._web_options.fetch(url, {
           method: "GET", headers: h, signal: w.abort?.signal,
-          credentials: "omit", referrerPolicy: "no-referrer", redirect: "follow", cache: RANGE_CACHE,
+          // As for the request itself: followed only where a browser does it out of sight
+          credentials: "omit", referrerPolicy: "no-referrer", redirect: SERVER_SIDE ? "manual" : "follow", cache: RANGE_CACHE,
         });
+        if (!SERVER_SIDE && r.redirected && r.url && await egress_refusal(this._web_options, r.url, "http")) {
+          r.body?.cancel().catch(() => {});
+          return null;
+        }
         const total = r.status === 206 ? /\/(\d+)\s*$/.exec(r.headers.get("content-range") || "")?.[1] : null;
         r.body?.cancel().catch(() => {});
         return total ?? null;
@@ -1634,6 +1818,16 @@
         return fail(`the browser could not fetch ${target} (the server must allow CORS): ${err}`);
       }
       if (this._web.get(id) !== w) return;
+      // A browser follows redirects itself, so `allow` (or the private-address rule) can't stop
+      // the request to where one leads: what it answered is checked here, and kept from the guest
+      if (!SERVER_SIDE && response.redirected && response.url) {
+        const refused_end = await egress_refusal(o, response.url, "http");
+        if (refused_end) {
+          w.abort?.abort();
+          return fail(refused_end);
+        }
+        if (this._web.get(id) !== w) return;
+      }
       // A redirect the browser followed (it hides each one): the guest is told where it ended, as
       // a 307 to there, rather than handed the end's response as the first URL's. Clients that
       // need to see the redirect (Ollama's downloads take the Location of a registry's blob URL)
@@ -1739,30 +1933,41 @@
       };
       // A WebSocket can't half-close: the guest finishing its side closes it
       conn.consume_later = true;
-      let unsent = 0; // bytes sent to the WebSocket, not yet said consumed
-      let waiting = false; // a settle() is scheduled
-      const settle = () => {
-        waiting = false;
-        // What has left the WebSocket's buffer is consumed; the guest's window opens again
-        const left = socket.readyState === 1 ? socket.bufferedAmount : 0;
-        const done = unsent - Math.min(unsent, left);
-        if (done > 0) {
-          unsent -= done;
-          if (conn.state !== "closed") this._call("armless_tcp_consumed", conn.id, done);
-          this._poke();
-        }
-        if (unsent > 0 && socket.readyState === 1 && !waiting) {
-          waiting = true;
-          setTimeout(settle, 5);
-        }
-      };
+      const sent = this._consume_when_sent(socket, conn.id, () => conn.state !== "closed");
       conn.on("data", (bytes) => {
         if (socket.readyState === 1) socket.send(bytes);
-        unsent += bytes.length;
-        settle();
+        sent(bytes.length);
       });
       conn.on("end", () => socket.readyState <= 1 && socket.close(1000));
       conn.on("close", () => socket.readyState <= 1 && socket.close(1000));
+    }
+
+    /**
+     * Flow control for bytes handed to a WebSocket's send(): the function returned takes their
+     * count, and says them consumed (the guest's window opens again) once they have left the
+     * socket's buffer, or the socket has closed.
+     */
+    _consume_when_sent(socket, id, wanted = () => true) {
+      let unsent = 0; // bytes sent to the WebSocket, not yet said consumed
+      let waiting = false; // a settle() is scheduled
+      const settle = () => {
+        if (this.destroyed || this.crashed) return;
+        const left = socket.readyState === 1 ? socket.bufferedAmount || 0 : 0;
+        const done = unsent - Math.min(unsent, left);
+        if (done > 0) {
+          unsent -= done;
+          if (wanted()) this._call("armless_tcp_consumed", id, done);
+          this._poke();
+        }
+        if (unsent > 0 && !waiting) {
+          waiting = true;
+          setTimeout(() => { waiting = false; settle(); }, 5);
+        }
+      };
+      return (n) => {
+        unsent += n;
+        settle();
+      };
     }
 
     /** One of the guest's WebSockets, opened with the page's WebSocket. */

@@ -11,6 +11,8 @@ use crate::smp::{self, Machine};
 
 #[allow(unsafe_code, unsafe_op_in_unsafe_fn)]
 mod interp;
+#[cfg(test)]
+mod regress_tests;
 #[cfg(armless_hvf)]
 mod hv;
 #[cfg(armless_hw)]
@@ -1206,6 +1208,7 @@ impl<H: Host> Cpu<H> {
     #[allow(unsafe_code)]
     fn step_page(&mut self, start: u64, max: u64) -> (Res<u64>, u64) {
         debug_assert_eq!(start, self.pc);
+        let mut start = start;
         let idx = ((start & 0xfff) >> 2) as usize;
         // The ops of the page `start` is in, if it is the current one of the cache (`Cache::current`).
         let f = &self.fast[self.el as usize];
@@ -1217,7 +1220,11 @@ impl<H: Host> Cpu<H> {
         // SAFETY: `ops` is the current page's ops, which stay allocated (see `Cache::drop_page`), and `idx`
         // is an index in the page.
         if ops.is_null() || unsafe { (*ops.add(idx)).k } == crate::predecode::K::Miss {
-            // Not decoded yet, dropped by a store, or not the page of the last fetch.
+            // Not decoded yet, dropped by a store, or not the page of the last fetch. A branch
+            // to a tagged address lands here too (no tag of the fetch path holds one), and goes
+            // on at the clean one (`clean_pc`; the offset in the page is the same).
+            start = self.clean_pc(start);
+            self.pc = start;
             match self.fetch_decoded_slow(start) {
                 Ok(p) => ops = p,
                 Err(x) => {
@@ -1620,6 +1627,38 @@ impl<H: Host> Cpu<H> {
         self.mem.cmpxchg(pa, size, expected, new)
     }
 
+    /// The machine, for a narrow atomic to take `pair_lock` of: only where a 16-byte one needs it.
+    #[inline]
+    pub(crate) fn pair_locked(&self) -> Option<Arc<Machine>> {
+        (!crate::ram::has_cas128()).then(|| self.machine.clone())
+    }
+
+    /// The 16-byte compare-and-swap of RAM at the aligned physical address `pa` (CASP and STXP with
+    /// several CPUs): what was there, `new` stored if that is `expected`.
+    pub(crate) fn ram_cmpxchg_pair(&mut self, pa: u64, expected: u128, new: u128) -> u128 {
+        let old = match self.mem.cmpxchg128(pa, expected, new) {
+            Some(old) => old,
+            None => {
+                let m = self.machine.clone();
+                let _guard = m.pair_lock(pa).lock();
+                let old = self.ram_load_atomic(pa, 8) as u128
+                    | (self.ram_load_atomic(pa + 8, 8) as u128) << 64;
+                if old == expected {
+                    self.mem.store(pa, 8, new as u64);
+                    self.mem.store(pa + 8, 8, (new >> 64) as u64);
+                }
+                old
+            },
+        };
+        if old == expected {
+            self.code_written(pa, 16);
+            if self.excl().is_some_and(|e| e & !0x3f == pa & !0x3f) {
+                self.set_excl(None);
+            }
+        }
+        old
+    }
+
     /// Atomic load of guest RAM at an aligned physical address that lies in RAM.
     fn ram_load_atomic(&self, pa: u64, size: u32) -> u64 {
         self.mem.load_atomic(pa, size).unwrap_or(0)
@@ -1641,6 +1680,8 @@ impl<H: Host> Cpu<H> {
         let pa = self.translate(va, crate::mmu::Access::Write, false)?;
         if self.machine.ncpus > 1 && self.mem.holds(pa, size as u64) {
             // Several CPUs: compare-and-swap until no other CPU got in between.
+            let locked = self.pair_locked();
+            let _guard = locked.as_ref().map(|m| m.pair_lock(pa).lock());
             let mut old = self.ram_load_atomic(pa, size);
             loop {
                 let Some(new) = f(old) else {

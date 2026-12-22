@@ -250,6 +250,20 @@ pub extern "C" fn armless_set_fs_cache(mb: u32) {
     vm().board.set_fs_cache((mb as usize) << 20);
 }
 
+/// Holds what the guest's writes keep in the module's memory to `bytes` more than they keep now
+/// (negative: no limit, as by default); see `Board::set_fs_write_limit`. It stays across restores
+/// and `armless_fs_load`. 0, or -1 if the machine has no filesystem.
+#[no_mangle]
+pub extern "C" fn armless_set_fs_write_limit(bytes: f64) -> i32 {
+    let limit = (bytes >= 0.0).then_some(bytes as u64);
+    if vm().board.set_fs_write_limit(limit) {
+        0
+    } else {
+        set_error("this machine has no 9p filesystem");
+        -1
+    }
+}
+
 /// The most each CPU keeps of pre-decoded instructions, in MiB (24 by default). Set before the machine runs:
 /// what a CPU allocated past it stays.
 #[no_mangle]

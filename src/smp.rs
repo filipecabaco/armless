@@ -34,6 +34,9 @@ fn zeroed_flags(n: usize) -> Vec<AtomicU8> {
 
 pub const MAX_CPUS: usize = 8;
 
+/// Locks of `Machine::pair_lock`, by the 16 bytes an atomic touches.
+const PAIR_LOCKS: usize = 64;
+
 /// A minimal spinlock: critical sections here are a few hundred instructions.
 pub struct SpinLock<T> {
     locked: AtomicBool,
@@ -334,8 +337,10 @@ pub struct Machine {
     pub tlb_gen: AtomicU64,
     pub tlb_ring: SpinLock<[u64; TLB_RING]>,
     pub stop: AtomicU32,
-    /// Serialises STXP/LDXP-paired updates (no 128-bit atomics in wasm).
-    pub pair_lock: SpinLock<()>,
+    /// Where the host has no 16-byte compare-and-swap (`ram::has_cas128`: wasm), what makes the
+    /// guest's 16-byte atomics atomic: they and all narrower atomics take the lock of the 16 bytes
+    /// they touch (`pair_lock`). A plain store to those bytes does not, and can still be lost.
+    pair_locks: [SpinLock<()>; PAIR_LOCKS],
     /// Instruction-cache invalidations (IC IVAU / IC IALLU), for other CPUs'
     /// JIT code: a ring of physical page numbers (CODE_ALL = everything).
     pub code_inval: SpinLock<CodeInval>,
@@ -401,7 +406,7 @@ impl Machine {
             tlb_gen: AtomicU64::new(0),
             tlb_ring: SpinLock::new([TLB_ALL; TLB_RING]),
             stop: AtomicU32::new(STOP_NONE),
-            pair_lock: SpinLock::new(()),
+            pair_locks: std::array::from_fn(|_| SpinLock::new(())),
             code_inval: SpinLock::new(CodeInval::default()),
             stats: Default::default(),
             waits: Default::default(),
@@ -420,6 +425,11 @@ impl Machine {
             c.attn.store(1, Ordering::Relaxed);
         }
         m
+    }
+
+    /// The lock of the 16 bytes holding physical address `pa` (see `pair_locks`).
+    pub fn pair_lock(&self, pa: u64) -> &SpinLock<()> {
+        &self.pair_locks[(pa >> 4) as usize % PAIR_LOCKS]
     }
 
     pub fn set_waker(&self, waker: Waker) {

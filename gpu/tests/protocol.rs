@@ -289,3 +289,27 @@ fn many_large_writes_are_flushed_as_they_pile_up_and_the_last_one_stands() {
     assert_eq!(c.read_buffer(v, n - 4, 4).unwrap(), [5, 5, 5, 5]);
     c.finish().unwrap();
 }
+
+#[test]
+fn a_shader_that_would_overflow_the_compiler_is_an_error_not_a_crash() {
+    let Some(mut c) = client() else { return };
+    // Past the bound on a statement's operators, and on the source
+    for src in [
+        format!("@compute @workgroup_size(1) fn main() {{ var y = 1; let x = y{}; }}", "+y".repeat(100_000)),
+        format!("@compute @workgroup_size(1) fn main() {{}}{}", " ".repeat(256 << 10)),
+    ] {
+        c.create_shader(&src).unwrap();
+        let e = c.finish().unwrap_err().to_string();
+        assert!(e.contains("CreateShader"), "{e}");
+    }
+    // The deepest let through compiles or is refused by the compiler, on any build's stack
+    let chain = format!(
+        "@group(0) @binding(0) var<storage, read_write> o: array<i32>;\n\
+         @compute @workgroup_size(1) fn main() {{ var y = 1; o[0] = y{}; }}",
+        "+y".repeat(4000)
+    );
+    let shader = c.create_shader(&chain).unwrap();
+    c.create_pipeline(shader, "main").unwrap();
+    let _ = c.finish();
+    c.finish().unwrap();
+}

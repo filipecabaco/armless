@@ -23,17 +23,23 @@ on:
         default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
-  release:
+  # Builds with a read-only token, not kept on disk: every dependency's build script runs here.
+  # Publishing, which needs a token that writes, is a job of its own that builds nothing.
+  build:
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Version
         id: version
         env:
@@ -46,7 +52,7 @@ jobs:
           fi
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
           tag="armless-v$version"
-          if gh release view "$tag" >/dev/null 2>&1 || git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+          if gh release view "$tag" >/dev/null 2>&1 || gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
             echo "$tag is already released; nothing to do"
           else
             echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -70,11 +76,29 @@ jobs:
           cp js/armless.js js/armless-gpu.js build/armless.wasm build/armless-smp.wasm LICENSE docs/armless.md docs/gpu.md dist/armless-web/
           tar -C dist -czf dist/armless-web.tar.gz armless-web
           ls -la dist/armless-web dist/armless-web.tar.gz
-      - name: Publish
+      - uses: actions/upload-artifact@v7
         if: steps.version.outputs.tag
+        with:
+          name: release
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: needs.build.outputs.tag
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: dist
+      - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-          tag: ${{ steps.version.outputs.tag }}
+          GH_REPO: ${{ github.repository }}
+          tag: ${{ needs.build.outputs.tag }}
         run: |
           if [ "$tag" = armless-snapshot ]; then
             gh release delete "$tag" --yes --cleanup-tag || true

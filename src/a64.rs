@@ -5,7 +5,13 @@
 //! which is also what real hardware does for unallocated encodings.
 
 use crate::bits::{bit, decode_bit_masks, field, ones, sext, trunc};
+use std::sync::atomic::{
+    fence,
+    Ordering::{Acquire, Release, SeqCst},
+};
+
 use crate::board::Host;
+
 use crate::cpu::{ec, Cpu, Event, Res, StopReason};
 use crate::sysreg::{self as sr, id};
 
@@ -693,26 +699,38 @@ impl<H: Host> Cpu<H> {
                 // With several CPUs, other CPUs' JIT code must follow
                 // instruction-cache invalidations (CTR_EL0.DIC is 0 then).
                 sr::IC_IVAU if self.machine.ncpus > 1 => {
-                    if let Ok(pa) = self.translate(self.xr(rt), crate::mmu::Access::Read, false) {
-                        let page = (pa >> 12) as u32;
-                        self.jit
-                            .invalidate_page_by(page as usize, crate::jit::Inval::IcLocal);
-                        // The other CPUs are told only of a page one of them holds code from
-                        // (`code_pages`, as a device's DMA is): a guest's own JIT invalidates far
-                        // more pages than armless ever ran (Bun's JavaScriptCore: two million in
-                        // one command), and each entry costs every CPU, past CODE_RING all its code.
-                        // The flag is cleared as every CPU drops the page; decoding it again sets it.
-                        let held = self
-                            .machine
-                            .code_pages
-                            .get(page as usize)
-                            .is_none_or(|f| f.swap(0, std::sync::atomic::Ordering::Relaxed) != 0);
-                        if held {
-                            self.machine.invalidate_code(page, self.index);
-                        }
-                        // The block running may be this page's: an ISB after must leave it
-                        self.set_irq_dirty();
+                    // A VA that doesn't translate faults, for the guest to map the page (or its
+                    // access flag) and make the invalidation again. As any cache maintenance by
+                    // VA, the abort says CM and WnR.
+                    let pa = self
+                        .translate(self.xr(rt), crate::mmu::Access::Read, false)
+                        .map_err(|e| match e {
+                            Event::Sync { ec, iss, far, ret_next } => Event::Sync {
+                                ec,
+                                iss: iss | 1 << 8 | 1 << 6,
+                                far,
+                                ret_next,
+                            },
+                            e => e,
+                        })?;
+                    let page = (pa >> 12) as u32;
+                    self.jit
+                        .invalidate_page_by(page as usize, crate::jit::Inval::IcLocal);
+                    // The other CPUs are told only of a page one of them holds code from
+                    // (`code_pages`, as a device's DMA is): a guest's own JIT invalidates far
+                    // more pages than armless ever ran (Bun's JavaScriptCore: two million in
+                    // one command), and each entry costs every CPU, past CODE_RING all its code.
+                    // The flag is cleared as every CPU drops the page; decoding it again sets it.
+                    let held = self
+                        .machine
+                        .code_pages
+                        .get(page as usize)
+                        .is_none_or(|f| f.swap(0, std::sync::atomic::Ordering::Relaxed) != 0);
+                    if held {
+                        self.machine.invalidate_code(page, self.index);
                     }
+                    // The block running may be this page's: an ISB after must leave it
+                    self.set_irq_dirty();
                 },
                 sr::IC_IALLU | sr::IC_IALLUIS if self.machine.ncpus > 1 => {
                     self.jit.flush_all();
@@ -1074,18 +1092,23 @@ impl<H: Host> Cpu<H> {
         if !addr.is_multiple_of(16) {
             return Err(self.alignment_fault(addr));
         }
-        self.translate(addr, crate::mmu::Access::Write, false)?;
+        let pa = self.translate(addr, crate::mmu::Access::Write, false)?;
         let (c1, c2) = (self.xr(rs), self.xr(rs + 1));
         let (n1, n2) = (self.xr(rt), self.xr(rt + 1));
-        // No 128-bit atomics: like STXP, pairs are updated under a machine-wide lock.
-        let m = self.machine.clone();
-        let _guard = (m.ncpus > 1).then(|| m.pair_lock.lock());
-        let second = addr.wrapping_add(8);
-        let (a, b) = (self.read(addr, 8, false)?, self.read(second, 8, false)?);
-        if a == c1 && b == c2 {
-            self.write(addr, 8, n1, false)?;
-            self.write(second, 8, n2, false)?;
-        }
+        let (a, b) = if self.machine.ncpus > 1 && self.mem.holds(pa, 16) {
+            let wide = |lo: u64, hi: u64| lo as u128 | (hi as u128) << 64;
+            let old = self.ram_cmpxchg_pair(pa, wide(c1, c2), wide(n1, n2));
+            (old as u64, (old >> 64) as u64)
+        } else {
+            // One CPU, or not RAM: ordinary reads and writes
+            let second = addr.wrapping_add(8);
+            let (a, b) = (self.read(addr, 8, false)?, self.read(second, 8, false)?);
+            if a == c1 && b == c2 {
+                self.write(addr, 8, n1, false)?;
+                self.write(second, 8, n2, false)?;
+            }
+            (a, b)
+        };
         self.wr(rs, a);
         self.wr(rs + 1, b);
         Ok(())
@@ -1211,19 +1234,24 @@ impl<H: Host> Cpu<H> {
             if !addr.is_multiple_of(bytes as u64) {
                 return Err(self.alignment_fault_as(addr, !load));
             }
-            // LDAR/STLR: ordinary accesses on a single core; with several, a
-            // fence after the load-acquire and before the store-release.
+            // LDAR/STLR: ordinary accesses on a single core. With several: a release fence
+            // before the store-release; around the load-acquire, a full fence before it (so that
+            // it isn't reordered with an earlier store-release, which Arm forbids: RCsc) and
+            // an acquire fence after it.
             let smp = self.machine.ncpus > 1;
             if load {
+                if smp {
+                    fence(SeqCst);
+                }
                 let v = self.read(addr, bytes, false)?;
                 if smp {
-                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    fence(Acquire);
                 }
                 self.wr(rt, v);
             } else {
                 let v = self.xr(rt);
                 if smp {
-                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    fence(Release);
                 }
                 self.write(addr, bytes, v, false)?;
             }
@@ -1241,6 +1269,11 @@ impl<H: Host> Cpu<H> {
         let smp = self.machine.ncpus > 1;
         if load {
             let pa = self.translate(addr, crate::mmu::Access::Read, false)?;
+            // LDAXR and LDAXP (o0) are load-acquires: fenced as LDAR is
+            let acquire = smp && bit(insn, 15);
+            if acquire {
+                fence(SeqCst);
+            }
             if o1 {
                 let a = self.read(addr, bytes, false)?;
                 let b = self.read(addr.wrapping_add(bytes as u64), bytes, false)?;
@@ -1252,6 +1285,9 @@ impl<H: Host> Cpu<H> {
                 let v = self.read(addr, bytes, false)?;
                 self.wr(rt, v);
                 self.excl_value = v;
+            }
+            if acquire {
+                fence(Acquire);
             }
             self.excl_size = bytes;
             self.set_excl(Some(pa));
@@ -1294,6 +1330,8 @@ impl<H: Host> Cpu<H> {
     ) -> Res<bool> {
         if !pair {
             let new = self.xr(rt);
+            let locked = self.pair_locked();
+            let _guard = locked.as_ref().map(|m| m.pair_lock(pa).lock());
             return match self.ram_cmpxchg(pa, bytes, self.excl_value, new) {
                 Some(ok) => {
                     if ok {
@@ -1309,21 +1347,32 @@ impl<H: Host> Cpu<H> {
                 },
             };
         }
-        // No 128-bit atomics: pairs are updated under a machine-wide lock.
-        let m = self.machine.clone();
-        let _guard = m.pair_lock.lock();
-        let second = addr.wrapping_add(bytes as u64);
-        let ok = self.read(addr, bytes, false)? == self.excl_value
-            && self.read(second, bytes, false)? == self.excl_value2;
-        if ok {
-            let (a, b) = (self.xr(rt), self.xr(rt2));
+        let (a, b) = (self.xr(rt), self.xr(rt2));
+        if !self.mem.holds(pa, 2 * bytes as u64) {
+            // Not RAM, as above
             self.write(addr, bytes, a, false)?;
-            self.write(second, bytes, b, false)?;
+            self.write(addr.wrapping_add(bytes as u64), bytes, b, false)?;
+            return Ok(true);
         }
-        Ok(ok)
+        if bytes == 4 {
+            // Two words: one 64-bit compare-and-swap, the first register at the lower address
+            let join = |lo: u64, hi: u64| (lo as u32 as u64) | hi << 32;
+            let locked = self.pair_locked();
+            let _guard = locked.as_ref().map(|m| m.pair_lock(pa).lock());
+            let expected = join(self.excl_value, self.excl_value2);
+            let ok = self.ram_cmpxchg(pa, 8, expected, join(a, b)) == Some(true);
+            if ok {
+                self.code_written(pa, 8);
+            }
+            return Ok(ok);
+        }
+        let join = |lo: u64, hi: u64| lo as u128 | (hi as u128) << 64;
+        let expected = join(self.excl_value, self.excl_value2);
+        Ok(self.ram_cmpxchg_pair(pa, expected, join(a, b)) == expected)
     }
 
     // ===================================================== data processing (reg)
+
 
     fn dp_reg(&mut self, insn: u32) -> Res<()> {
         if insn & 0x1f00_0000 == 0x0a00_0000 {

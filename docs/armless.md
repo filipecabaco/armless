@@ -150,7 +150,10 @@ The host only sees `HttpRequest`/`WsOpen`, with full https://, wss://… URLs:
   pages (CORS applies). Requests never carry the visitor's cookies, authentication or
   referrer, and private destinations are refused unless the page allows them (`allow`,
   `allow_private`); under Node, Bun and Deno names are checked by what they resolve to, and
-  redirects go back to the guest instead of being followed.
+  redirects go back to the guest instead of being followed. A browser follows redirects
+  itself, out of sight: neither `allow` nor the private-address rule can stop the request a
+  redirect makes. What it answered is checked afterwards (`allow` is asked again, with the
+  final URL) and kept from the guest if refused.
 - **Native:** `native::Egress`, a small HTTP/1.1 + WebSocket client on rustls. It
   goes direct or through the environment's proxy (CONNECT for TLS, absolute-form for
   plain HTTP, `NO_PROXY` honoured) and checks TLS against the system roots, so

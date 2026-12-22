@@ -211,6 +211,9 @@ fn main() {
                 Err(BootError::Need(names)) => {
                     let dir = blobs.as_ref().unwrap_or_else(|| die("no blob directory"));
                     for n in names {
+                        if !is_file_name(&n) {
+                            die(format!("{n:?}: not a file in the blob directory"));
+                        }
                         let data = std::fs::read(dir.join(&n))
                             .unwrap_or_else(|e| die(format!("{n}: {e}")));
                         vm.board.provide_blob(&n, data).unwrap_or_else(|e| die(e));
@@ -480,5 +483,23 @@ impl CpuStats {
             self.native_code_bytes,
             fallbacks.join(",")
         )
+    }
+}
+
+/// Whether a blob's name, which is the filesystem tree's word, is one file of the blob directory:
+/// not a path out of it.
+fn is_file_name(name: &str) -> bool {
+    let mut parts = std::path::Path::new(name).components();
+    matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(p)), None) if p == name)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_blob_name_stays_in_its_directory() {
+        assert!(super::is_file_name("ab12cd.bin.zst"));
+        for name in ["", ".", "..", "/etc/passwd", "../x", "a/b", "a/", "./a"] {
+            assert!(!super::is_file_name(name), "{name}");
+        }
     }
 }

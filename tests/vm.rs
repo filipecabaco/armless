@@ -54,6 +54,10 @@ struct Machine {
 }
 
 fn machine(dir: &Path, cpus: usize, boot: bool) -> Machine {
+    machine_with(dir, cpus, boot.then_some(CMDLINE), None)
+}
+
+fn machine_with(dir: &Path, cpus: usize, boot: Option<&str>, limit: Option<u64>) -> Machine {
     let config = Config {
         memory_size: 256 << 20,
         cpus,
@@ -68,9 +72,10 @@ fn machine(dir: &Path, cpus: usize, boot: bool) -> Machine {
     vm.board
         .load_filesystem(&std::fs::read(dir.join("fs.json")).unwrap())
         .unwrap();
-    if boot {
+    vm.board.set_fs_write_limit(limit);
+    if let Some(cmdline) = boot {
         let kernel = std::fs::read(dir.join("vmlinuz")).unwrap();
-        vm.boot_linux(&kernel, None, CMDLINE).unwrap();
+        vm.boot_linux(&kernel, None, cmdline).unwrap();
     }
     let screen = Arc::new(Screen::default());
     let s = screen.clone();
@@ -239,4 +244,33 @@ fn fresh_randomness_one_cpu() {
 #[test]
 fn fresh_randomness_two_cpus() {
     fresh_randomness(2);
+}
+
+/// A write past the host's budget (`Board::set_fs_write_limit`) fails with ENOSPC and returns,
+/// whether the guest writes through its page cache or not, and the machine goes on.
+fn write_limit(cache: &str) {
+    let Some(dir) = assets() else {
+        eprintln!("skipping: set ARMLESS_9PFS to a directory made by tests/fs/make-9pfs.sh");
+        return;
+    };
+    let cmdline = CMDLINE.replace("cache=loose", cache);
+    let mut m = machine_with(&dir, 1, Some(&cmdline), Some(16 << 20));
+    m.runner.start();
+    m.screen.wait_for("READY", Duration::from_secs(120));
+    let out = run(&m, "dd if=/dev/zero of=/tmp/a bs=1M count=4; echo rc=$?", "W1");
+    assert!(out.contains("rc=0"), "{out}");
+    let out = run(&m, "dd if=/dev/zero of=/tmp/x bs=1M count=32; echo rc=$?", "W2");
+    assert!(out.contains("No space left"), "{out}");
+    let out = run(&m, "rm /tmp/x; echo ok > /tmp/b && cat /tmp/b", "W3");
+    assert!(out.contains("ok\r\n"), "{out}");
+}
+
+#[test]
+fn a_write_past_the_limit_fails_cached() {
+    write_limit("cache=loose");
+}
+
+#[test]
+fn a_write_past_the_limit_fails_uncached() {
+    write_limit("cache=none");
 }

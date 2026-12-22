@@ -20,6 +20,10 @@ and loopback addresses, which matter most in a browser on someone's home or offi
 refused request gets a 502 Bad Gateway inside the guest, and the log beside the console lists
 every decision.
 
+`allow()` can't stop a redirect: the browser follows it by itself, so the request it leads to is
+made before armless hears of it. armless then asks `allow()` again with the address the redirect
+ended at, and keeps the answer from the guest if it says no.
+
 The requests also go out under the browser's own rules: never with the visitor's cookies, HTTP
 authentication or referrer, and a host has to allow cross-origin requests (CORS). Both hosts in
 the list do.
@@ -31,7 +35,7 @@ const allowed = new Set(["api.github.com"]);
 const vm = new Armless({
   wasm: "armless.wasm",
   memory_mb: 256,
-  boot: { kernel: "Image.gz", initrd: "initrd.cpio", cmdline: "console=hvc0 rdinit=/init" },
+  boot: { kernel: "Image.gz", initrd: "initrd.cpio", cmdline: "console=hvc0 quiet rdinit=/init" },
   network: {
     upgrade_https: true,
     // allow() decides alone: check private addresses yourself

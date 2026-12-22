@@ -217,12 +217,19 @@ struct Conns {
     /// closes it so that work stops. Made by the event loop when the work starts, removed
     /// at the connection's `TcpClosed` (or the host's own abort): bounded by the open connections.
     open: HashMap<u32, Arc<AtomicBool>>,
+    /// Sockets a thread may be waiting on for a server's answer (a request's, a WebSocket
+    /// handshake's): shut down when the guest closes, which ends the wait
+    waiting: HashMap<u32, TcpStream>,
 }
 
 impl Conns {
     #[cfg(test)]
     fn tracked(&self) -> usize {
-        self.open.len() + self.sockets.len() + self.websockets.len() + self.tunnels.len()
+        self.open.len()
+            + self.sockets.len()
+            + self.websockets.len()
+            + self.tunnels.len()
+            + self.waiting.len()
     }
 }
 
@@ -245,6 +252,73 @@ fn abort(board: &Board, conns: &Shared, id: u32) {
     let mut c = conns.lock().unwrap();
     c.open.remove(&id);
     c.tunnels.remove(&id);
+}
+
+/// Connection `id`'s thread is about to wait on `s` (see `Conns::waiting`).
+fn hold(conns: &Shared, closed: &AtomicBool, id: u32, s: &TcpStream) {
+    let mut c = conns.lock().unwrap();
+    // Under the lock `TcpClosed` sets the flag under: one of the two shuts it down
+    if closed.load(Ordering::Acquire) {
+        let _ = s.shutdown(Shutdown::Both);
+    } else if let Ok(s) = s.try_clone() {
+        c.waiting.insert(id, s);
+    }
+}
+
+/// The wait is over. Before the guest is told anything that may start the connection's next
+/// request, whose socket this would otherwise take for its own.
+fn release(conns: &Shared, id: u32) {
+    conns.lock().unwrap().waiting.remove(&id);
+}
+
+/// The most threads working for connections. Those of closed ones end soon after, but the guest
+/// can close connections faster than that.
+const MAX_WORKERS: usize = 2 * crate::dev::netstack::MAX_CONNS;
+/// How long a server may take nothing more once the guest has closed, before what is left of the
+/// guest's for it is dropped.
+const LINGER: Duration = Duration::from_secs(30);
+/// How often a blocked write looks up
+const WRITE_WAIT: Duration = Duration::from_secs(1);
+
+/// `write_all` and `flush` for a socket with a write timeout: a slow reader is waited for as long
+/// as it takes, but one taking nothing is given up on `linger` after the guest closed.
+fn write_while_open(
+    w: &mut impl Write,
+    mut data: &[u8],
+    closed: &AtomicBool,
+    linger: Duration,
+) -> std::io::Result<()> {
+    use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+    let mut stuck = None;
+    loop {
+        let progress = if data.is_empty() {
+            match w.flush() {
+                Ok(()) => return Ok(()),
+                Err(e) if matches!(e.kind(), Interrupted | TimedOut | WouldBlock) => false,
+                Err(e) => return Err(e),
+            }
+        } else {
+            match w.write(data) {
+                // A TLS stream with its buffer full
+                Ok(0) => {
+                    let _ = w.flush();
+                    std::thread::sleep(Duration::from_millis(1));
+                    false
+                },
+                Ok(n) => {
+                    data = &data[n..];
+                    true
+                },
+                Err(e) if matches!(e.kind(), Interrupted | TimedOut | WouldBlock) => false,
+                Err(e) => return Err(e),
+            }
+        };
+        if progress || !closed.load(Ordering::Acquire) {
+            stuck = None;
+        } else if stuck.get_or_insert_with(Instant::now).elapsed() >= linger {
+            return Err(TimedOut.into());
+        }
+    }
 }
 
 impl NativeHost {
@@ -329,6 +403,9 @@ fn event_loop(
     let mut forwarding: HashMap<u32, TcpStream> = HashMap::new();
     let start = Instant::now();
     let mut last_tick = Instant::now();
+    // A clone in each thread working for a connection: their count
+    let live = Arc::new(());
+    let full = |live: &Arc<()>| Arc::strong_count(live) > MAX_WORKERS;
     loop {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(Msg::Quit) => break,
@@ -380,10 +457,19 @@ fn event_loop(
                         board.http_fail(id, "this machine has no network");
                         continue;
                     }
+                    if full(&live) {
+                        board.http_fail(id, "too many requests still under way");
+                        continue;
+                    }
                     let closed = watch(&conns, id);
-                    let (board, egress, tx) = (board.clone(), egress.clone(), tx.clone());
+                    let (board, conns, egress, tx) =
+                        (board.clone(), conns.clone(), egress.clone(), tx.clone());
+                    let worker = live.clone();
                     std::thread::spawn(move || {
-                        http(&board, &closed, &egress, id, &method, &url, &headers, &body);
+                        let _worker = worker;
+                        http(
+                            &board, &conns, &closed, &egress, id, &method, &url, &headers, &body,
+                        );
                         let _ = tx.send(Msg::Wake);
                     });
                 },
@@ -392,19 +478,32 @@ fn event_loop(
                         board.http_fail(id, "this machine has no network");
                         continue;
                     }
+                    if full(&live) {
+                        board.http_fail(id, "too many requests still under way");
+                        continue;
+                    }
                     let (wtx, wrx) = channel();
                     conns.lock().unwrap().websockets.insert(id, wtx);
                     let closed = watch(&conns, id);
                     let (board, conns, egress, tx) =
                         (board.clone(), conns.clone(), egress.clone(), tx.clone());
+                    let worker = live.clone();
                     std::thread::spawn(move || {
+                        let _worker = worker;
                         websocket(&board, &conns, &closed, &egress, id, &url, &protocols, wrx);
                         let _ = tx.send(Msg::Wake);
                     });
                 },
                 Event::WsMessage { id, text, data } => {
-                    if let Some(w) = conns.lock().unwrap().websockets.get(&id) {
-                        let _ = w.send(WsOut::Message(text, data));
+                    let n = data.len().max(1);
+                    let sent = conns
+                        .lock()
+                        .unwrap()
+                        .websockets
+                        .get(&id)
+                        .is_some_and(|w| w.send(WsOut::Message(text, data)).is_ok());
+                    if !sent {
+                        board.tcp_consumed(id, n);
                     }
                 },
                 Event::WsClose { id, code } => {
@@ -413,10 +512,11 @@ fn event_loop(
                     }
                 },
                 Event::TcpOpen { id, host, port } => {
-                    if !options.network {
+                    if !options.network || full(&live) {
                         board.tcp_refuse(id);
                         continue;
                     }
+                    let worker = live.clone();
                     let closed = watch(&conns, id);
                     // A link: a direct connection to its address (a Unix socket or a TCP
                     // one), the host's own choice
@@ -436,7 +536,7 @@ fn event_loop(
                             match dialer.and_then(|d| d(&l)).unwrap_or_else(|| link(&l)) {
                                 Ok(s) => {
                                     board.tcp_accept(id);
-                                    attach(&board, &conns, &closed, id, s);
+                                    attach(&board, &conns, &closed, id, s, worker);
                                 },
                                 Err(_) => board.tcp_refuse(id),
                             }
@@ -458,6 +558,7 @@ fn event_loop(
                         let (board, conns, egress, tx) =
                             (board.clone(), conns.clone(), egress.clone(), tx.clone());
                         std::thread::spawn(move || {
+                            let _worker = worker;
                             tunnel(&board, &conns, &closed, &egress, id, &url, trx);
                             let _ = tx.send(Msg::Wake);
                         });
@@ -469,7 +570,7 @@ fn event_loop(
                         match egress.connect(&host, port) {
                             Ok(s) => {
                                 board.tcp_accept(id);
-                                attach(&board, &conns, &closed, id, s);
+                                attach(&board, &conns, &closed, id, s, worker);
                             },
                             Err(_) => board.tcp_refuse(id),
                         }
@@ -479,7 +580,7 @@ fn event_loop(
                 Event::TcpConnected { id } => {
                     if let Some(s) = forwarding.remove(&id) {
                         let closed = watch(&conns, id);
-                        attach(&board, &conns, &closed, id, s);
+                        attach(&board, &conns, &closed, id, s, live.clone());
                     }
                 },
                 Event::TcpData { id, data } => {
@@ -519,6 +620,9 @@ fn event_loop(
                     if let Some(f) = c.open.remove(&id) {
                         f.store(true, Ordering::Release);
                     }
+                    if let Some(s) = c.waiting.remove(&id) {
+                        let _ = s.shutdown(Shutdown::Both);
+                    }
                 },
                 Event::Serial(_) | Event::Console(_) => {},
             }
@@ -533,6 +637,9 @@ fn event_loop(
     for f in c.open.into_values() {
         f.store(true, Ordering::Release);
     }
+    for s in c.waiting.into_values() {
+        let _ = s.shutdown(Shutdown::Both);
+    }
 }
 
 /// Wait while the guest is behind on what we sent it.
@@ -545,6 +652,7 @@ fn backpressure(board: &Board, closed: &AtomicBool, id: u32) {
 #[allow(clippy::too_many_arguments)]
 fn http(
     board: &Board,
+    conns: &Shared,
     closed: &AtomicBool,
     egress: &Egress,
     id: u32,
@@ -553,7 +661,8 @@ fn http(
     headers: &[(String, String)],
     body: &[u8],
 ) {
-    match egress.request(method, url, headers, body) {
+    let opened = |s: &TcpStream| hold(conns, closed, id, s);
+    match egress.request_on(method, url, headers, body, &opened) {
         Ok(mut r) => {
             board.http_respond(id, r.status, &r.reason, &r.headers);
             let mut buf = vec![0u8; 64 * 1024];
@@ -569,14 +678,19 @@ fn http(
                     },
                     Err(_) => {
                         // A broken transfer: the guest sees the connection end early
+                        release(conns, id);
                         board.http_fail(id, "the transfer broke");
                         return;
                     },
                 }
             }
+            release(conns, id);
             board.http_end(id);
         },
-        Err(e) => board.http_fail(id, &format!("could not reach {url}: {e}")),
+        Err(e) => {
+            release(conns, id);
+            board.http_fail(id, &format!("could not reach {url}: {e}"));
+        },
     }
 }
 
@@ -592,7 +706,10 @@ fn websocket(
     out: Receiver<WsOut>,
 ) {
     let key = crate::dev::web::base64_encode(&random_bytes(16));
-    let (protocol, reader) = match egress.websocket(url, protocols, &key) {
+    let opened = |s: &TcpStream| hold(conns, closed, id, s);
+    let answer = egress.websocket_on(url, protocols, &key, &opened);
+    release(conns, id);
+    let (protocol, reader) = match answer {
         Ok(x) => x,
         Err(e) => {
             conns.lock().unwrap().websockets.remove(&id);
@@ -605,25 +722,27 @@ fn websocket(
     let mut buf = reader.buffer().to_vec();
     let mut conn = reader.into_inner();
     let _ = conn.tcp().set_read_timeout(Some(Duration::from_millis(20)));
+    let _ = conn.tcp().set_write_timeout(Some(WRITE_WAIT));
     let mut messages = ws::Messages::default();
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
         if closed.load(Ordering::Acquire) {
-            let _ = conn.write_all(&client_frame(ws::CLOSE, &ws::close_payload(1001)));
+            let _ = say(&mut conn, ws::CLOSE, &ws::close_payload(1001), closed);
             return;
         }
         loop {
             match out.try_recv() {
                 Ok(WsOut::Message(t, data)) => {
                     let opcode = if t { ws::TEXT } else { ws::BINARY };
-                    if conn.write_all(&client_frame(opcode, &data)).is_err() {
+                    let ok = say(&mut conn, opcode, &data, closed).is_ok();
+                    board.tcp_consumed(id, data.len().max(1));
+                    if !ok {
                         board.ws_close(id, 1006);
                         return;
                     }
                 },
                 Ok(WsOut::Close(code)) => {
-                    let _ = conn.write_all(&client_frame(ws::CLOSE, &ws::close_payload(code)));
-                    let _ = conn.flush();
+                    let _ = say(&mut conn, ws::CLOSE, &ws::close_payload(code), closed);
                     return;
                 },
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -650,7 +769,7 @@ fn websocket(
         // Whole frames from the server, none past ws::MAX_MESSAGE (alone or put together)
         loop {
             if ws::oversized(&buf) {
-                let _ = conn.write_all(&client_frame(ws::CLOSE, &ws::close_payload(ws::TOO_BIG)));
+                let _ = say(&mut conn, ws::CLOSE, &ws::close_payload(ws::TOO_BIG), closed);
                 board.ws_close(id, ws::TOO_BIG);
                 return;
             }
@@ -662,7 +781,7 @@ fn websocket(
                     return;
                 },
                 ws::PING => {
-                    let _ = conn.write_all(&client_frame(ws::PONG, &frame.payload));
+                    let _ = say(&mut conn, ws::PONG, &frame.payload, closed);
                 },
                 ws::PONG => {},
                 _ => match messages.push(frame) {
@@ -672,8 +791,7 @@ fn websocket(
                     },
                     Ok(None) => {},
                     Err(ws::TooBig) => {
-                        let _ = conn
-                            .write_all(&client_frame(ws::CLOSE, &ws::close_payload(ws::TOO_BIG)));
+                        let _ = say(&mut conn, ws::CLOSE, &ws::close_payload(ws::TOO_BIG), closed);
                         board.ws_close(id, ws::TOO_BIG);
                         return;
                     },
@@ -695,7 +813,10 @@ fn tunnel(
     out: Receiver<Option<Vec<u8>>>,
 ) {
     let key = crate::dev::web::base64_encode(&random_bytes(16));
-    let reader = match egress.websocket(url, &[], &key) {
+    let opened = |s: &TcpStream| hold(conns, closed, id, s);
+    let answer = egress.websocket_on(url, &[], &key, &opened);
+    release(conns, id);
+    let reader = match answer {
         Ok((_, r)) => r,
         Err(_) => {
             conns.lock().unwrap().tunnels.remove(&id);
@@ -708,6 +829,7 @@ fn tunnel(
     let mut buf = reader.buffer().to_vec();
     let mut conn = reader.into_inner();
     let _ = conn.tcp().set_read_timeout(Some(Duration::from_millis(20)));
+    let _ = conn.tcp().set_write_timeout(Some(WRITE_WAIT));
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
         // What the guest wrote goes out before the close that may follow it
@@ -715,7 +837,7 @@ fn tunnel(
         loop {
             match out.try_recv() {
                 Ok(Some(data)) => {
-                    let ok = conn.write_all(&client_frame(ws::BINARY, &data)).is_ok();
+                    let ok = say(&mut conn, ws::BINARY, &data, closed).is_ok();
                     board.tcp_consumed(id, data.len());
                     if !ok {
                         abort(board, conns, id);
@@ -725,7 +847,7 @@ fn tunnel(
                 // A WebSocket can't half-close: close it, and keep reading until the far side
                 // answers with its own close
                 Ok(None) => {
-                    let _ = conn.write_all(&client_frame(ws::CLOSE, &ws::close_payload(1000)));
+                    let _ = say(&mut conn, ws::CLOSE, &ws::close_payload(1000), closed);
                 },
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 // The guest closed, after what is queued
@@ -736,7 +858,7 @@ fn tunnel(
             }
         }
         if gone || closed.load(Ordering::Acquire) {
-            let _ = conn.write_all(&client_frame(ws::CLOSE, &ws::close_payload(1000)));
+            let _ = say(&mut conn, ws::CLOSE, &ws::close_payload(1000), closed);
             return;
         }
         let _ = conn.flush();
@@ -759,7 +881,7 @@ fn tunnel(
         loop {
             // A frame no buffer should hold: the tunnel's far end is broken or hostile
             if ws::oversized(&buf) {
-                let _ = conn.write_all(&client_frame(ws::CLOSE, &ws::close_payload(ws::TOO_BIG)));
+                let _ = say(&mut conn, ws::CLOSE, &ws::close_payload(ws::TOO_BIG), closed);
                 abort(board, conns, id);
                 return;
             }
@@ -771,7 +893,7 @@ fn tunnel(
                     return;
                 },
                 ws::PING => {
-                    let _ = conn.write_all(&client_frame(ws::PONG, &frame.payload));
+                    let _ = say(&mut conn, ws::PONG, &frame.payload, closed);
                 },
                 ws::PONG => {},
                 // A byte stream: fragments and text frames are just more bytes
@@ -782,6 +904,16 @@ fn tunnel(
             }
         }
     }
+}
+
+/// Send a server a frame (see `write_while_open`).
+fn say(
+    conn: &mut egress::Conn,
+    opcode: u8,
+    payload: &[u8],
+    closed: &AtomicBool,
+) -> std::io::Result<()> {
+    write_while_open(conn, &client_frame(opcode, payload), closed, LINGER)
 }
 
 /// A frame to a server: clients mask theirs, with a fresh random key each.
@@ -796,8 +928,11 @@ fn attach(
     closed: &Arc<AtomicBool>,
     id: u32,
     stream: TcpStream,
+    worker: Arc<()>,
 ) {
     let _ = stream.set_nodelay(true);
+    // For the writer (see `write_while_open`)
+    let _ = stream.set_write_timeout(Some(WRITE_WAIT));
     let (wtx, wrx) = channel::<Option<Vec<u8>>>();
     let Ok(mut writer) = stream.try_clone() else {
         abort(board, conns, id);
@@ -819,11 +954,13 @@ fn attach(
     }
     // guest -> socket: what is written is consumed, and opens the guest's window again
     let wboard = board.clone();
+    let wclosed = closed.clone();
     std::thread::spawn(move || {
+        let _worker = worker;
         while let Ok(msg) = wrx.recv() {
             match msg {
                 Some(data) => {
-                    let ok = writer.write_all(&data).is_ok();
+                    let ok = write_while_open(&mut writer, &data, &wclosed, LINGER).is_ok();
                     wboard.tcp_consumed(id, data.len());
                     if !ok {
                         break;

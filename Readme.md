@@ -125,6 +125,7 @@ vm.on("stop", ({ reason, code }) => console.log(reason, code)); // "exit", 0
 | `smp_policy` | with several CPUs, how a CPU waits for another: `"adaptive"` (the default: spin briefly, then give up the thread now and then, and learn when the host has fewer cores free than it says) or `"spin-count"` (armless 0.12's). See `set_smp_policy()` |
 | `filesystem` | `{ json, baseurl }`: the 9p root's tree and where its blobs are fetched from |
 | `fs_cache_mb` | cap on decompressed file contents kept in the page (256 by default); the guest's page cache keeps what it uses often |
+| `fs_write_limit_mb` | cap on what the guest's writes to the filesystem keep in the page (none by default): a write past it fails in the guest. `vm.set_fs_write_limit(bytes)` changes it, from what is kept then |
 | `predecode_mb` | cap on the pre-decoded instructions each CPU keeps (24 by default), held for the life of the machine |
 | `initial_state` | a snapshot to restore (URL or bytes, zstd or not) |
 | `boot` | for a cold boot: `{ kernel, initrd, cmdline }` (`cmdline` defaults to `console=ttyS0`), or `{ raw, addr }` for a bare-metal binary; without `kernel`, the kernel and initrd under `/boot` in the filesystem |
@@ -159,7 +160,9 @@ vm.on("stop", ({ reason, code }) => console.log(reason, code)); // "exit", 0
   it up again, so for a guarantee use the native host, which dials only what it checked).
 - `allow`: `({ url, host, port, kind })` → true or false (or a promise of one), deciding
   alone which requests (`kind` "http") and WebSockets ("websocket") go out.
-  `Armless.private_host(host)` is the default's test, to build on.
+  `Armless.private_host(host)` is the default's test, to build on. In a browser, which follows redirects
+  itself, `allow` can't stop the request a redirect makes; it is asked again with where the
+  redirect ended, and a refusal keeps that answer from the guest.
 
 The guest's requests never carry the visitor's cookies, HTTP authentication or referrer
 (`credentials: "omit"`, `referrerPolicy: "no-referrer"`). Under Node, Bun and Deno a redirect

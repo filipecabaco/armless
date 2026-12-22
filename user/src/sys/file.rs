@@ -1,7 +1,7 @@
 //! Changing files: directories and links made and removed, renames, sizes, modes, owners, and
 //! what statfs and umask say.
 
-use armless::dev::fs::{S_IFDIR, S_IFMT};
+use armless::dev::fs::{Ino, S_IFDIR, S_IFMT};
 
 use crate::errno::{
     EBADF, EEXIST, EFAULT, EFBIG, EINVAL, EIO, ENODEV, ENOENT, EOPNOTSUPP, EPERM, ESPIPE,
@@ -111,14 +111,25 @@ impl Process {
             .unwrap_or_else(|e| e))
     }
 
+    /// The file `ino` made `size` long (0 or an errno; None with no filesystem), and the pages
+    /// its shared mappings have zeros past where it was cut or grew from
+    fn truncate_file(&mut self, ino: Ino, size: u64) -> Option<i64> {
+        let (r, was) = self.fs(|fs| {
+            let was = fs.get(ino).map_or(0, |i| i.size);
+            (fs.truncate(ino, size).map(|_| 0).unwrap_or_else(errno), was)
+        })?;
+        if r == 0 {
+            self.cut_file_pages(ino, was.min(size));
+        }
+        Some(r)
+    }
+
     /// ftruncate
     pub(super) fn sys_ftruncate(&mut self, a: &[u64; 6]) -> Ret {
         let v = Ret::Val;
         let fd0 = a[0] as i32;
         match self.files.get(fd0).map(|d| d.kind.clone()) {
-            Some(Kind::File { ino, .. }) => v(self
-                .fs(|fs| fs.truncate(ino, a[1]).map(|_| 0).unwrap_or_else(errno))
-                .unwrap_or(-EBADF)),
+            Some(Kind::File { ino, .. }) => v(self.truncate_file(ino, a[1]).unwrap_or(-EBADF)),
             Some(_) => v(-EINVAL),
             None => v(-EBADF),
         }
@@ -146,15 +157,11 @@ impl Process {
                 if mode & FALLOC_FL_KEEP_SIZE != 0 {
                     return v(0);
                 }
-                v(self
-                    .fs(|fs| {
-                        let size = fs.get(ino).map_or(0, |i| i.size);
-                        if (end as u64) <= size {
-                            return 0;
-                        }
-                        fs.truncate(ino, end as u64).map(|_| 0).unwrap_or_else(errno)
-                    })
-                    .unwrap_or(-EBADF))
+                let size = self.fs(|fs| fs.get(ino).map_or(0, |i| i.size)).unwrap_or(0);
+                if end as u64 <= size {
+                    return v(0);
+                }
+                v(self.truncate_file(ino, end as u64).unwrap_or(-EBADF))
             },
             Some((Kind::File { .. }, _)) => v(-EBADF),
             Some((Kind::PipeRead(_) | Kind::PipeWrite(_), _)) => v(-ESPIPE),
@@ -167,9 +174,7 @@ impl Process {
     pub(super) fn sys_truncate(&mut self, a: &[u64; 6]) -> Ret {
         let v = Ret::Val;
         match self.lookup(AT_FDCWD, &self.cstr(a[0]), true) {
-            Ok(ino) => v(self
-                .fs(|fs| fs.truncate(ino, a[1]).map(|_| 0).unwrap_or_else(errno))
-                .unwrap_or(-ENOENT)),
+            Ok(ino) => v(self.truncate_file(ino, a[1]).unwrap_or(-ENOENT)),
             Err(e) => v(e),
         }
     }
@@ -219,8 +224,8 @@ impl Process {
         let mut times = [Some(now); 2];
         if a[2] != 0 {
             for (n, t) in times.iter_mut().enumerate() {
-                let at = a[2] + 16 * n as u64;
-                let (Some(s), Some(ns)) = (self.u64_at(at), self.u64_at(at + 8)) else {
+                let at = a[2].wrapping_add(16 * n as u64);
+                let (Some(s), Some(ns)) = (self.u64_at(at), self.u64_at(at.wrapping_add(8))) else {
                     return v(-EFAULT);
                 };
                 *t = match ns {

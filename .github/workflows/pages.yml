@@ -19,7 +19,7 @@ name: Site
 # device, the machine booted on 1 to 8 CPUs, the examples' machines, the server, and the docs'
 # cutting, links and anchors.
 #
-# Deploying needs the repository secret FLY_API_TOKEN: a deploy token of the Fly app armless
+# Only main is deployed, by a job of its own. Deploying needs the repository secret FLY_API_TOKEN: a deploy token of the Fly app armless
 # (fly tokens create deploy -a armless).
 
 on:
@@ -54,9 +54,11 @@ jobs:
     env:
       LINUX_VERSION: 6.18.60
       LINUX_SHA256: 3c2f44ef6acc021a7ad444d9a2e6ec1ef488ff09368793d0004a6080f69d621e
+      BUSYBOX_VERSION: 1.36.1
+      BUSYBOX_SHA256: b8cc24c9574d809e7279c3be349795c5d5ceb6fdf19ca709f80cde50e47de314
     steps:
       - uses: actions/checkout@v7
-      - uses: erlef/setup-beam@v1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           elixir-version: "1.19"
           otp-version: "28"
@@ -65,7 +67,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build-linux
-          key: site-guest-linux-${{ env.LINUX_VERSION }}-${{ hashFiles('tests/linux/armless_defconfig', 'tests/linux/build.sh', 'tests/linux/init.c', 'tests/linux/mkcpio.py', 'tests/linux/build-rootfs.sh') }}
+          key: site-guest-linux-${{ env.LINUX_VERSION }}-busybox-${{ env.BUSYBOX_VERSION }}-${{ hashFiles('tests/linux/armless_defconfig', 'tests/linux/build.sh', 'tests/linux/init.c', 'tests/linux/mkcpio.py', 'tests/linux/build-rootfs.sh') }}
       - uses: ./.github/actions/apt
         if: steps.guest.outputs.cache-hit != 'true'
         with:
@@ -78,8 +80,10 @@ jobs:
           echo "$LINUX_SHA256  $RUNNER_TEMP/linux.tar.xz" | sha256sum -c -
           tar xJf "$RUNNER_TEMP/linux.tar.xz" -C "$RUNNER_TEMP/linux"
           sh tests/linux/build.sh "$RUNNER_TEMP/linux/linux-$LINUX_VERSION" build-linux
-          git clone --depth 1 https://github.com/mirror/busybox "$RUNNER_TEMP/busybox"
-          sh tests/linux/build-rootfs.sh "$RUNNER_TEMP/busybox" build-linux
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/busybox.tar.bz2" "https://busybox.net/downloads/busybox-$BUSYBOX_VERSION.tar.bz2"
+          echo "$BUSYBOX_SHA256  $RUNNER_TEMP/busybox.tar.bz2" | sha256sum -c -
+          tar xjf "$RUNNER_TEMP/busybox.tar.bz2" -C "$RUNNER_TEMP"
+          sh tests/linux/build-rootfs.sh "$RUNNER_TEMP/busybox-$BUSYBOX_VERSION" build-linux
       - uses: ./.github/actions/apt
         with:
           set: wasm
@@ -87,7 +91,7 @@ jobs:
         run: |
           rustup target add wasm32-unknown-unknown
           rustup component add rust-src
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> build"
           key: site
@@ -165,10 +169,33 @@ jobs:
           if [ ! -d site/_out/static/demo/py ]; then
             echo "::warning::no python filesystem; the race says so"
           fi
-      - uses: superfly/flyctl-actions/setup-flyctl@1.6
-        if: github.event_name != 'pull_request'
+      # What the deploy job adds to the checkout of site/
+      - uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        with:
+          name: site-out
+          path: site/_out
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 1
+
+  # Apart from the build, so that FLY_API_TOKEN is in a job that compiles nothing and runs
+  # nothing but flyctl; and from main only (a run by hand of another branch builds and tests)
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: site
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: site-out
+          path: site/_out
+      - uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6
       - name: Deploy to Fly
-        if: github.event_name != 'pull_request'
         working-directory: site
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}

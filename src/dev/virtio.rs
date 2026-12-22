@@ -107,13 +107,17 @@ impl Queue {
         *self = Queue::new(self.max);
     }
 
-    /// Whether the driver has made a buffer available.
+    /// Whether the driver has made a buffer available. A driver can't have more available than
+    /// the queue holds: an index further ahead than that is a broken queue, and nothing is taken
+    /// from it (or one notify could consume the same entries tens of thousands of times over).
     pub fn has_request(&self, io: &Io) -> bool {
         if !self.ready || self.size == 0 {
             return false;
         }
         fence(Ordering::SeqCst);
-        io.read_u16(self.avail + 2) != self.last_avail
+        let idx = io.read_u16(self.avail.wrapping_add(2));
+        let ahead = idx.wrapping_sub(self.last_avail);
+        ahead != 0 && ahead <= self.size
     }
 
     /// Take the next available chain.
@@ -122,7 +126,7 @@ impl Queue {
             return None;
         }
         let slot = self.last_avail % self.size;
-        let head = io.read_u16(self.avail + 4 + 2 * slot as u64);
+        let head = io.read_u16(self.avail.wrapping_add(4 + 2 * slot as u64));
         self.last_avail = self.last_avail.wrapping_add(1);
         self.walk(io, head)
     }
@@ -145,11 +149,12 @@ impl Queue {
                 return Some(chain); // malformed: give back what we have
             }
             steps += 1;
-            let d = table + 16 * i as u64;
+            // Addresses are the driver's: they wrap, and the RAM check refuses what isn't RAM
+            let d = table.wrapping_add(16 * i as u64);
             let addr = io.read_u64(d);
-            let len = io.read_u32(d + 8);
-            let flags = io.read_u16(d + 12);
-            let next = io.read_u16(d + 14);
+            let len = io.read_u32(d.wrapping_add(8));
+            let flags = io.read_u16(d.wrapping_add(12));
+            let next = io.read_u16(d.wrapping_add(14));
             if flags & DESC_F_INDIRECT != 0 {
                 table = addr;
                 table_size = len / 16;
@@ -177,12 +182,12 @@ impl Queue {
     /// interrupt for it.
     pub fn push(&mut self, io: &Io, head: u16, len: u32) -> bool {
         let slot = self.used_idx % self.size;
-        let e = self.used + 4 + 8 * slot as u64;
+        let e = self.used.wrapping_add(4 + 8 * slot as u64);
         io.write_u32(e, head as u32);
-        io.write_u32(e + 4, len);
+        io.write_u32(e.wrapping_add(4), len);
         fence(Ordering::SeqCst);
         self.used_idx = self.used_idx.wrapping_add(1);
-        io.write_u16(self.used + 2, self.used_idx);
+        io.write_u16(self.used.wrapping_add(2), self.used_idx);
         fence(Ordering::SeqCst);
         // VIRTQ_AVAIL_F_NO_INTERRUPT
         io.read_u16(self.avail) & 1 == 0
@@ -595,6 +600,34 @@ mod tests {
         assert_eq!(chain.readable, [(0x8000, 0x100)]);
         assert!(chain.writable.is_empty());
         assert_eq!(chain.read_all(&io).len(), 0x100);
+    }
+
+    #[test]
+    fn an_available_index_past_the_queue_takes_nothing() {
+        let io = io();
+        let mut q = queue();
+        desc(&io, 0, 0x8000, 4, 0, 0);
+        for ahead in [9, 500, u16::MAX] {
+            io.write_u16(0x2002, ahead);
+            assert!(!q.has_request(&io), "{ahead}");
+            assert!(q.pop(&io).is_none(), "{ahead}");
+        }
+        // A full queue is the most there can be, across the index's wrap too
+        q.last_avail = u16::MAX - 2;
+        io.write_u16(0x2002, q.last_avail.wrapping_add(8));
+        assert_eq!(std::iter::from_fn(|| q.pop(&io)).count(), 8);
+    }
+
+    #[test]
+    fn queue_addresses_at_the_end_of_the_address_space_wrap() {
+        let io = io();
+        let mut q = queue();
+        (q.desc, q.avail, q.used) = (u64::MAX - 3, u64::MAX - 1, u64::MAX - 5);
+        q.pop(&io);
+        q.push(&io, 0, 0);
+        (q.avail, q.last_avail) = (u64::MAX - 1, u16::MAX);
+        q.has_request(&io);
+        q.pop(&io);
     }
 
     #[test]

@@ -10,6 +10,9 @@ use p256::pkcs8::DecodePrivateKey;
 use super::{base64_decode, Rng};
 use crate::dev::json::{self, Json};
 
+/// The most certificates kept.
+const MAX_MINTED: usize = 1024;
+
 pub struct TlsKeys {
     ca_subject: Vec<u8>,
     ca_key_id: Vec<u8>,
@@ -78,6 +81,10 @@ impl TlsKeys {
             return c.clone();
         }
         let cert = self.mint(host, rng);
+        // The guest chooses the names: past this many, start over (they are cheap to mint)
+        if self.minted.len() >= MAX_MINTED {
+            self.minted.clear();
+        }
         self.minted.insert(host.to_string(), cert.clone());
         cert
     }

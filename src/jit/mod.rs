@@ -553,6 +553,11 @@ impl<H: Host> Cpu<H> {
     /// Physical address of the current PC if its page is in the fetch cache.
     #[inline(always)]
     fn jit_pc_pa(&mut self) -> Option<u64> {
+        let f = &self.fast[self.el as usize];
+        if self.pc >> 12 != f.code_page {
+            // As `step_page` does, so that the block entered sees the clean address
+            self.pc = self.clean_pc(self.pc);
+        }
         // A misaligned PC is no block's entry: the interpreter takes its alignment fault
         if self.pc & 3 != 0 {
             return None;

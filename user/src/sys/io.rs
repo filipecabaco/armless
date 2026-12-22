@@ -65,7 +65,8 @@ impl Process {
             Kind::File { ino, pos } => {
                 let off = at.unwrap_or(pos);
                 match self.fs(|fs| got(fs.read(ino, off, max))) {
-                    Some(Got::Ok(b)) => {
+                    Some(Got::Ok(mut b)) => {
+                        self.overlay_file_pages(ino, off, &mut b);
                         if at.is_none() {
                             if let Some(Desc {
                                 kind: Kind::File { pos, .. },
@@ -227,6 +228,7 @@ impl Process {
                 });
                 match r {
                     Some(Got::Ok((n, off))) => {
+                        self.update_file_pages(ino, off, &data[..n.min(data.len())]);
                         if at.is_none() {
                             if let Some(Desc {
                                 kind: Kind::File { pos, .. },
@@ -270,12 +272,20 @@ impl Process {
                     return Err(Ret::Val(-EINVAL));
                 }
                 let add = u64::from_le_bytes(data[..8].try_into().unwrap());
+                if add == u64::MAX {
+                    return Err(Ret::Val(-EINVAL));
+                }
                 if let Some(Desc {
                     kind: Kind::Event { count },
                     ..
                 }) = self.files.get_mut(fd)
                 {
-                    *count += add;
+                    // (A count stops short of u64::MAX: more than fits is EAGAIN, where Linux
+                    // would have a blocking write wait for a read)
+                    *count = match count.checked_add(add) {
+                        Some(n) if n < u64::MAX => n,
+                        _ => return Err(Ret::Val(-EAGAIN)),
+                    };
                 }
                 self.poke_event(fd);
                 Ok(8)
@@ -540,8 +550,8 @@ impl Process {
                     self.fs(|fs| fs.get(ino).map_or(0, |i| i.size)).unwrap_or(0) as i64;
                 let new = match whence {
                     0 => off,
-                    1 => pos as i64 + off,
-                    2 => size + off,
+                    1 => (pos as i64).checked_add(off).unwrap_or(-1),
+                    2 => size.checked_add(off).unwrap_or(-1),
                     _ => return v(-EINVAL),
                 };
                 if new < 0 {

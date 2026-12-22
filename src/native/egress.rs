@@ -41,15 +41,24 @@ impl Proxy {
 fn split_host_port(s: &str, default: u16) -> Option<(String, u16)> {
     if let Some(r) = s.strip_prefix('[') {
         let (h, rest) = r.split_once(']')?;
-        let port = rest
-            .strip_prefix(':')
-            .map_or(Some(default), |p| p.parse().ok())?;
+        let port = match rest.strip_prefix(':') {
+            Some(p) => p.parse().ok()?,
+            None if rest.is_empty() => default,
+            None => return None,
+        };
         return Some((h.to_string(), port));
     }
     match s.rsplit_once(':') {
         Some((h, p)) if !h.contains(':') => Some((h.to_string(), p.parse().ok()?)),
         _ => Some((s.to_string(), default)),
     }
+}
+
+/// A name or an address and nothing else: no `user@`, no `#…` or `\…` that a proxy would end it
+/// at, no space or line end.
+fn valid_host(h: &str) -> bool {
+    let bare = h.strip_prefix('[').and_then(|r| r.strip_suffix(']')).unwrap_or(h);
+    crate::dev::web::host_name(h) || bare.parse::<std::net::Ipv6Addr>().is_ok()
 }
 
 /// How the host reaches the outside world on the guest's behalf.
@@ -185,6 +194,9 @@ impl Egress {
     pub fn connect(&self, host: &str, port: u16) -> io::Result<TcpStream> {
         self.refused(host)?;
         self.port_refused(host, port)?;
+        if !valid_host(host) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{host:?} is not a host")));
+        }
         let Some(p) = self.proxy_for(host, true) else {
             return self.direct(host, port);
         };
@@ -390,7 +402,11 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
             if roots.is_empty() {
                 roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             }
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+            let mut provider = rustls::crypto::ring::default_provider();
+            // X25519 first: rustls 0.23.48 moved P-384 ahead of it
+            provider.kx_groups = vec![X25519, SECP256R1, SECP384R1];
+            let provider = Arc::new(provider);
             let config = rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .expect("TLS versions")
@@ -411,7 +427,14 @@ pub struct Target {
 }
 
 impl Target {
+    /// The request is made from the parts, so each must be only what it says: None for a URL
+    /// with a space or a control character anywhere, or with more than a host and port before
+    /// its path (`user@`, `\`). A fragment is not sent.
     pub fn parse(url: &str) -> Option<Target> {
+        if url.bytes().any(|b| b <= b' ' || b == 0x7f) {
+            return None;
+        }
+        let url = url.split_once('#').map_or(url, |(u, _)| u);
         let (scheme, rest) = url.split_once("://")?;
         let secure = match scheme.to_ascii_lowercase().as_str() {
             "https" | "wss" => true,
@@ -424,6 +447,9 @@ impl Target {
         };
         let path = if path.starts_with('?') { format!("/{path}") } else { path };
         let (host, port) = split_host_port(hostport, if secure { 443 } else { 80 })?;
+        if !valid_host(&host) {
+            return None;
+        }
         Some(Target {
             secure,
             host,
@@ -591,9 +617,23 @@ impl Egress {
         headers: &[(String, String)],
         body: &[u8],
     ) -> io::Result<Response> {
+        self.request_on(method, url, headers, body, &|_| {})
+    }
+
+    /// `request`, showing the caller the socket before anything is waited for on it, so that it
+    /// can shut it down to give up.
+    pub(crate) fn request_on(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        opened: &dyn Fn(&TcpStream),
+    ) -> io::Result<Response> {
         let t = Target::parse(url)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("bad URL {url}")))?;
         let (mut conn, target) = self.open(&t)?;
+        opened(conn.tcp());
         let mut req = format!("{method} {target} HTTP/1.1\r\nHost: {}\r\n", t.authority());
         for (k, v) in headers {
             if !crate::dev::web::not_forwarded(&k.to_ascii_lowercase()) {
@@ -654,10 +694,22 @@ impl Egress {
         protocols: &[String],
         key: &str,
     ) -> io::Result<(String, BufReader<Conn>)> {
+        self.websocket_on(url, protocols, key, &|_| {})
+    }
+
+    /// `websocket`, showing the caller the socket as `request_on` does.
+    pub(crate) fn websocket_on(
+        &self,
+        url: &str,
+        protocols: &[String],
+        key: &str,
+        opened: &dyn Fn(&TcpStream),
+    ) -> io::Result<(String, BufReader<Conn>)> {
         let t = Target::parse(url)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("bad URL {url}")))?;
         // A WebSocket is a long-lived stream: always a tunnel (or direct), never a forwarding proxy
         let tcp = self.connect(&t.host, t.port)?;
+        opened(&tcp);
         let mut conn = if t.secure {
             let name = rustls::pki_types::ServerName::try_from(t.host.clone())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;

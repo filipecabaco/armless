@@ -95,9 +95,9 @@ impl Process {
             return None;
         }
         let dir = match self.files.get(dirfd).map(|d| &d.kind) {
-            Some(Kind::Dir { ino, .. }) => self.fs(|fs| files::path_of(fs, *ino))?,
+            Some(Kind::Dir { ino, .. }) => self.fs(|fs| files::path_of(fs, *ino))?.ok()?,
             Some(Kind::VDir { path, .. }) => path.clone(),
-            _ if dirfd == AT_FDCWD => self.fs(|fs| files::path_of(fs, self.p.cwd))?,
+            _ if dirfd == AT_FDCWD => self.fs(|fs| files::path_of(fs, self.p.cwd))?.ok()?,
             _ => return None,
         };
         // (Its first component; /dev/shm is a directory of the filesystem, shm_open's)
@@ -247,6 +247,9 @@ impl Process {
             Some(Err(e)) => return Ret::Val(e),
             None => return Ret::Val(-ENOENT),
         };
+        if flags & O_TRUNC != 0 && flags & O_ACCMODE != 0 {
+            self.cut_file_pages(ino, 0);
+        }
         let is_dir = self
             .fs(|fs| fs.get(ino).is_some_and(|i| i.is_dir()))
             .unwrap_or(false);
@@ -405,7 +408,8 @@ impl Process {
             // open, then this link (the Supabase CLI resolves its project root so)
             match self.files.get(fd).map(|d| d.kind.clone()) {
                 Some(Kind::Dir { ino, .. }) => Ok(self
-                    .fs(|fs| files::path_of(fs, ino))
+                    .fs(|fs| files::path_of(fs, ino).ok())
+                    .flatten()
                     .unwrap_or_else(|| format!("/dev/fd/{fd}").into_bytes())),
                 Some(Kind::File { ino, .. }) => Ok(self
                     .fs(|fs| files::find_path(fs, ino))
@@ -503,14 +507,26 @@ impl Process {
     /// getcwd
     pub(super) fn sys_getcwd(&mut self, a: &[u64; 6]) -> Ret {
         let v = Ret::Val;
-        let mut path = self
-            .fs(|fs| files::path_of(fs, self.p.cwd))
-            .unwrap_or_else(|| b"/".to_vec());
+        let mut path = match self.fs(|fs| files::path_of(fs, self.p.cwd)) {
+            Some(Ok(p)) => p,
+            Some(Err(e)) => return v(e),
+            None => b"/".to_vec(),
+        };
         path.push(0);
         if path.len() > a[1] as usize {
             return v(-ERANGE);
         }
         v(if self.write(a[0], &path) { path.len() as i64 } else { -EFAULT })
+    }
+
+    /// The working directory is `ino` now: it holds a reference, so a removed one stays what it
+    /// is (and its number no other file's) while a process is in it.
+    fn set_cwd(&mut self, ino: Ino) {
+        let old = std::mem::replace(&mut self.p.cwd, ino);
+        self.fs(|fs| {
+            fs.add_ref(ino);
+            fs.drop_ref(old);
+        });
     }
 
     /// chdir
@@ -527,7 +543,7 @@ impl Process {
                     .fs(|fs| fs.get(ino).is_some_and(|i| i.is_dir()))
                     .unwrap_or(false) =>
             {
-                self.p.cwd = ino;
+                self.set_cwd(ino);
                 v(0)
             },
             Ok(_) => v(-ENOTDIR),
@@ -541,7 +557,8 @@ impl Process {
         let fd0 = a[0] as i32;
         match self.files.get(fd0).map(|d| &d.kind) {
             Some(Kind::Dir { ino, .. }) => {
-                self.p.cwd = *ino;
+                let ino = *ino;
+                self.set_cwd(ino);
                 v(0)
             },
             Some(_) => v(-ENOTDIR),

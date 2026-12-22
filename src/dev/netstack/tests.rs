@@ -980,3 +980,144 @@ fn proxy_internal_3128_is_the_relays_proxy_and_other_hosts_3128_goes_out() {
     let (_, host) = g.open(other, 40301, PROXY_PORT, 1460);
     assert_eq!(host, "squid.example");
 }
+
+/// A connection from `sport` to the web relay (port 80), its SYN carrying `options`: the
+/// router's first sequence number after its SYN.
+fn relayed(g: &mut Guest, dst: [u8; 4], sport: u16, options: &[u8]) -> u32 {
+    let isn = 0x5000_0000u32;
+    g.send_tcp(dst, sport, 80, isn, 0, SYN, 64000, options, &[]);
+    g.seq.insert(sport, isn + 1);
+    let theirs = g.segs()[0].seq.wrapping_add(1);
+    g.ack(dst, sport, 80, theirs);
+    theirs
+}
+
+#[test]
+fn an_mss_of_zero_still_gets_the_answer_through() {
+    let mut g = Guest::new();
+    let dst = [1, 2, 3, 4];
+    let theirs = relayed(&mut g, dst, 40000, &[2, 4, 0, 0]);
+    g.data(dst, 40000, 80, theirs, b"bad\r\n\r\n");
+    let segs = g.segs();
+    assert!(segs.iter().any(|s| !s.payload.is_empty()), "{segs:?}");
+    assert!(segs.iter().all(|s| s.payload.len() <= 536));
+}
+
+#[test]
+fn only_host_names_get_addresses_and_only_so_many() {
+    let mut g = Guest::new();
+    for name in ["x/ http", "a\r\nb", "u@127.0.0.1", "a#b"] {
+        assert_eq!(g.resolve(name, 1), None, "{name:?}");
+    }
+    assert!(g.resolve("_sip._tcp.a-b.test", 1).is_some());
+    let first = g.resolve("first.test", 1).unwrap();
+    while g.stack.names.len() < MAX_NAMES {
+        let n = g.stack.names.len();
+        g.stack.names.push(n.to_string());
+    }
+    assert_eq!(g.resolve("one.more.test", 1), None);
+    assert_eq!(g.resolve("first.test", 1), Some(first), "known names still resolve");
+}
+
+#[test]
+fn a_shut_window_the_guest_keeps_answering_for_is_not_given_up() {
+    let mut g = Guest::new();
+    let dst = [1, 2, 3, 4];
+    let (id, _) = g.open(dst, 40000, 5432, 1460);
+    let theirs = g.establish(id, dst, 40000, 5432);
+    let shut = |g: &mut Guest| {
+        g.send_tcp(dst, 40000, 5432, g.seq[&40000], theirs, ACK, 0, &[], &[])
+    };
+    shut(&mut g);
+    g.stack.send(id, b"waiting");
+    for i in 1..100 {
+        g.stack.tick(i * 20_000, &g.out);
+        assert_eq!(g.segs().len(), 1, "a probe");
+        shut(&mut g);
+    }
+    assert!(g.events().is_empty());
+    // Unanswered, it is given up as before
+    for i in 100..120 {
+        g.stack.tick(i * 20_000, &g.out);
+    }
+    assert_eq!(g.events(), [Event::TcpClosed { id }]);
+}
+
+/// A relayed connection with its WebSocket open: the connection's id and the router's next
+/// sequence number.
+fn websocket(g: &mut Guest, dst: [u8; 4], sport: u16) -> (u32, u32) {
+    let theirs = relayed(g, dst, sport, &[2, 4, 5, 0xb4]);
+    g.data(dst, sport, 80, theirs, b"GET / HTTP/1.1\r\nHost: a.test\r\nUpgrade: websocket\r\nSec-WebSocket-Key: k\r\n\r\n");
+    let Some(&Event::WsOpen { id, .. }) = g.events().first() else {
+        panic!("a WebSocket");
+    };
+    g.segs();
+    g.stack.with_web(id, &g.out, |w, _, _| w.ws_accept(""));
+    let sent: u32 = g.segs().iter().map(|s| s.payload.len() as u32).sum();
+    g.ack(dst, sport, 80, theirs + sent);
+    (id, theirs + sent)
+}
+
+/// A frame from the guest (masked with zeros), its payload under 64 KiB.
+fn frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    crate::dev::web::ws::encode(opcode, payload, Some([0; 4]))
+}
+
+#[test]
+fn a_relayed_websockets_messages_wait_for_the_host() {
+    let mut g = Guest::new();
+    g.stack.flow_control = true;
+    let dst = [1, 2, 3, 4];
+    let (id, theirs) = websocket(&mut g, dst, 40000);
+    let message = frame(2, &[7; 1000]);
+    g.data(dst, 40000, 80, theirs, &message);
+    assert_eq!(g.segs().last().unwrap().window, OUR_WINDOW - 1000);
+    g.data(dst, 40000, 80, theirs, &frame(2, b""));
+    assert_eq!(g.segs().last().unwrap().window, OUR_WINDOW - 1001);
+    for _ in 0..70 {
+        g.data(dst, 40000, 80, theirs, &message);
+    }
+    assert!(g.segs().last().unwrap().window < 1460, "no room for a segment");
+    g.stack.consumed(id, 70_000);
+    assert!(g.segs().last().unwrap().window > 1460, "a window update");
+}
+
+#[test]
+fn a_guest_reading_nothing_gets_no_more_pongs() {
+    let mut g = Guest::new();
+    let dst = [1, 2, 3, 4];
+    let (id, theirs) = websocket(&mut g, dst, 40000);
+    let ping = frame(9, &[0; 125]).repeat(10);
+    for _ in 0..500 {
+        g.send_tcp(dst, 40000, 80, g.seq[&40000], theirs, ACK, 0, &[], &ping);
+        *g.seq.get_mut(&40000).unwrap() += ping.len() as u32;
+        g.segs();
+    }
+    assert!(g.stack.buffered(id) < 70 << 10, "{}", g.stack.buffered(id));
+}
+
+#[test]
+fn the_relays_connections_share_a_buffer_budget() {
+    let mut g = Guest::new();
+    g.stack.web_budget = 200 << 10;
+    let dst = [1, 2, 3, 4];
+    let mut open = Vec::new();
+    for sport in [40000, 40001, 40002] {
+        let theirs = relayed(&mut g, dst, sport, &[2, 4, 5, 0xb4]);
+        g.data(dst, sport, 80, theirs, b"POST / HTTP/1.1\r\nContent-Length: 1000000\r\n\r\n");
+        g.segs();
+        open.push((sport, theirs));
+    }
+    let mut reset = Vec::new();
+    for (sport, theirs) in open {
+        for _ in 0..90 {
+            g.data(dst, sport, 80, theirs, &[0; 1000]);
+            if g.segs().iter().any(|s| s.has(RST)) {
+                reset.push(sport);
+                break;
+            }
+        }
+    }
+    assert_eq!(reset, [40002], "the one that went past it");
+    assert!(matches!(g.events()[..], [Event::TcpClosed { .. }]));
+}
