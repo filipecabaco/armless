@@ -3,7 +3,7 @@
 //! filesystem (armless's, the one the 9p device serves a Linux guest), and the kernel's structs
 //! for stat, statx and directory entries.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use armless::dev::fs::{self, Content, Fail, Fs, Ino, ROOT, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 
@@ -102,7 +102,7 @@ pub(crate) enum Kind {
     /// A timerfd: its timer and the expirations not read yet (timerfd.rs)
     TimerFd(crate::timerfd::Timer),
     Epoll {
-        watch: BTreeMap<i32, Watch>,
+        watch: Watches,
     },
     /// A socket of `Files::net`
     Sock(u32),
@@ -124,6 +124,17 @@ pub(crate) struct Watch {
 
 /// An open file description: what it is of, its status flags (O_NONBLOCK, O_APPEND, the access
 /// mode), and how many descriptors refer to it.
+/// An epoll instance's watches, keyed as Linux keys them: by the descriptor number given to
+/// epoll_ctl and the description it referred to then. A watch lasts as long as the description
+/// (a `dup` keeps it after the number is closed), and a number reused is another watch.
+pub(crate) type Watches = BTreeMap<(i32, u32), Watch>;
+
+/// The description of a watch from a state that did not say which: the restore finds it
+pub(crate) const UNKNOWN_DESC: u32 = u32::MAX;
+
+/// The longest path the kernel gives back (PATH_MAX, less its NUL)
+const PATH_LEN_MAX: usize = 4095;
+
 #[derive(Clone)]
 pub(crate) struct Desc {
     pub kind: Kind,
@@ -183,6 +194,8 @@ pub(crate) struct Files {
     pub woken: Woken,
     next_desc: u32,
     next_pipe: u32,
+    /// The descriptions that are epoll instances, whose watches go with what they watch
+    pub epolls: BTreeSet<u32>,
 }
 
 impl Files {
@@ -212,6 +225,9 @@ impl Files {
         }
         if let Kind::PipeWrite(p) = kind {
             self.pipes.entry(p).or_default().writers += 1;
+        }
+        if matches!(kind, Kind::Epoll { .. }) {
+            self.epolls.insert(id);
         }
         self.descs.insert(
             id,
@@ -288,6 +304,16 @@ impl Files {
             return Some(None);
         }
         let desc = self.descs.remove(&d)?;
+        self.epolls.remove(&d);
+        for ep in &self.epolls {
+            if let Some(Desc {
+                kind: Kind::Epoll { watch },
+                ..
+            }) = self.descs.get_mut(ep)
+            {
+                watch.retain(|&(_, watched), _| watched != d);
+            }
+        }
         match desc.kind {
             Kind::PipeRead(p) => self.pipe_end(p, true),
             Kind::PipeWrite(p) => self.pipe_end(p, false),
@@ -416,8 +442,11 @@ impl Files {
                 Kind::Epoll { watch } => {
                     w.u(10);
                     w.u(watch.len() as u64);
-                    for (&f, w8) in watch {
-                        w.u(f as u64);
+                    for (&(f, watched), w8) in watch {
+                        // (The description above the number, one more than it is: none says a
+                        // state of before, and a runtime of before reads the number alone)
+                        let above = if watched == UNKNOWN_DESC { 0 } else { watched as u64 + 1 };
+                        w.u(f as u32 as u64 | above << 32);
                         w.u(w8.events as u64);
                         w.u(w8.data);
                         w.u(w8.last as u64);
@@ -482,8 +511,10 @@ impl Files {
                 10 => {
                     let mut watch = BTreeMap::new();
                     for _ in 0..r.u()? {
+                        let key = r.u()?;
+                        let watched = ((key >> 32) as u32).checked_sub(1).unwrap_or(UNKNOWN_DESC);
                         watch.insert(
-                            r.u()? as i32,
+                            (key as i32, watched),
                             Watch {
                                 events: r.u()? as u32,
                                 data: r.u()?,
@@ -496,6 +527,9 @@ impl Files {
                 },
                 t => return Err(format!("unknown description {t}")),
             };
+            if matches!(kind, Kind::Epoll { .. }) {
+                f.epolls.insert(id);
+            }
             f.descs.insert(id, Desc { kind, flags, refs });
         }
         f.net = Net::load(r)?;
@@ -505,6 +539,34 @@ impl Files {
     /// Checks a restored state's counts against the descriptor `tables` of its processes: each
     /// description counts at least the descriptors that refer to it, each pipe at least the ends
     /// it has, and none is near overflowing when counted once more.
+    /// Gives the watches with no description (`UNKNOWN_DESC`) the one their number has in
+    /// `tables`; those of a number no table has are dropped.
+    pub fn resolve_watches<'a>(
+        &mut self,
+        tables: impl Iterator<Item = &'a BTreeMap<i32, (u32, bool)>> + Clone,
+    ) {
+        for ep in &self.epolls {
+            let Some(Desc {
+                kind: Kind::Epoll { watch },
+                ..
+            }) = self.descs.get_mut(ep)
+            else {
+                continue;
+            };
+            let unknown: Vec<i32> = watch
+                .keys()
+                .filter(|k| k.1 == UNKNOWN_DESC)
+                .map(|k| k.0)
+                .collect();
+            for fd in unknown {
+                let w = watch.remove(&(fd, UNKNOWN_DESC)).expect("listed above");
+                if let Some(&(d, _)) = tables.clone().find_map(|t| t.get(&fd)) {
+                    watch.insert((fd, d), w);
+                }
+            }
+        }
+    }
+
     pub fn check_refs<'a>(
         &self,
         tables: impl Iterator<Item = &'a BTreeMap<i32, (u32, bool)>>,
@@ -565,6 +627,11 @@ pub(crate) fn resolve(fs: &Fs, start: Ino, path: &[u8], follow_last: bool) -> Re
     let mut links = 0;
     while let Some(name) = todo.pop() {
         let is_last = todo.is_empty();
+        // A directory that was removed (still a process's cwd, or open) has nothing in it, and
+        // what was above it may be gone and its number another file's: ".." is refused too
+        if name != b"." && removed(fs, cur) {
+            return Err(-ENOENT);
+        }
         let next = match fs.lookup(cur, &name) {
             Ok(i) => i,
             Err(Fail::Errno(e)) => return Err(-(e as i64)),
@@ -620,7 +687,7 @@ pub(crate) fn canonical(fs: &Fs, start: Ino, path: &[u8]) -> Result<Vec<u8>, i64
     let mut walked: Vec<(Vec<u8>, Ino)> = Vec::new();
     if path[0] != b'/' {
         let mut at = ROOT;
-        for name in split(&path_of(fs, start)).into_iter().rev() {
+        for name in split(&path_of(fs, start)?).into_iter().rev() {
             at = fs.lookup(at, &name).map_err(|_| -ENOENT)?;
             walked.push((name, at));
         }
@@ -688,6 +755,9 @@ pub(crate) fn resolve_parent(fs: &Fs, start: Ino, path: &[u8]) -> Result<(Ino, V
     if !fs.get(dir).is_some_and(|i| i.is_dir()) {
         return Err(-ENOTDIR);
     }
+    if removed(fs, dir) {
+        return Err(-ENOENT);
+    }
     Ok((dir, name.to_vec()))
 }
 
@@ -731,7 +801,7 @@ pub(crate) fn find_path(fs: &Fs, ino: Ino) -> Option<Vec<u8>> {
             if i == ino {
                 return Some(p);
             }
-            if fs.get(i).is_some_and(|n| n.is_dir()) {
+            if p.len() < PATH_LEN_MAX && fs.get(i).is_some_and(|n| n.is_dir()) {
                 todo.push((i, p));
             }
         }
@@ -739,19 +809,29 @@ pub(crate) fn find_path(fs: &Fs, ino: Ino) -> Option<Vec<u8>> {
     None
 }
 
-/// The absolute path of a directory (for getcwd), from its parents' entries.
-pub(crate) fn path_of(fs: &Fs, mut ino: Ino) -> Vec<u8> {
+/// Whether `ino` is a directory that was removed, kept for what still refers to it
+pub(crate) fn removed(fs: &Fs, ino: Ino) -> bool {
+    fs.get(ino).is_some_and(|i| i.is_dir() && i.nlink == 0)
+}
+
+/// The path of the directory `ino`: ENOENT when it has none (removed), ENAMETOOLONG when it is
+/// longer than PATH_MAX, which also ends the walk up a tree whose parents make a cycle.
+pub(crate) fn path_of(fs: &Fs, mut ino: Ino) -> Result<Vec<u8>, i64> {
     let mut parts = Vec::new();
+    let mut len = 0;
     while ino != ROOT {
         let parent = fs.parent(ino);
-        let Ok(entries) = fs.list(parent) else { break };
-        let Some((name, _)) = entries.into_iter().skip(2).find(|&(_, i)| i == ino) else {
-            break;
-        };
-        parts.push(name);
-        if parent == ino {
-            break;
+        let entries = fs.list(parent).map_err(|_| -ENOENT)?;
+        let (name, _) = entries
+            .into_iter()
+            .skip(2)
+            .find(|&(_, i)| i == ino)
+            .ok_or(-ENOENT)?;
+        len += name.len() + 1;
+        if len > PATH_LEN_MAX || parent == ino {
+            return Err(-ENAMETOOLONG);
         }
+        parts.push(name);
         ino = parent;
     }
     let mut out = Vec::new();
@@ -762,10 +842,9 @@ pub(crate) fn path_of(fs: &Fs, mut ino: Ino) -> Vec<u8> {
     if out.is_empty() {
         out.push(b'/');
     }
-    out
+    Ok(out)
 }
 
-/// What stat says of something: a file's inode, or (`ino` 0) a device of the given mode.
 pub(crate) struct Stat {
     pub ino: u64,
     pub mode: u32,
@@ -983,7 +1062,7 @@ mod tests {
         );
         assert_eq!(
             path_of(&fs, resolve(&fs, ROOT, b"/lib", true).unwrap()),
-            b"/usr/lib"
+            Ok(b"/usr/lib".to_vec())
         );
     }
 

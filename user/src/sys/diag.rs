@@ -28,7 +28,7 @@ impl Process {
             },
             // what its instance watches
             nr::EPOLL_PWAIT | nr::EPOLL_PWAIT2 => match self.files.get(a[0] as i32).map(|d| &d.kind) {
-                Some(Kind::Epoll { watch }) => watch.keys().any(|&fd| tty(fd as i64)),
+                Some(Kind::Epoll { watch }) => watch.keys().any(|&(fd, _)| tty(fd as i64)),
                 _ => false,
             },
             _ => false,
@@ -73,14 +73,14 @@ impl Process {
                 nr::READ | nr::READV | nr::RECVFROM | nr::RECVMSG | nr::ACCEPT | nr::ACCEPT4 => vec![a0 as i32],
                 nr::PPOLL => (0..a1.min(64)).filter_map(|k| self.u32_at(a0.wrapping_add(8 * k)).map(|f| f as i32)).collect(),
                 nr::EPOLL_PWAIT | nr::EPOLL_PWAIT2 => match self.files.get(a0 as i32).map(|d| &d.kind) {
-                    Some(Kind::Epoll { watch }) => watch.keys().copied().collect(),
+                    Some(Kind::Epoll { watch }) => watch.keys().map(|&(fd, _)| fd).collect(),
                     _ => Vec::new(),
                 },
                 _ => Vec::new(),
             };
             // An epoll wait's watches: the events asked for (EPOLLET 1<<31, EPOLLONESHOT 1<<30)
             let flags: std::collections::BTreeMap<i32, u32> = match (nr, self.files.get(a0 as i32).map(|d| &d.kind)) {
-                (nr::EPOLL_PWAIT | nr::EPOLL_PWAIT2, Some(Kind::Epoll { watch })) => watch.iter().map(|(&f, w)| (f, w.events)).collect(),
+                (nr::EPOLL_PWAIT | nr::EPOLL_PWAIT2, Some(Kind::Epoll { watch })) => watch.iter().map(|(&(f, _), w)| (f, w.events)).collect(),
                 _ => Default::default(),
             };
             let said: Vec<String> = fds

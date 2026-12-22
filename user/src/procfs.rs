@@ -215,7 +215,7 @@ impl Process {
         match rest {
             b"exe" => Some(p.exe.clone()),
             // (With no filesystem there is only the root)
-            b"cwd" => Some(self.fs(|fs| files::path_of(fs, p.cwd)).unwrap_or_else(|| b"/".to_vec())),
+            b"cwd" => Some(self.fs(|fs| files::path_of(fs, p.cwd).ok()).flatten().unwrap_or_else(|| b"/".to_vec())),
             b"root" => Some(b"/".to_vec()),
             _ => None,
         }

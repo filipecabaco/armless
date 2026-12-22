@@ -37,6 +37,15 @@ const PSH: u8 = 0x08;
 const ACK: u8 = 0x10;
 
 const MSS: u16 = 1460;
+/// The smallest segment sent whatever the guest's MSS option says: 0 would never get anywhere.
+const MIN_MSS: u16 = 64;
+/// The most names DNS gives addresses to: the guest chooses them, and they are kept (snapshots
+/// included). Past this a new name fails to resolve.
+const MAX_NAMES: usize = 1 << 16;
+/// The most the web relay's connections may have buffered of the guest's, all together.
+const MAX_WEB_BUFFERED: usize = 256 << 20;
+/// A connection buffering less than this is not worth adding the others up for.
+const WEB_BUFFER_CHECK: usize = 64 << 10;
 /// Receive window we advertise (no window scaling).
 const OUR_WINDOW: u16 = 65535;
 /// Bytes in flight towards the guest at most.
@@ -84,8 +93,9 @@ struct Conn {
     guest_fin: bool,
     /// Ports 80 and 443: relayed as HTTP inside the machine
     web: Option<Box<Web>>,
-    /// Bytes of the guest's handed to the host (`TcpData`) that it hasn't said it consumed
-    /// (`consumed`): with flow control, what the window leaves room for
+    /// Bytes of the guest's handed to the host (`TcpData`, or a relayed WebSocket's
+    /// `WsMessage`, an empty one counting 1) that it hasn't said it consumed (`consumed`): with
+    /// flow control, what the window leaves room for
     unconsumed: u32,
     dup_acks: u32,
     last_progress: u64,
@@ -94,10 +104,10 @@ struct Conn {
 }
 
 /// The window `c` offers the guest: all of OUR_WINDOW, or with flow control (`Stack::flow_control`)
-/// what the host's unconsumed bytes leave of it. The relay's connections are consumed in the
-/// machine, and bounded there.
+/// what the host's unconsumed bytes leave of it. A relayed connection's requests are consumed
+/// in the machine, and bounded there; only its WebSocket messages wait for the host.
 fn room(flow_control: bool, c: &Conn) -> u32 {
-    if flow_control && c.web.is_none() {
+    if flow_control {
         (OUR_WINDOW as u32).saturating_sub(c.unconsumed)
     } else {
         OUR_WINDOW as u32
@@ -139,6 +149,8 @@ pub struct Stack {
     /// it waits in the guest, instead of piling up in the host. Off, the window stays open, for
     /// hosts that never say.
     pub flow_control: bool,
+    /// MAX_WEB_BUFFERED (tests lower it)
+    web_budget: usize,
 }
 
 fn checksum(parts: &[&[u8]]) -> u16 {
@@ -185,6 +197,7 @@ impl Stack {
             tls: None,
             rng: Rng::default(),
             flow_control: false,
+            web_budget: MAX_WEB_BUFFERED,
         }
     }
 
@@ -354,9 +367,19 @@ impl Stack {
         if let Some(t) = self.tls.as_mut() {
             t.now_ms = self.now;
         }
+        w.backlog = self.conns.get(&id).map_or(0, |c| c.buf.len());
         let o = f(&mut w, self.tls.as_mut(), &mut self.rng);
+        let buffered = w.buffered();
         if let Some(c) = self.conns.get_mut(&id) {
             c.web = Some(w);
+            if self.flow_control {
+                for e in &o.events {
+                    if let Event::WsMessage { data, .. } = e {
+                        let n = data.len().clamp(1, u32::MAX as usize) as u32;
+                        c.unconsumed = c.unconsumed.saturating_add(n);
+                    }
+                }
+            }
         }
         for e in o.events {
             out.push(e);
@@ -366,6 +389,14 @@ impl Stack {
         }
         if o.close {
             self.close(id, out);
+        }
+        // Each connection's buffers are bounded, but there are MAX_CONNS of them
+        if buffered > WEB_BUFFER_CHECK && self.conns.contains_key(&id) {
+            let webs = self.conns.values().filter_map(|c| c.web.as_ref());
+            if webs.map(|w| w.buffered()).sum::<usize>() > self.web_budget {
+                self.abort(id);
+                out.push(Event::TcpClosed { id });
+            }
         }
     }
 
@@ -712,13 +743,14 @@ impl Stack {
         self.udp(ROUTER_IP, 67, [255; 4], 68, &r);
     }
 
-    /// The address DNS gives `name`.
-    fn address_of(&mut self, name: &str) -> [u8; 4] {
+    /// The address DNS gives `name`: None for a new one when there are MAX_NAMES.
+    fn address_of(&mut self, name: &str) -> Option<[u8; 4]> {
         if name == "localhost" {
-            return [127, 0, 0, 1];
+            return Some([127, 0, 0, 1]);
         }
         let i = match self.by_name.get(name) {
             Some(&i) => i,
+            None if self.names.len() >= MAX_NAMES => return None,
             None => {
                 let i = self.names.len() as u32 + 2;
                 self.names.push(name.to_string());
@@ -726,7 +758,7 @@ impl Stack {
                 i
             },
         };
-        [10, (i >> 16) as u8, (i >> 8) as u8, i as u8]
+        Some([10, (i >> 16) as u8, (i >> 8) as u8, i as u8])
     }
 
     /// The name behind an address DNS gave out, or the address itself.
@@ -770,12 +802,17 @@ impl Stack {
         let opcode = q[2] & 0x78;
         let rd = q[2] & 1;
         r.push(0x80 | opcode | rd);
-        let answer = qtype == 1 && opcode == 0 && !name.is_empty();
-        r.push(if opcode == 0 { 0x80 } else { 0x84 }); // RA; NOTIMP for other opcodes
-        r.extend_from_slice(&[0, 1, 0, answer as u8, 0, 0, 0, 0]);
+        // Only what may be a host's name gets an address: the name goes into URLs and requests
+        let answer = qtype == 1 && opcode == 0 && web::host_name(&name);
+        let ip = if answer { self.address_of(&name) } else { None };
+        r.push(match () {
+            _ if opcode != 0 => 0x84,            // RA; NOTIMP for other opcodes
+            _ if answer && ip.is_none() => 0x82, // SERVFAIL: no more names
+            _ => 0x80,
+        });
+        r.extend_from_slice(&[0, 1, 0, ip.is_some() as u8, 0, 0, 0, 0]);
         r.extend_from_slice(&q[12..question_end]);
-        if answer {
-            let ip = self.address_of(&name);
+        if let Some(ip) = ip {
             r.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0x02, 0x58, 0, 4]);
             r.extend_from_slice(&ip);
         }
@@ -816,7 +853,7 @@ impl Stack {
                 let mut c = self.new_conn(id, sport, dst, dport, State::SynReceived, 0);
                 c.rcv_nxt = seq.wrapping_add(1);
                 c.guest_window = window;
-                c.mss = parse_mss(&t[20..off]).unwrap_or(536).min(MSS);
+                c.mss = segment_size(&t[20..off]);
                 let host = self.host_of(dst);
                 if dport == 80 || (dport == 443 && self.tls.is_some()) || (dport == PROXY_PORT && host == PROXY_HOST) {
                     // The web relay answers this one itself (the proxy's CONNECT first, for it)
@@ -879,7 +916,7 @@ impl Stack {
                     c.rcv_nxt = seq.wrapping_add(1);
                     c.snd_una = ack;
                     c.guest_window = window;
-                    c.mss = parse_mss(&t[20..off]).unwrap_or(536).min(MSS);
+                    c.mss = segment_size(&t[20..off]);
                     c.retries = 0;
                     c.rto = RTO_MS;
                     self.send_ack(id);
@@ -895,6 +932,11 @@ impl Stack {
         let c = self.conns.get_mut(&id).unwrap();
         c.guest_window = window;
         if flags & ACK != 0 {
+            // A shut window the guest still answers for is a slow reader, not a lost one (RFC
+            // 9293 3.8.6.1): the probes go on for as long as it takes
+            if window == 0 {
+                c.retries = 0;
+            }
             let acked = ack.wrapping_sub(c.snd_una);
             if acked > 0 && acked <= c.in_flight() {
                 let fin_now_acked = c.fin_sent && ack == c.snd_nxt;
@@ -1004,6 +1046,12 @@ impl Stack {
 /// new one from the same port would collide with one of them.
 fn router_port(id: u32) -> u16 {
     40000 + (id % 21000) as u16
+}
+
+/// The most to put in a segment for a guest whose SYN carried `opts`.
+fn segment_size(opts: &[u8]) -> u16 {
+    let mss = parse_mss(opts).filter(|&m| m > 0).unwrap_or(536);
+    mss.clamp(MIN_MSS, MSS)
 }
 
 fn parse_mss(opts: &[u8]) -> Option<u16> {

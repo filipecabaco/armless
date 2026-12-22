@@ -153,6 +153,11 @@ pub struct Messages {
 }
 
 impl Messages {
+    /// What is held of a message still arriving.
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
     /// Take a data frame (TEXT, BINARY or CONTINUATION): the message it completes, as
     /// (text, data). A message that grows past MAX_MESSAGE is refused (the connection should
     /// close with TOO_BIG).

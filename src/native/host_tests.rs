@@ -1022,3 +1022,60 @@ fn switching(head: &[u8]) -> String {
         crate::dev::web::ws::accept_key(key.trim())
     )
 }
+
+#[test]
+fn a_request_the_guest_gives_up_on_lets_its_socket_go() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = mpsc::channel();
+    // A server that reads and never answers
+    thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = s.read(&mut buf).unwrap();
+        tx.send(n).unwrap();
+        while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+        tx.send(0).unwrap();
+    });
+    let b = board(true);
+    let (obs, _) = observer();
+    let host = NativeHost::spawn(b.clone(), options(true), obs);
+    let mut g = Guest::on_board(b.clone());
+    let ip = [1, 2, 3, 4];
+    g.syn(ip, 40000, 80);
+    let theirs = seg(&mut g, "the SYN-ACK", |s| s.has(SYN | ACK)).seq.wrapping_add(1);
+    g.ack(ip, 40000, 80, theirs);
+    let get = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    g.data(ip, 40000, 80, theirs, get.as_bytes());
+    assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap() > 0);
+    g.rst(ip, 40000, 80, theirs);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(0), "the end");
+    untracked(&host);
+}
+
+/// A writer that takes nothing.
+struct Stuck;
+
+impl Write for Stuck {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        thread::sleep(Duration::from_millis(1));
+        Err(std::io::ErrorKind::WouldBlock.into())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_write_nobody_takes_is_given_up_only_once_the_guest_has_closed() {
+    let closed = Arc::new(AtomicBool::new(false));
+    let c = closed.clone();
+    let start = Instant::now();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        c.store(true, Ordering::Release);
+    });
+    let r = write_while_open(&mut Stuck, b"data", &closed, Duration::from_millis(50));
+    assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    assert!(start.elapsed() >= Duration::from_millis(150));
+}

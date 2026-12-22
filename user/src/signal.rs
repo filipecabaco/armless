@@ -592,10 +592,12 @@ impl Process {
         let fault_addr = t.sig.fault_addr.take();
         let mut sp = ctx.sp;
         if act.flags & SA_ONSTACK != 0 && alt.size != 0 && !alt.on(sp) {
-            sp = alt.sp + alt.size;
+            sp = alt.sp.wrapping_add(alt.size);
         }
-        let record = (sp - 16) & !15;
-        let frame = (record - FRAME_SIZE) & !15;
+        // (A stack pointer is the program's to set: one that leaves no room wraps to where
+        // nothing is mapped, and the frame's write faults)
+        let record = sp.wrapping_sub(16) & !15;
+        let frame = record.wrapping_sub(FRAME_SIZE) & !15;
         let mut f = vec![0u8; FRAME_SIZE as usize];
         let put = |f: &mut Vec<u8>, at: u64, v: u64| {
             f[at as usize..at as usize + 8].copy_from_slice(&v.to_le_bytes())

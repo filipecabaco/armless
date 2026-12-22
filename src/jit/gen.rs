@@ -1421,9 +1421,13 @@ impl Gen<'_> {
             self.c.if_(EMPTY);
         }
         if o2 {
-            // LDAR/STLR: ordinary accesses on one core; with several, fenced
+            // LDAR/STLR: ordinary accesses on one core; with several, fenced as the interpreter
+            // does (wasm has only the full fence)
             let smp = l.smp != 0;
             if load {
+                if smp {
+                    self.c.atomic_fence();
+                }
                 self.load(size);
                 self.c.set(T0);
                 if smp {

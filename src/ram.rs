@@ -576,6 +576,99 @@ impl Ram {
     }
 }
 
+/// Whether the host has a 16-byte compare-and-swap for guest RAM (`Ram::cmpxchg128`). Without one
+/// (WebAssembly, chiefly) the guest's 16-byte atomics, and every atomic that could race one, take a
+/// lock (`Machine::pair_lock`).
+#[inline]
+pub fn has_cas128() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        true
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("cmpxchg16b")
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+/// Store `new` in the 16 bytes at `p` if they hold `expected`, atomically; what they held.
+///
+/// # Safety
+///
+/// `p` is valid for reads and writes of 16 bytes and aligned to 16.
+#[cfg(target_arch = "aarch64")]
+unsafe fn host_cas128(p: *mut u128, expected: u128, new: u128) -> u128 {
+    let (lo, hi): (u64, u64);
+    // SAFETY: the caller's promise. A pair loaded exclusive is only known to have been read in one
+    // piece once a store-exclusive of it succeeds, so a failed compare stores back what it read.
+    unsafe {
+        std::arch::asm!(
+            "2:",
+            "ldaxp {lo}, {hi}, [{p}]",
+            "cmp {lo}, {elo}",
+            "ccmp {hi}, {ehi}, #0, eq",
+            "b.ne 3f",
+            "stlxp {r:w}, {nlo}, {nhi}, [{p}]",
+            "cbnz {r:w}, 2b",
+            "b 4f",
+            "3:",
+            "stlxp {r:w}, {lo}, {hi}, [{p}]",
+            "cbnz {r:w}, 2b",
+            "4:",
+            p = in(reg) p,
+            elo = in(reg) expected as u64,
+            ehi = in(reg) (expected >> 64) as u64,
+            nlo = in(reg) new as u64,
+            nhi = in(reg) (new >> 64) as u64,
+            lo = out(reg) lo,
+            hi = out(reg) hi,
+            r = out(reg) _,
+            options(nostack),
+        );
+    }
+    lo as u128 | (hi as u128) << 64
+}
+
+/// As above.
+///
+/// # Safety
+///
+/// `p` is valid for reads and writes of 16 bytes and aligned to 16, and the CPU has CMPXCHG16B.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "cmpxchg16b")]
+unsafe fn host_cas128(p: *mut u128, expected: u128, new: u128) -> u128 {
+    let o = Ordering::SeqCst;
+    // SAFETY: the caller's promise.
+    unsafe { std::arch::x86_64::cmpxchg16b(p, expected, new, o, o) }
+}
+
+impl Ram {
+    /// Compare-and-swap of the 16 bytes at `at` (aligned to 16): what they held, `new` stored if
+    /// that is `expected`. None, and nothing done, if not aligned, not RAM, or the host has no such
+    /// operation (`has_cas128`).
+    pub fn cmpxchg128(&self, at: u64, expected: u128, new: u128) -> Option<u128> {
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        {
+            if !has_cas128() {
+                return None;
+            }
+            self.mark_written();
+            // SAFETY: `atomic` hands over an aligned pointer to 16 bytes of RAM, and the host has
+            // the operation (above).
+            self.atomic(at, 16, |p| unsafe { host_cas128(p as *mut u128, expected, new) })
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            let _ = (at, expected, new);
+            None
+        }
+    }
+}
+
 impl Drop for Ram {
     fn drop(&mut self) {
         if let Some((raw, layout)) = self.alloc {

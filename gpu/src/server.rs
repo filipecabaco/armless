@@ -239,6 +239,8 @@ struct Session<'a> {
     staging: Vec<Staging>,
     /// Dispatches recorded since the last submission (`SUBMIT_EVERY`)
     recorded: u32,
+    /// Copies recorded since the last submission, staged writes' included (`MAX_COPIES`)
+    copies: u32,
     /// The last periodic submission: the next one waits for it, so a guest can't queue work
     /// without bound ahead of the GPU (at most two batches are in flight)
     in_flight: Option<wgpu::SubmissionIndex>,
@@ -258,6 +260,84 @@ const PENDING_WRITES: u64 = 256 << 20;
 /// back yet. A guest's forward pass is thousands of dispatches; as one command buffer it can run
 /// long enough for the OS's GPU watchdog to take the device (macOS does, as a lost device).
 const SUBMIT_EVERY: u32 = 64;
+
+/// Copies recorded, and staging buffers filled, before what was recorded is submitted: without a
+/// bound, a guest that only writes or copies would grow the encoder and the staging buffers for as
+/// long as it goes on, outside its memory budget.
+const MAX_COPIES: u32 = 1024;
+const MAX_STAGING: usize = 16;
+
+/// A shader's source, in bytes. The compiler recurses over what it parses, and a stack overflow
+/// ends the process (every guest's connections with it), so the source is bounded in size and in
+/// how deep it can nest (`too_deep`), and compiled on a stack sized for that.
+const MAX_SHADER: usize = 256 << 10;
+/// Operator characters in one statement (between `;`, `{` and `}`).
+const MAX_CHAIN: usize = 4096;
+/// `else if`s in a shader: each nests in the one before.
+const MAX_ELSE_IF: usize = 1024;
+/// The compiler's thread's stack (reserved, not committed): twice what a debug build takes for the
+/// deepest source those bounds let through, many times what a release build does.
+const SHADER_STACK: usize = 256 << 20;
+
+/// Why `src` could nest too deeply to be compiled, if it could. (A bound, not a parser: comments
+/// aside, it counts what can each add a level.)
+fn too_deep(src: &str) -> Option<String> {
+    let b = src.as_bytes();
+    let (mut i, mut chain, mut else_ifs, mut comment) = (0, 0, 0, 0u32);
+    let mut after_else = false;
+    while i < b.len() {
+        let next = b.get(i + 1).copied().unwrap_or(0);
+        if b[i] == b'/' && next == b'*' {
+            comment += 1;
+            i += 2;
+        } else if comment > 0 {
+            let end = b[i] == b'*' && next == b'/';
+            comment -= end as u32;
+            i += 1 + end as usize;
+        } else if b[i] == b'/' && next == b'/' {
+            // (WGSL's other line breaks end a comment too: all of them are whitespace)
+            i += src[i..].find(['\n', '\x0b', '\x0c', '\r', '\u{85}', '\u{2028}', '\u{2029}']).unwrap_or(src.len() - i);
+        } else if b[i].is_ascii_alphanumeric() || b[i] == b'_' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let word = &b[start..i];
+            if after_else && word == b"if" {
+                else_ifs += 1;
+            }
+            after_else = word == b"else";
+        } else {
+            match b[i] {
+                b';' | b'{' | b'}' => chain = 0,
+                // (A decimal point is no member access)
+                b'.' if i > 0 && b[i - 1].is_ascii_digit() || next.is_ascii_digit() => {},
+                b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'~' | b'!' | b'<' | b'>' | b'=' | b'.' => chain += 1,
+                _ => {},
+            }
+            if chain > MAX_CHAIN {
+                return Some(format!("a statement may have at most {MAX_CHAIN} operators"));
+            }
+            i += 1;
+        }
+        if else_ifs > MAX_ELSE_IF {
+            return Some(format!("a shader may have at most {MAX_ELSE_IF} `else if`s"));
+        }
+    }
+    None
+}
+
+/// Runs what compiles a guest's shader on a stack of `SHADER_STACK`, whatever thread serves it.
+fn on_compiler_stack<T: Send>(f: impl FnOnce() -> T + Send) -> io::Result<T> {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("armless-gpu-shader".into())
+            .stack_size(SHADER_STACK)
+            .spawn_scoped(s, f)?
+            .join()
+            .map_err(|_| io::Error::other("the shader compiler failed"))
+    })
+}
 
 /// Writes up to this size are staged; larger ones go to the queue (after what was recorded).
 const SMALL_WRITE: usize = 64 << 10;
@@ -292,6 +372,7 @@ impl<'a> Session<'a> {
             encoder: None,
             staging: Vec::new(),
             recorded: 0,
+            copies: 0,
             in_flight: None,
             pending_writes: 0,
             error,
@@ -324,7 +405,7 @@ impl<'a> Session<'a> {
         if let Object::Buffer(b) = o {
             self.gpu.give_memory(b.size());
             if self.encoder.is_some() {
-                self.submit();
+                self.submit_batch();
             }
             b.destroy();
         }
@@ -358,6 +439,7 @@ impl<'a> Session<'a> {
             st.buffer.unmap();
         }
         self.recorded = 0;
+        self.copies = 0;
         let enc = self.encoder.take()?;
         self.pending_writes = 0;
         Some(self.queue.submit([enc.finish()]))
@@ -390,6 +472,15 @@ impl<'a> Session<'a> {
         st.bytes.resize(st.bytes.len().next_multiple_of(4), 0);
         let src = st.buffer.clone();
         self.encoder().copy_buffer_to_buffer(&src, at, b, offset, data.len() as u64);
+        self.copied();
+    }
+
+    /// Counts a copy recorded, and submits once there is as much recorded as may wait.
+    fn copied(&mut self) {
+        self.copies += 1;
+        if self.copies >= MAX_COPIES || self.staging.len() > MAX_STAGING {
+            self.submit_batch();
+        }
     }
 
     fn encoder(&mut self) -> &mut wgpu::CommandEncoder {
@@ -485,7 +576,7 @@ impl<'a> Session<'a> {
                 }
                 // After what was recorded before it, before what is recorded after it
                 if data.len() > SMALL_WRITE || !data.len().is_multiple_of(4) || !offset.is_multiple_of(4) {
-                    self.submit();
+                    self.submit_batch();
                     self.queue.write_buffer(&b, offset, data);
                     // wgpu holds the write's copy until the queue is next submitted: a guest that
                     // only writes would have the host hold them without bound
@@ -501,12 +592,19 @@ impl<'a> Session<'a> {
             },
             Op::CreateShader => {
                 let (id, src) = (d.u32()?, d.str()?);
-                let m = self
-                    .device
-                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                if src.len() > MAX_SHADER {
+                    return Err(bad(&format!("a shader may be at most {} KiB", MAX_SHADER >> 10)));
+                }
+                if let Some(why) = too_deep(src) {
+                    return Err(bad(&why));
+                }
+                let device = &self.device;
+                let m = on_compiler_stack(|| {
+                    device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: None,
                         source: wgpu::ShaderSource::Wgsl(src.into()),
-                    });
+                    })
+                })?;
                 self.keep(id, Object::Shader(m))?;
             },
             Op::CreatePipeline => {
@@ -521,9 +619,9 @@ impl<'a> Session<'a> {
                 let Some(Object::Shader(m)) = self.objects.get(&shader) else {
                     return Err(bad("no such shader"));
                 };
-                let p = self
-                    .device
-                    .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                let device = &self.device;
+                let p = on_compiler_stack(|| {
+                    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                         label: None,
                         layout: None,
                         module: m,
@@ -533,7 +631,8 @@ impl<'a> Session<'a> {
                             ..Default::default()
                         },
                         cache: None,
-                    });
+                    })
+                })?;
                 self.keep(id, Object::Pipeline(p))?;
             },
             Op::CreateBindGroup => {
@@ -613,6 +712,7 @@ impl<'a> Session<'a> {
                         .clone(),
                 );
                 self.encoder().copy_buffer_to_buffer(&s, so, &t, dof, size);
+                self.copied();
             },
             Op::ReadBuffer => {
                 let (id, offset, size) = (d.u32()?, d.u64()?, d.u64()?);
@@ -728,5 +828,46 @@ impl<R, W: Write> Write for Duplex<R, W> {
     }
     fn flush(&mut self) -> io::Result<()> {
         self.1.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::usage;
+
+    #[test]
+    fn what_could_nest_too_deeply_is_refused() {
+        assert!(too_deep("fn main() { var y = 1; let x = y + y * 2.5; // -----\n /* ++ /* */ ++ */ }").is_none());
+        assert!(too_deep(&format!("let x = y{};", "+y".repeat(MAX_CHAIN))).is_some());
+        assert!(too_deep(&format!("let x = {}y;", "~".repeat(MAX_CHAIN + 1))).is_some());
+        assert!(too_deep(&format!("//{}\nlet x = 1;", "+".repeat(MAX_CHAIN * 2))).is_none());
+        assert!(too_deep(&"if a {} else /* x */ if a {}".repeat(MAX_ELSE_IF + 1)).is_some());
+        assert!(too_deep(&"let x = 1.0 + 2.0;".repeat(5000)).is_none());
+    }
+
+    #[test]
+    fn writes_and_copies_alone_are_submitted_and_do_not_pile_up() {
+        let Some(gpu) = Gpu::new() else {
+            assert!(std::env::var_os("ARMLESS_GPU_TEST_REQUIRE").is_none(), "no GPU adapter");
+            return;
+        };
+        let (device, queue) = pollster::block_on(gpu.adapter.request_device(&Default::default())).unwrap();
+        let mut s = Session::new(&gpu, device, queue);
+        let usage = usage::STORAGE | usage::COPY_SRC | usage::COPY_DST;
+        for id in [1u32, 2] {
+            let create = Enc::op(Op::CreateBuffer).u32(id).u64(64 << 10).u32(usage);
+            assert!(s.handle(&create.0).is_none());
+        }
+        let data = vec![0u8; 64 << 10];
+        for _ in 0..1000 {
+            s.handle(&Enc::op(Op::WriteBuffer).u32(1).u64(0).bytes(&data).0);
+            assert!(s.staging.len() <= MAX_STAGING + 1);
+        }
+        for _ in 0..3000 {
+            s.handle(&Enc::op(Op::CopyBuffer).u32(1).u64(0).u32(2).u64(0).u64(4).0);
+            assert!(s.copies < MAX_COPIES);
+        }
+        assert_eq!(s.handle(&Enc::op(Op::Finish).0), Some(vec![OK]));
     }
 }

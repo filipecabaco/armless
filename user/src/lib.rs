@@ -61,7 +61,9 @@ mod tty;
 pub mod wasm;
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::files::Kind;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -342,6 +344,9 @@ pub struct Process {
     /// The pages of files mapped MAP_SHARED, one frame each whoever maps them: (file, offset)
     /// -> frame, which this holds a reference on (mm.rs `populate`)
     pub(crate) file_pages: RefCell<BTreeMap<(Ino, u64), u64>>,
+    /// Those of `file_pages` a mapping could have written: what is written back to the files,
+    /// and what read(2) takes from the frames. Not saved: a restore takes them all.
+    pub(crate) file_pages_written: RefCell<BTreeSet<(Ino, u64)>>,
     /// The pages of files mapped MAP_PRIVATE that were read into a frame: (file, offset, bytes
     /// read, the file's data generation) -> frame, which this holds a reference on. Another mapping
     /// of the same page of the same bytes maps that frame read-only (a write copies it, for the
@@ -716,6 +721,7 @@ impl Process {
             .flatten();
         let mut p = Process::start(cpu, Some(board), image, path.as_bytes(), args, env, opts)?;
         p.p.cwd = cwd_ino;
+        p.fs(|fs| fs.add_ref(cwd_ino));
         // /proc/self/exe: the file itself, symlinks resolved (exec.rs says why)
         if let Some(exe) = exe {
             p.p.exe = exe;
@@ -798,6 +804,7 @@ impl Process {
             need: RefCell::new(Vec::new()),
             filled: Cell::new(0),
             file_pages: RefCell::new(BTreeMap::new()),
+            file_pages_written: RefCell::new(BTreeSet::new()),
             page_cache: RefCell::new(BTreeMap::new()),
             p: Proc {
                 pid: INIT,
@@ -977,6 +984,59 @@ impl Process {
             }
         }
         Ok((entry, sp))
+    }
+
+    /// After a restore: the filesystem's snapshot keeps no references, so each description,
+    /// working directory, bound socket and mapping takes its own again, and then the removed files
+    /// that nothing took are freed (the machine's load leaves them for this). A file that is not
+    /// there (a machine's state from elsewhere) is nobody else's: what referred to it now refers to
+    /// no file, so that the next file given its number is not taken for it.
+    fn retake_refs(&mut self) {
+        let Some(board) = self.board.clone() else {
+            return;
+        };
+        board.with_fs(|fs| {
+            let mut take = |ino: &mut Ino, hold: bool| {
+                if fs.get(*ino).is_none() {
+                    // (A number no inode has, its own, so that two such files stay two)
+                    if *ino < Ino::MAX / 2 {
+                        *ino = Ino::MAX - *ino;
+                    }
+                } else if hold {
+                    fs.add_ref(*ino);
+                }
+            };
+            for d in self.files.descs.values_mut() {
+                if let Kind::File { ino, .. } | Kind::Dir { ino, .. } = &mut d.kind {
+                    take(ino, true);
+                }
+            }
+            for ino in self.files.net.bound_inos() {
+                take(ino, true);
+            }
+            let mut spaces: Vec<mm::SharedMm> = Vec::new();
+            for p in std::iter::once(&mut self.p).chain(self.procs.values_mut()) {
+                if p.zombie.is_none() {
+                    take(&mut p.cwd, true);
+                    if !spaces.iter().any(|m| mm::SharedMm::ptr_eq(m, &p.mm)) {
+                        spaces.push(p.mm.clone());
+                    }
+                }
+            }
+            for m in spaces {
+                m.borrow_mut().retake_refs(&mut take);
+            }
+            let pages = std::mem::take(&mut *self.file_pages.borrow_mut());
+            let mut table = self.file_pages.borrow_mut();
+            let mut written = self.file_pages_written.borrow_mut();
+            written.clear();
+            for ((mut ino, off), pa) in pages {
+                take(&mut ino, true);
+                table.insert((ino, off), pa);
+                written.insert((ino, off));
+            }
+            fs.collect();
+        });
     }
 
     /// Gives the address space back: everything in it, its frames zeroed.
@@ -1957,11 +2017,14 @@ impl Process {
             }
         }
         files.check_refs(all.values().map(|p| &p.fds))?;
+        // Watches of a state that did not say which description they are of: the one the number
+        // is now, in the first process that has it
+        files.resolve_watches(all.values().map(|p| &p.fds));
         // The first process is the one that runs
         let mut first = all.remove(&INIT).ok_or("no first process")?;
         files.fds = std::mem::take(&mut first.fds);
         setup_cpu(cpu);
-        let p = Process {
+        let mut p = Process {
             ram,
             ram_size,
             board,
@@ -1969,6 +2032,7 @@ impl Process {
             asids: Cell::new((1, 0)),
             need: RefCell::new(Vec::new()),
             filled: Cell::new(filled),
+            file_pages_written: RefCell::new(file_pages.keys().copied().collect()),
             file_pages: RefCell::new(file_pages),
             page_cache: RefCell::new(BTreeMap::new()),
             p: first,
@@ -2002,6 +2066,7 @@ impl Process {
             hostname,
             std,
         };
+        p.retake_refs();
         p.net_attach();
         let wanted: Vec<String> = p
             .threads

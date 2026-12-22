@@ -107,6 +107,11 @@ impl Console {
                 while let Some(chain) = t.queues[TX].pop(io) {
                     out.extend(chain.read_up_to(io, MAX_WRITE));
                     t.complete(io, TX, chain.head, 0);
+                    // Handed over as it grows, so that what one notify holds stays bounded (the
+                    // outbox caps what waits for the host)
+                    if out.len() >= MAX_WRITE {
+                        io.out.push(Event::Console(std::mem::take(&mut out)));
+                    }
                 }
                 if !out.is_empty() {
                     io.out.push(Event::Console(out));
@@ -129,5 +134,30 @@ impl Console {
         self.pending = r.bytes()?.iter().copied().collect();
         self.announce = r.bool()?;
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::dev::MAX_OUTPUT;
+
+    #[test]
+    fn a_full_queue_of_large_writes_is_capped_by_the_outbox() {
+        let io = Io::new(Arc::new(crate::smp::Machine::new(4 << 20, 1)), || 0);
+        let mut t = Transport::new(40, 0, &[128, 128]);
+        t.status = 4;
+        let q = &mut t.queues[TX];
+        (q.desc, q.avail, q.used, q.ready) = (0x1000, 0x2000, 0x3000, true);
+        let mut d = [0u8; 16];
+        d[..8].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        d[8..12].copy_from_slice(&(MAX_WRITE as u32).to_le_bytes());
+        io.write(0x1000, &d);
+        io.write_u16(0x2002, 128);
+        Console::default().notify(&io, &mut t, TX);
+        assert_eq!(t.queues[TX].used_idx, 128);
+        assert_eq!(io.out.dropped_output(), ((128 * MAX_WRITE) - MAX_OUTPUT) as u64);
     }
 }

@@ -28,6 +28,7 @@
 use std::collections::BTreeMap;
 
 use armless::cpu::Cpu;
+use armless::dev::fs::ROOT;
 use armless::Host;
 
 use crate::errno::{EAGAIN, EBADF, ECHILD, EFAULT, EINVAL, ENOMEM, EPERM, ESRCH};
@@ -201,6 +202,8 @@ impl Process {
     /// Process `pid` ends: see the module's doc. (The first process's end is the machine's.)
     pub(crate) fn end_process(&mut self, pid: i64, how: End) {
         if pid == INIT {
+            // What it wrote through shared mappings is in the files, for the host
+            self.flush_file_pages(None);
             self.exit_code = Some(match how {
                 End::Exit(c) => c,
                 End::Signal(s) => 128 + s as i32,
@@ -244,6 +247,9 @@ impl Process {
         }
         drop(mm);
         self.p.sig.pending.clear();
+        let cwd = std::mem::replace(&mut self.p.cwd, ROOT);
+        self.fs(|fs| fs.drop_ref(cwd));
+        // (The first process's end is the machine's, above: nothing of it is let go)
         let tids: Vec<i64> = self
             .threads
             .iter()
@@ -657,6 +663,7 @@ impl Process {
             ..Default::default()
         };
         let fds = self.files.dup_table();
+        self.fs(|fs| fs.add_ref(self.p.cwd));
         let child = Proc {
             pid: id,
             ppid: if f & CLONE_PARENT != 0 { self.p.ppid } else { self.p.pid },
@@ -747,7 +754,11 @@ impl Process {
         if flags >> 32 != 0 || flags & 0xff != 0 || exit_signal > 0xff || set_tid_size != 0 {
             return Ret::Val(-EINVAL);
         }
-        let sp = if stack != 0 { stack + stack_size } else { 0 };
+        let sp = match stack.checked_add(stack_size) {
+            Some(top) if stack != 0 => top,
+            Some(_) => 0,
+            None => return Ret::Val(-EINVAL),
+        };
         self.sys_clone(
             cpu,
             cur,

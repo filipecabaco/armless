@@ -42,6 +42,11 @@
   const DEFAULT_MAX_OBJECTS = 1 << 20;
   const DEFAULT_MAX_CONNECTIONS = 16;
   const HIGH_WATER = 32 << 20;
+  // A frame up to this long is taken as it comes. A longer one needs room for all of it first, out
+  // of what the guest's connections may have of long frames held at once (max_pending)
+  const SHORT_FRAME = 1 << 20;
+  // A shader's source, in bytes of UTF-8 (as gpu/src/server.rs's MAX_SHADER)
+  const MAX_SHADER = 256 << 10;
   // Dispatches recorded before they are submitted, though the guest asks for nothing back yet: a
   // forward pass is thousands of them, and as one command buffer it can run long enough for the
   // OS's GPU watchdog to take the device (as gpu/src/server.rs's SUBMIT_EVERY)
@@ -59,6 +64,10 @@
       memory: 0,
       objects: 0,
       connections: 0,
+      // Long frames held (coming or waiting to run), and the sessions waiting for room
+      max_pending: options.max_pending ?? MAX_FRAME,
+      pending: 0,
+      waiting: new Set(),
     };
   }
 
@@ -191,11 +200,37 @@
       // largest frame gets through.
       this.consume = gpu_options.consume || null;
       this.unconsumed = 0;
+      this.reserved = 0; // room held for the long frame still coming
+      this.held = new Map(); // whole long frames not run yet: the room each holds
+    }
+
+    /** Whether the guest's bytes may be said taken: there is room for the frame still coming. */
+    admit() {
+      const b = this.budget;
+      const n = this.frames.peek_u32();
+      if (n === null || n <= SHORT_FRAME || this.reserved) return true;
+      if (b.pending + n > b.max_pending && b.pending > 0) {
+        b.waiting.add(this);
+        return false;
+      }
+      b.pending += n;
+      this.reserved = n;
+      return true;
+    }
+
+    /** Gives back room long frames held, and lets those waiting for it go on. */
+    unreserve(n) {
+      if (!n) return;
+      const b = this.budget;
+      b.pending -= n;
+      const waiting = [...b.waiting];
+      b.waiting.clear();
+      for (const s of waiting) s.flow();
     }
 
     /** Says the guest's bytes taken while the queue is short enough. */
     flow() {
-      if (this.consume && this.unconsumed && this.queued < HIGH_WATER) {
+      if (this.consume && !this.closed && this.unconsumed && this.queued < HIGH_WATER && this.admit()) {
         const n = this.unconsumed;
         this.unconsumed = 0;
         this.consume(n);
@@ -258,6 +293,12 @@
         while ((f = this.frames.next())) {
           this.queue.push(f);
           this.queued += 4 + f.length;
+          if (f.length > SHORT_FRAME) {
+            // (One that came whole, before it could ask for room, takes it now)
+            if (!this.reserved) this.budget.pending += f.length;
+            this.held.set(f, this.reserved || f.length);
+            this.reserved = 0;
+          }
         }
       } catch (e) {
         return this.close(e);
@@ -278,6 +319,8 @@
           this.queued -= 4 + frame.length;
           const r = this.handle(frame);
           if (r) await r;
+          const room = this.held.get(frame);
+          if (this.held.delete(frame)) this.unreserve(room);
           this.flow();
         }
       } finally {
@@ -295,6 +338,13 @@
       if (why) this.options.log?.(`armless-gpu: closing a guest connection: ${why}`);
       for (const id of [...this.objects.keys()]) this.remove(id);
       this.device?.destroy();
+      const room = [...this.held.values()].reduce((a, n) => a + n, this.reserved);
+      this.held.clear();
+      this.reserved = 0;
+      this.queue = [];
+      this.frames = new Frames();
+      this.budget.waiting.delete(this);
+      this.unreserve(room);
       if (orderly) this.conn.close?.();
       else this.conn.abort?.();
       this.options.on_close?.();
@@ -307,7 +357,10 @@
       const requiredLimits = {};
       for (const k of want) if (a.limits[k] !== undefined) requiredLimits[k] = a.limits[k];
       const requiredFeatures = ["shader-f16", "subgroups"].filter((f) => a.features.has(f));
-      this.device = await a.requestDevice({ requiredLimits, requiredFeatures, label: "armless guest" });
+      const device = await a.requestDevice({ requiredLimits, requiredFeatures, label: "armless guest" });
+      // Closed while it opened: nothing would ever destroy it
+      if (this.closed) return device.destroy();
+      this.device = device;
       this.device.addEventListener("uncapturederror", (e) => this.fail(e.error?.message || e.error));
       this.device.lost.then((info) => { if (!this.closed) this.fail(`device lost: ${info.message}`); });
       this.info = a.info || {};
@@ -358,7 +411,7 @@
       const replies = op === Op.Hello || op === Op.ReadBuffer || op === Op.Finish;
       if (!name) return this.fail("unknown command");
       if (!this.device) {
-        return this.open().then(() => this.handle(frame), (e) => {
+        return this.open().then(() => (this.closed ? undefined : this.handle(frame)), (e) => {
           this.fail(`${name}: ${e.message || e}`);
           if (replies) this.reply();
         });
@@ -414,12 +467,13 @@
         case Op.CreateBuffer: {
           const id = d.u32(), size = d.u64(), usage = d.u32();
           this.take_memory(size);
-          const v = dev.createBuffer({ size, usage: host_usage(usage) });
+          let v = null;
           try {
+            v = dev.createBuffer({ size, usage: host_usage(usage) });
             this.keep(id, { kind: "buffer", v });
           } catch (e) {
             this.budget.memory -= size;
-            v.destroy();
+            v?.destroy();
             throw e;
           }
           return;
@@ -434,6 +488,7 @@
         }
         case Op.CreateShader: {
           const id = d.u32(), code = d.str();
+          if (utf8e.encode(code).length > MAX_SHADER) throw new Error(`a shader may be at most ${MAX_SHADER >> 10} KiB`);
           this.keep(id, { kind: "shader", v: dev.createShaderModule({ code }) });
           return;
         }
@@ -474,6 +529,8 @@
         case Op.CopyBuffer: {
           const src = this.get(d.u32(), "buffer"), so = d.u64(), dst = this.get(d.u32(), "buffer"), dof = d.u64(), size = d.u64();
           this.enc().copyBufferToBuffer(src, so, dst, dof, size);
+          // (A copy counts towards SUBMIT_EVERY too: the encoder grows with each)
+          if (++this.recorded >= SUBMIT_EVERY) this.submit();
           return;
         }
         case Op.ReadBuffer: {

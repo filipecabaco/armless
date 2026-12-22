@@ -120,10 +120,10 @@ impl Process {
             nr::MMAP => self.sys_mmap(a[0], a[1], a[2], a[3], a[4] as i32, a[5]),
             nr::MUNMAP => v(self.sys_munmap(a[0], a[1])),
             // mremap(old, old_len, new_len, flags, new)
-            nr::MREMAP => v(self.sys_mremap(a[0], page_up(a[1]), page_up(a[2]), a[3])),
+            nr::MREMAP => v(self.sys_mremap(a[0], page_up(a[1]), page_up(a[2]), a[3], a[4])),
             nr::MPROTECT => v(self.sys_mprotect(a[0], a[1], a[2])),
-            nr::MSYNC
-            | nr::MLOCK
+            nr::MSYNC => v(self.sys_msync(a[0], a[1], a[2])),
+            nr::MLOCK
             | nr::MUNLOCK
             | nr::MBIND
             | nr::SET_MEMPOLICY

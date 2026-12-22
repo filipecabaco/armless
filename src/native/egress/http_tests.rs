@@ -489,3 +489,27 @@ fn only_the_ports_allowed_are_reached() {
         Some(io::ErrorKind::PermissionDenied)
     );
 }
+
+#[test]
+fn a_url_that_is_not_only_what_it_says_is_refused() {
+    let ok = |u: &str| Target::parse(u).map(|t| (t.host, t.port, t.path));
+    for bad in [
+        "http://u@127.0.0.1/admin",
+        "http://127.0.0.1\\@a.test/",
+        "http://x/ http/1.1\r\nhost: x\r\n\r\n",
+        "http://a.test/\r\nx: y",
+        "http://a b/",
+        "http://[::1]x/",
+        "http://127.0.0.1%25lo/",
+        "http:///",
+    ] {
+        assert_eq!(ok(bad), None, "{bad:?}");
+    }
+    let at = |h: &str, p, path: &str| Some((h.to_string(), p, path.to_string()));
+    assert_eq!(ok("http://127.0.0.1#x/admin"), at("127.0.0.1", 80, "/"));
+    assert_eq!(ok("https://a.test:8/p@q?r#s"), at("a.test", 8, "/p@q?r"));
+    assert_eq!(ok("ws://[fd00::1]:9?x"), at("fd00::1", 9, "/?x"));
+    // Nor may a name for a tunnel carry anything else
+    let err = local().connect("u@127.0.0.1", 80).err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+}

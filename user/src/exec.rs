@@ -135,6 +135,8 @@ impl Process {
                 Err(e) => return v(e),
             }
         };
+        // (What shared mappings wrote of it is what runs)
+        self.flush_file_pages(Some((ino, 0, u64::MAX)));
         // What the program is named, as it is told to the program
         let exe = name.clone();
         // Where `name` is from: dirfd, then the cwd once a script's interpreter runs instead

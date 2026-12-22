@@ -35,7 +35,7 @@ use armless::cpu::Cpu;
 use armless::dev::fs::{Ino, EIO};
 use armless::{Host, Ram};
 
-use crate::errno::{EBADF, EEXIST, EFAULT, EINVAL, ENODEV, ENOMEM};
+use crate::errno::{EBADF, EEXIST, EFAULT, EINVAL, ENODEV, ENOMEM, EOVERFLOW};
 use crate::elf::Seg;
 use crate::files::{got, Desc, Got, Kind};
 use crate::ser::{R, W};
@@ -306,9 +306,12 @@ pub(crate) struct Mm {
     pub mmap_top: u64,
     /// Free ranges of the mmap area, start -> end, coalesced
     pub free: BTreeMap<u64, u64>,
-    /// Pages with file contents not read yet, per file: the space holds a reference to a file while
-    /// it has some, so a mapped file that is unlinked keeps its contents.
+    /// The files areas are of, with the pages of each not read yet: the space holds a reference to
+    /// each, so a mapped file that is unlinked keeps its contents, and its number is not another
+    /// file's while anything here names it.
     per_file: BTreeMap<Ino, u64>,
+    /// Areas were taken away: a file may have none left (`drop_unused`)
+    cut_some: bool,
     /// References to take (true) or give back, for the filesystem (`Process::settle`)
     refs: Vec<(Ino, bool)>,
     /// Pages of this space that have a frame mapped, and the most it ever had: what /proc and
@@ -353,6 +356,7 @@ impl Mm {
             mmap_top,
             free: BTreeMap::from([(mmap_floor, mmap_top)]),
             per_file: BTreeMap::new(),
+            cut_some: false,
             refs: Vec::new(),
             rss: Cell::new(0),
             hwm: Cell::new(0),
@@ -375,6 +379,7 @@ impl Mm {
             mmap_top: 0,
             free: BTreeMap::new(),
             per_file: BTreeMap::new(),
+            cut_some: false,
             refs: Vec::new(),
             rss: Cell::new(0),
             hwm: Cell::new(0),
@@ -584,6 +589,7 @@ impl Mm {
         self.split(a);
         self.split(b);
         let keys: Vec<u64> = self.vmas.range(a..b).map(|(&s, _)| s).collect();
+        self.cut_some |= !keys.is_empty();
         keys.into_iter()
             .map(|s| (s, self.vmas.remove(&s).unwrap()))
             .collect()
@@ -619,19 +625,31 @@ impl Mm {
         true
     }
 
+    /// Takes the references a restored space holds: one to each file it still has pages to read
+    /// of. `take` says what each file is now, and holds it if asked (`Process::retake_refs`).
+    pub(crate) fn retake_refs(&mut self, take: &mut impl FnMut(&mut Ino, bool)) {
+        for (mut ino, n) in std::mem::take(&mut self.per_file) {
+            take(&mut ino, true);
+            self.per_file.insert(ino, n);
+        }
+        for v in self.vmas.values_mut() {
+            if let Some(b) = &mut v.file {
+                take(&mut b.ino, false);
+            }
+        }
+    }
+
     pub(crate) fn overlaps(&self, a: u64, b: u64) -> bool {
         self.find(a).is_some() || self.vmas.range(a..b).next().is_some()
     }
 
     /// Pages of `file` with contents to read, `n` more (or fewer)
     fn lazy_add(&mut self, ino: Ino, n: u64) {
-        if n == 0 {
-            return;
-        }
-        let c = self.per_file.entry(ino).or_default();
-        if *c == 0 {
-            self.refs.push((ino, true));
-        }
+        let refs = &mut self.refs;
+        let c = self.per_file.entry(ino).or_insert_with(|| {
+            refs.push((ino, true));
+            0
+        });
         *c += n;
     }
 
@@ -640,10 +658,26 @@ impl Mm {
             return;
         };
         *c = c.saturating_sub(n);
-        if *c == 0 {
-            self.per_file.remove(&ino);
-            self.refs.push((ino, false));
+    }
+
+    /// Lets go of the files no area is of any more.
+    fn drop_unused(&mut self) {
+        if !std::mem::take(&mut self.cut_some) {
+            return;
         }
+        let used: std::collections::BTreeSet<Ino> = self
+            .vmas
+            .values()
+            .filter_map(|v| v.file.map(|b| b.ino))
+            .collect();
+        let refs = &mut self.refs;
+        self.per_file.retain(|&ino, &mut n| {
+            let keep = n > 0 || used.contains(&ino);
+            if !keep {
+                refs.push((ino, false));
+            }
+            keep
+        });
     }
 
     /// Pages of `a..b` with file contents (those before `data_end`), of an area at `s`
@@ -657,9 +691,7 @@ impl Mm {
     pub(crate) fn insert(&mut self, a: u64, b: u64, v: Vma) {
         if let Some(bk) = v.file {
             let end = page_up(bk.data_end).min(b);
-            if end > a {
-                self.lazy_add(bk.ino, (end - a) / PAGE);
-            }
+            self.lazy_add(bk.ino, end.saturating_sub(a) / PAGE);
         }
         self.vmas.insert(a, Vma { end: b, ..v });
         self.merge(a, b);
@@ -724,14 +756,15 @@ impl Mm {
         f.reap();
     }
 
-    /// Whether `a..b` has an area of a MAP_PRIVATE file, whose pages may be the page cache's
-    pub(crate) fn has_private_file(&self, a: u64, b: u64) -> bool {
+    /// Whether `a..b` has an area of a file, whose pages may be the page cache's or a shared
+    /// mapping's
+    pub(crate) fn has_file(&self, a: u64, b: u64) -> bool {
         // The areas do not overlap: going down from `b`, the first that ends before `a` is the last
         self.vmas
             .range(..b)
             .rev()
             .take_while(|(_, v)| v.end > a)
-            .any(|(_, v)| v.file.is_some() && !v.shared)
+            .any(|(_, v)| v.file.is_some())
     }
 
     /// The pages of the anonymous areas in `a..b` given back: they read as zeros again.
@@ -833,7 +866,7 @@ impl Mm {
                 Vma {
                     end: new + (v.end - old),
                     file: v.file.map(|b| Back {
-                        data_end: b.data_end + new - old,
+                        data_end: (b.data_end + new).saturating_sub(old),
                         ..b
                     }),
                     ..v
@@ -924,6 +957,7 @@ impl Mm {
             mmap_top: self.mmap_top,
             free: self.free.clone(),
             per_file: self.per_file.clone(),
+            cut_some: self.cut_some,
             refs: self.per_file.keys().map(|&i| (i, true)).collect(),
             rss: Cell::new(0),
             hwm: Cell::new(0),
@@ -1065,6 +1099,7 @@ impl Mm {
             mmap_top,
             free: BTreeMap::new(),
             per_file: BTreeMap::new(),
+            cut_some: false,
             refs: Vec::new(),
             rss: Cell::new(0),
             hwm: Cell::new(0),
@@ -1209,7 +1244,11 @@ fn cache_versions(key: (Ino, u64, u32, u64)) -> std::ops::RangeInclusive<(Ino, u
 impl Process {
     /// Takes a reference to a file, or gives one back, for the areas that changed.
     pub(crate) fn settle(&self) {
-        let refs = std::mem::take(&mut self.p.mm.borrow_mut().refs);
+        let refs = {
+            let mut mm = self.p.mm.borrow_mut();
+            mm.drop_unused();
+            std::mem::take(&mut mm.refs)
+        };
         self.settle_refs(refs);
     }
 
@@ -1287,11 +1326,21 @@ impl Process {
                         mm.lazy_less(key.0, 1);
                     }
                 }
+                if vma.prot & PROT_WRITE != 0 {
+                    self.file_pages_written.borrow_mut().insert(key);
+                }
                 self.settle();
                 return Ok(pa);
             }
         }
-        let cacheable = matches!(acc, Acc::Read | Acc::Exec) && !vma.shared;
+        // (Not a page that a shared mapping may have written: its bytes are the shared frame's,
+        // which change with the file's generation as it was)
+        let in_shared = !vma.shared
+            && vma.file.is_some_and(|b| {
+                let k = (b.ino, b.off.saturating_add(page - start));
+                self.file_pages_written.borrow().contains(&k)
+            });
+        let cacheable = matches!(acc, Acc::Read | Acc::Exec) && !vma.shared && !in_shared;
         if let Some(b) = vma.file.filter(|_| cacheable) {
             let gen = self.fs(|fs| fs.data_gen(b.ino)).flatten();
             let have = gen
@@ -1328,6 +1377,9 @@ impl Process {
                 match read {
                     Some((gen, Got::Ok(d))) => {
                         data = d;
+                        if in_shared {
+                            self.overlay_file_pages(b.ino, off, &mut data);
+                        }
                         cache = gen
                             .filter(|_| cacheable)
                             .and_then(|g| cache_key(page, start, vma, g));
@@ -1372,14 +1424,143 @@ impl Process {
             }
             pa
         };
+        if let Some(key) = key {
+            // The table holds the file too: unlinked and closed, its number stays its own
+            // while its pages are here
+            self.fs(|fs| fs.add_ref(key.0));
+            if vma.prot & PROT_WRITE != 0 {
+                self.file_pages_written.borrow_mut().insert(key);
+            }
+        }
         self.settle();
         Ok(pa)
     }
 
+    /// The pages of file `ino` that shared mappings have, of those holding any of `off..end`
+    fn shared_pages(&self, ino: Ino, off: u64, end: u64) -> Vec<(u64, u64)> {
+        if off >= end {
+            return Vec::new();
+        }
+        self.file_pages
+            .borrow()
+            .range((ino, off & !(PAGE - 1))..(ino, end))
+            .map(|(&(_, at), &pa)| (at, pa))
+            .collect()
+    }
+
+    /// What was read of file `ino` at `off`, with what shared mappings wrote of it since (a
+    /// read(2) sees a store through a mapping at once, as Linux's one page cache has it)
+    pub(crate) fn overlay_file_pages(&self, ino: Ino, off: u64, buf: &mut [u8]) {
+        let end = off.saturating_add(buf.len() as u64);
+        for (at, pa) in self.shared_pages(ino, off, end) {
+            if !self.file_pages_written.borrow().contains(&(ino, at)) {
+                continue;
+            }
+            let (from, to) = (at.max(off), at.saturating_add(PAGE).min(end));
+            let dst = &mut buf[(from - off) as usize..(to - off) as usize];
+            self.ram.read(pa + (from - at), dst);
+        }
+    }
+
+    /// What was written to file `ino` at `off`, to the frames its shared mappings have too
+    pub(crate) fn update_file_pages(&self, ino: Ino, off: u64, data: &[u8]) {
+        let end = off.saturating_add(data.len() as u64);
+        for (at, pa) in self.shared_pages(ino, off, end) {
+            let (from, to) = (at.max(off), at.saturating_add(PAGE).min(end));
+            self.ram
+                .write(pa + (from - at), &data[(from - off) as usize..(to - off) as usize]);
+            self.frames.borrow().purge(pa);
+        }
+    }
+
+    /// File `ino` was cut (or grown) at `size`: its shared mappings' pages are zeros from there
+    pub(crate) fn cut_file_pages(&self, ino: Ino, size: u64) {
+        for (at, pa) in self.shared_pages(ino, size, u64::MAX) {
+            let from = size.saturating_sub(at);
+            let zeros = vec![0u8; (PAGE - from) as usize];
+            self.ram.write(pa + from, &zeros);
+            self.frames.borrow().purge(pa);
+        }
+    }
+
+    /// Writes the page of a shared mapping (`key`: file and offset, in the frame `pa`) back to
+    /// its file, as far as the file goes, if a mapping could have written it
+    fn write_back(&self, key: (Ino, u64), pa: u64, now: u64) {
+        if !self.file_pages_written.borrow().contains(&key) {
+            return;
+        }
+        let (ino, off) = key;
+        let mut page = vec![0u8; PAGE as usize];
+        self.ram.read(pa, &mut page);
+        self.fs(|fs| {
+            let size = fs.get(ino).map_or(0, |i| i.size);
+            let n = size.saturating_sub(off).min(PAGE) as usize;
+            if n > 0 {
+                let _ = fs.write(ino, off, &page[..n], now);
+            }
+        });
+    }
+
+    /// What shared mappings wrote, in the files (`of`: of one file, between two offsets): for
+    /// msync, for what reads the file but not through a descriptor, and at the machine's end
+    pub(crate) fn flush_file_pages(&self, of: Option<(Ino, u64, u64)>) {
+        let pages: Vec<((Ino, u64), u64)> = {
+            let table = self.file_pages.borrow();
+            match of {
+                Some((ino, a, b)) if a < b => {
+                    table.range((ino, a)..(ino, b)).map(|(&k, &pa)| (k, pa)).collect()
+                },
+                Some(_) => Vec::new(),
+                None => table.iter().map(|(&k, &pa)| (k, pa)).collect(),
+            }
+        };
+        let now = self.now_secs();
+        for (key, pa) in pages {
+            self.write_back(key, pa, now);
+        }
+    }
+
+    /// The files and offsets that the shared file mappings in `a..b` are of
+    fn shared_files(&self, a: u64, b: u64) -> Vec<(Ino, u64, u64)> {
+        let mm = self.p.mm.borrow();
+        mm.vmas
+            .range(..b)
+            .rev()
+            .take_while(|(_, v)| v.end > a)
+            .filter(|(_, v)| v.shared)
+            .filter_map(|(&s, v)| {
+                let back = v.file?;
+                let off = |at: u64| back.off.saturating_add(at - s);
+                Some((back.ino, off(a.max(s)), off(b.min(v.end))))
+            })
+            .collect()
+    }
+
+    /// msync: a start on a page; MS_ASYNC, MS_INVALIDATE and MS_SYNC (not the first and last
+    /// together)
+    pub(crate) fn sys_msync(&mut self, addr: u64, len: u64, flags: u64) -> i64 {
+        if !addr.is_multiple_of(PAGE) || flags & !7 != 0 || flags & 5 == 5 {
+            return -EINVAL;
+        }
+        let Some(end) = addr.checked_add(len).filter(|&e| e <= VA_END) else {
+            return -ENOMEM;
+        };
+        let end = page_up(end);
+        if !self.p.mm.borrow().covered(addr, end) {
+            return -ENOMEM;
+        }
+        if flags & 4 != 0 {
+            for of in self.shared_files(addr, end) {
+                self.flush_file_pages(Some(of));
+            }
+        }
+        0
+    }
+
     /// The shared file pages no mapping holds any more (the table's is their last reference)
-    /// written back to their files, as far as each file goes, and let go: after an unmap, an exec
-    /// or a process's end. What was written through a MAP_SHARED mapping is then in the file, for
-    /// the next mapping of it and for read.
+    /// written back to their files, as far as each file goes, and let go with the table's hold on
+    /// the file: after an unmap, an exec or a process's end. (While they are here, read and write
+    /// go through them: `overlay_file_pages`, `update_file_pages`.)
     pub(crate) fn trim_file_pages(&self) {
         self.trim_page_cache();
         if self.file_pages.borrow().is_empty() {
@@ -1395,18 +1576,12 @@ impl Process {
                 .collect()
         };
         let now = self.now_secs();
-        for ((ino, off), pa) in unmapped {
-            let mut page = vec![0u8; PAGE as usize];
-            self.ram.read(pa, &mut page);
-            self.fs(|fs| {
-                let size = fs.get(ino).map_or(0, |i| i.size);
-                let n = size.saturating_sub(off).min(PAGE) as usize;
-                if n > 0 {
-                    let _ = fs.write(ino, off, &page[..n], now);
-                }
-            });
-            self.file_pages.borrow_mut().remove(&(ino, off));
+        for (key, pa) in unmapped {
+            self.write_back(key, pa, now);
+            self.file_pages.borrow_mut().remove(&key);
+            self.file_pages_written.borrow_mut().remove(&key);
             self.frames.borrow_mut().decref(pa);
+            self.fs(|fs| fs.drop_ref(key.0));
         }
         self.frames.borrow_mut().reap();
     }
@@ -1778,7 +1953,7 @@ impl Process {
         let replaced = {
             let mut mm = self.p.mm.borrow_mut();
             let mut f = self.frames.borrow_mut();
-            let replaced = mm.has_private_file(a, b);
+            let replaced = mm.has_file(a, b);
             mm.unmap(&mut f, a, b);
             mm.carve(a, b);
             mm.insert(
@@ -1881,6 +2056,10 @@ impl Process {
         if !anon && !off.is_multiple_of(PAGE) {
             return v(-EINVAL);
         }
+        // (Offsets in a file are signed: so is every page's of a mapping)
+        if !anon && off.checked_add(len).is_none_or(|e| e > i64::MAX as u64) {
+            return v(-EOVERFLOW);
+        }
         // A file mapping's pages are read as they are touched. A MAP_PRIVATE one is a copy of its
         // own; a MAP_SHARED one's pages are one frame each for every mapping of them (its writes
         // are seen by the others at once, and are in the file once no mapping holds the page:
@@ -1911,14 +2090,16 @@ impl Process {
                 None => return v(-ENOMEM),
             }
         };
-        let back = file.map(|(ino, data)| Back {
-            ino,
-            off,
-            data_end: at + data,
-        });
         // MAP_SHARED (and MAP_SHARED_VALIDATE): an anonymous area's pages are shared with the
         // processes forked from this one, a file's with every mapping of it (file_pages)
         let shared = flags & 1 != 0;
+        // (A shared one's pages are the file's as it is when they are touched, however it has
+        // grown: every one of them is still to read, which keeps the file meanwhile)
+        let back = file.map(|(ino, data)| Back {
+            ino,
+            off,
+            data_end: if shared { at + len } else { at + data },
+        });
         self.map_area(at, at + len, prot as u8 & 7, shared, back);
         if back.is_some() && eager() {
             // A failure here leaves the pages lazy
@@ -1957,6 +2138,14 @@ impl Process {
         if addr < b {
             mm.protect(&mut self.frames.borrow_mut(), addr, b, prot as u8 & 7);
         }
+        drop(mm);
+        if prot as u8 & PROT_WRITE != 0 {
+            for (ino, a, b) in self.shared_files(addr, b) {
+                let pages = self.shared_pages(ino, a, b);
+                let mut written = self.file_pages_written.borrow_mut();
+                written.extend(pages.into_iter().map(|(at, _)| (ino, at)));
+            }
+        }
         0
     }
 
@@ -1982,8 +2171,20 @@ impl Process {
         0
     }
 
-    pub(crate) fn sys_mremap(&mut self, old: u64, old_len: u64, new_len: u64, flags: u64) -> i64 {
-        if !old.is_multiple_of(PAGE)
+    pub(crate) fn sys_mremap(
+        &mut self,
+        old: u64,
+        old_len: u64,
+        new_len: u64,
+        flags: u64,
+        new_addr: u64,
+    ) -> i64 {
+        const MAYMOVE: u64 = 1;
+        const FIXED: u64 = 2;
+        // (MREMAP_DONTUNMAP is not here)
+        if flags & !(MAYMOVE | FIXED) != 0
+            || flags & FIXED != 0 && flags & MAYMOVE == 0
+            || !old.is_multiple_of(PAGE)
             || old_len == 0
             || new_len == 0
             || new_len > VA_END
@@ -1992,60 +2193,109 @@ impl Process {
         {
             return -EINVAL;
         }
-        let mut mm = self.p.mm.borrow_mut();
-        let mut f = self.frames.borrow_mut();
-        if !mm.covered(old, old + old_len) {
+        let fixed = (flags & FIXED != 0).then_some(new_addr);
+        if let Some(to) = fixed {
+            if !to.is_multiple_of(PAGE)
+                || to < PAGE
+                || to.checked_add(new_len).is_none_or(|e| e > VA_END)
+                || to < old + old_len && old < to + new_len
+            {
+                return -EINVAL;
+            }
+        }
+        if !self.p.mm.borrow().covered(old, old + old_len) {
             return -EFAULT;
         }
-        if new_len <= old_len {
-            let cut = mm.has_private_file(old + new_len, old + old_len);
-            mm.unmap(&mut f, old + new_len, old + old_len);
-            mm.release(old + new_len, old + old_len);
-            drop((mm, f));
-            self.settle();
-            if cut {
-                self.trim_file_pages();
-            }
+        // Cut to the new length first (all there is to a shrink where it is)
+        let kept = old_len.min(new_len);
+        if new_len < old_len {
+            self.unmap_range(old + new_len, old + old_len);
+        }
+        if fixed.is_none() && new_len <= old_len {
             return old as i64;
         }
-        // The pages after are free: it grows where it is, the new ones zeros
-        let prot = mm.find(old).map_or(PROT_READ | PROT_WRITE, |(_, v)| v.prot);
-        if mm.is_free(old + old_len, old + new_len) {
-            mm.carve(old + old_len, old + new_len);
-            mm.insert(
-                old + old_len,
-                old + new_len,
-                Vma {
-                    end: old + new_len,
-                    prot,
-                    shared: false,
-                    file: None,
-                },
-            );
-            return old as i64;
-        }
-        if flags & 1 == 0 {
-            return -ENOMEM; // not MREMAP_MAYMOVE
-        }
-        let Some(at) = mm.alloc(new_len) else {
-            return -ENOMEM;
+        // What the growth continues: the last area's protection, sharing and file
+        let Some((start, last)) = self.p.mm.borrow().find(old + kept - 1) else {
+            return -EFAULT;
         };
-        if !mm.relocate(&mut f, old, old_len, at) {
-            mm.release(at, at + new_len);
-            return -ENOMEM;
-        }
-        mm.release(old, old + old_len);
-        mm.insert(
-            at + old_len,
-            at + new_len,
+        let size = last
+            .file
+            .map_or(0, |b| self.fs(|fs| fs.get(b.ino).map_or(0, |i| i.size)).unwrap_or(0));
+        let grown = |from: u64, at: u64| {
+            // `from`: where the old mapping ends now; `at`: where it ended before a move
+            let file = last.file.map(|b| {
+                let off = b.off.saturating_add(at - start);
+                let data_end = if last.shared {
+                    from + (new_len - kept)
+                } else {
+                    from + size.saturating_sub(off).min(new_len - kept)
+                };
+                Back { ino: b.ino, off, data_end }
+            });
             Vma {
-                end: at + new_len,
-                prot,
-                shared: false,
-                file: None,
-            },
-        );
+                end: from + (new_len - kept),
+                prot: last.prot,
+                shared: last.shared,
+                file,
+            }
+        };
+        let grow = new_len > kept;
+        if let Some(to) = fixed {
+            self.unmap_range(to, to + new_len);
+        }
+        let at = {
+            let mut mm = self.p.mm.borrow_mut();
+            let mut f = self.frames.borrow_mut();
+            // The pages after are free: it grows where it is
+            if fixed.is_none() && mm.is_free(old + old_len, old + new_len) {
+                let v = grown(old + old_len, old + old_len);
+                mm.carve(old + old_len, old + new_len);
+                mm.insert(old + old_len, v.end, v);
+                drop((mm, f));
+                self.settle();
+                return old as i64;
+            }
+            if flags & MAYMOVE == 0 {
+                return -ENOMEM;
+            }
+            let at = match fixed {
+                Some(to) => {
+                    mm.carve(to, to + new_len);
+                    to
+                },
+                None => match mm.alloc(new_len) {
+                    Some(at) => at,
+                    None => return -ENOMEM,
+                },
+            };
+            let v = grow.then(|| grown(at + kept, old + kept));
+            if !mm.relocate(&mut f, old, kept, at) {
+                mm.release(at, at + new_len);
+                return -ENOMEM;
+            }
+            mm.release(old, old + kept);
+            if let Some(v) = v {
+                mm.insert(at + kept, v.end, v);
+            }
+            at
+        };
+        self.settle();
         at as i64
+    }
+
+    /// `a..b` unmapped and free again, with the files' pages no one maps now let go
+    fn unmap_range(&mut self, a: u64, b: u64) {
+        let file = {
+            let mut mm = self.p.mm.borrow_mut();
+            let file = mm.has_file(a, b);
+            mm.unmap(&mut self.frames.borrow_mut(), a, b);
+            mm.release(a, b);
+            file
+        };
+        self.settle();
+        if file {
+            self.trim_file_pages();
+        }
     }
 }
 

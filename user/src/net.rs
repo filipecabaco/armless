@@ -77,6 +77,8 @@ const NOBODY: [u32; 3] = [0, 65534, 65534];
 const STREAM_MAX: usize = 64 << 10;
 /// Datagrams waiting at a socket at most
 const DGRAM_MAX: usize = 128;
+/// The bytes of replies a netlink socket holds at most before a request is ENOBUFS
+const NETLINK_QUEUE_MAX: usize = 256 << 10;
 /// What one write to the host takes
 const HOST_WRITE_MAX: usize = 256 << 10;
 /// The first port of those chosen for a socket that has none
@@ -351,6 +353,11 @@ fn concrete(sa: &[u8]) -> Vec<u8> {
 }
 
 impl Net {
+    /// The inodes sockets are bound to, each of which holds a reference
+    pub(crate) fn bound_inos(&mut self) -> impl Iterator<Item = &mut u64> {
+        self.socks.values_mut().filter_map(|s| s.ino.as_mut())
+    }
+
     fn add(&mut self, domain: u8, ty: u8) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
@@ -1140,7 +1147,12 @@ impl Process {
             return Err(e(EINVAL));
         }
         if s.domain as u16 == AF_NETLINK {
-            // A request to the kernel: its answer is the next datagram to read
+            // A request to the kernel: its answer is the next datagram to read. Answers that
+            // nobody reads are not piled up in the host's memory
+            let queued: usize = s.msgs.iter().map(|m| m.data.len()).sum();
+            if s.msgs.len() >= DGRAM_MAX || queued >= NETLINK_QUEUE_MAX {
+                return Err(e(ENOBUFS));
+            }
             let pid = u32::from_le_bytes(s.name[4..8].try_into().unwrap_or([0; 4]));
             let network = board.as_ref().is_some_and(|b| b.has_network());
             let reply = crate::netlink::answer(data, pid, network, GUEST_IP, ROUTER_IP);
@@ -1278,8 +1290,12 @@ impl Process {
                             rights: Vec::new(),
                             cred: NOBODY,
                         };
-                        self.files.net.socks.get_mut(&id).unwrap().msgs.push_back(answer);
-                        self.poke();
+                        // (A full socket's answer is lost, as a datagram is)
+                        let s = self.files.net.socks.get_mut(&id).unwrap();
+                        if s.msgs.len() < DGRAM_MAX {
+                            s.msgs.push_back(answer);
+                            self.poke();
+                        }
                     }
                     return Ok(len);
                 }
@@ -1998,7 +2014,7 @@ impl Process {
         let (vec, n, flags) = (a[1], a[2].min(1024), a[3]);
         let mut done = 0;
         for i in 0..n {
-            let at = vec + 64 * i;
+            let at = vec.wrapping_add(64 * i);
             let r = if recv {
                 // Once one is here, the rest are taken only if they are too
                 let f = if done > 0 { flags | MSG_DONTWAIT } else { flags };

@@ -663,7 +663,8 @@ fn exchange(p: &mut Pair, path: &str) {
 
 /// A first connection that got a ticket, and the ClientHello the client resumes it with.
 fn ticketed() -> (Arc<rustls::ClientConfig>, Pair) {
-    let config = config(None);
+    // X25519: these tests are about tickets, not about which group a client leads with
+    let config = config(Some(rustls::crypto::ring::kx_group::X25519));
     let mut p = Pair::new("example.com", None);
     p.client =
         rustls::ClientConnection::new(config.clone(), "example.com".try_into().unwrap()).unwrap();
@@ -1061,4 +1062,163 @@ fn the_proxy_refuses_what_it_does_not_tunnel() {
     let mut web = Web::proxy(1, true);
     let out = web.from_guest(&vec![b'a'; 9000], None, &mut rng);
     assert!(String::from_utf8_lossy(&out.to_guest).starts_with("HTTP/1.1 431 ") && out.close);
+}
+
+// ---------------------------------------------------------------- HelloRetryRequest
+
+use rustls::client::{ClientSessionStore, Resumption, Tls12ClientSessionValue};
+use rustls::client::{ClientSessionMemoryCache, Tls13ClientSessionValue};
+use rustls::{HandshakeKind, NamedGroup};
+
+/// A client that leads with P-384, as rustls 0.23.48's ring provider does: its first
+/// ClientHello carries no key share the relay can use.
+fn p384_first(then: &'static dyn rustls::crypto::SupportedKxGroup) -> rustls::ClientConfig {
+    use rustls::crypto::ring::kx_group::SECP384R1;
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups = vec![SECP384R1, then];
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(
+            include_bytes!("fixtures/ca.der").to_vec(),
+        ))
+        .unwrap();
+    rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
+
+fn connect(config: &Arc<rustls::ClientConfig>) -> Pair {
+    let mut p = Pair::new("example.com", None).next(config, "example.com");
+    p.client.writer().write_all(&get("/")).unwrap();
+    p.pump();
+    p
+}
+
+#[test]
+fn a_client_with_no_usable_key_share_is_asked_for_one() {
+    use rustls::crypto::ring::kx_group::{SECP256R1, X25519};
+    for (group, name) in [(X25519, NamedGroup::X25519), (SECP256R1, NamedGroup::secp256r1)] {
+        let p = connect(&Arc::new(p384_first(group)));
+        assert_eq!(
+            p.client.handshake_kind(),
+            Some(HandshakeKind::FullWithHelloRetryRequest)
+        );
+        assert_eq!(p.client.negotiated_key_exchange_group().unwrap().name(), name);
+        assert!(matches!(p.events[..], [Event::HttpRequest { .. }]));
+    }
+}
+
+/// Keeps tickets but forgets which group worked, so that a resumption is retried too.
+#[derive(Debug)]
+struct NoHint(ClientSessionMemoryCache);
+
+impl ClientSessionStore for NoHint {
+    fn set_kx_hint(&self, _: Name<'static>, _: NamedGroup) {}
+    fn kx_hint(&self, _: &Name<'_>) -> Option<NamedGroup> {
+        None
+    }
+    fn set_tls12_session(&self, n: Name<'static>, v: Tls12ClientSessionValue) {
+        self.0.set_tls12_session(n, v)
+    }
+    fn tls12_session(&self, n: &Name<'_>) -> Option<Tls12ClientSessionValue> {
+        self.0.tls12_session(n)
+    }
+    fn remove_tls12_session(&self, n: &Name<'static>) {
+        self.0.remove_tls12_session(n)
+    }
+    fn insert_tls13_ticket(&self, n: Name<'static>, v: Tls13ClientSessionValue) {
+        self.0.insert_tls13_ticket(n, v)
+    }
+    fn take_tls13_ticket(&self, n: &Name<'static>) -> Option<Tls13ClientSessionValue> {
+        self.0.take_tls13_ticket(n)
+    }
+}
+
+#[test]
+fn a_ticket_resumes_through_a_retry() {
+    let mut c = p384_first(rustls::crypto::ring::kx_group::X25519);
+    c.resumption = Resumption::store(Arc::new(NoHint(ClientSessionMemoryCache::new(8))));
+    let c = Arc::new(c);
+    let first = connect(&c);
+    let mut second = first.next(&c, "example.com");
+    second.client.writer().write_all(&get("/")).unwrap();
+    second.pump();
+    assert_eq!(
+        second.client.handshake_kind(),
+        Some(HandshakeKind::Resumed)
+    );
+}
+
+/// The client's next flight, as it goes on the wire.
+fn flight(client: &mut rustls::ClientConnection) -> Vec<u8> {
+    let mut wire = Vec::new();
+    while client.wants_write() {
+        client.write_tls(&mut wire).unwrap();
+    }
+    wire
+}
+
+/// What the relay says to a ClientHello it refuses with `alert`.
+fn refused_with(p: &mut Pair, wire: &[u8], alert: u8) {
+    let out = p.web.from_guest(wire, Some(&mut p.keys), &mut p.rng);
+    assert_eq!(out.to_guest, [21, 3, 3, 0, 2, 2, alert]);
+    assert!(out.close);
+}
+
+#[test]
+fn nothing_may_follow_a_client_hello_in_its_record() {
+    let mut p = Pair::new("example.com", None);
+    let mut wire = flight(&mut p.client);
+    wire.push(0);
+    let n = wire.len() - 5;
+    wire[3..5].copy_from_slice(&(n as u16).to_be_bytes());
+    refused_with(&mut p, &wire, 10);
+}
+
+#[test]
+fn a_client_hello_past_any_real_size_is_not_buffered() {
+    let mut p = Pair::new("example.com", None);
+    refused_with(&mut p, &[22, 3, 1, 0, 4, 1, 0x01, 0x00, 0x01], 50);
+}
+
+#[test]
+fn the_second_client_hello_must_repeat_the_first() {
+    use rustls::crypto::ring::kx_group::X25519;
+    // The record, handshake and version headers, then the random; the session id follows it
+    for at in [5 + 4 + 2, 5 + 4 + 2 + 32 + 1] {
+        let config = Arc::new(p384_first(X25519));
+        let mut p = Pair::new("example.com", None).next(&config, "example.com");
+        let first = flight(&mut p.client);
+        let out = p.web.from_guest(&first, Some(&mut p.keys), &mut p.rng);
+        p.take(out);
+        let mut second = flight(&mut p.client);
+        // Past the change_cipher_spec, when the client sends one first
+        let start = if second[0] == 20 { 6 } else { 0 };
+        assert_eq!(second[start], 22);
+        second[start + at] ^= 1;
+        let out = p.web.from_guest(&second, Some(&mut p.keys), &mut p.rng);
+        assert_eq!(out.to_guest, [21, 3, 3, 0, 2, 2, 47], "byte {at}");
+        assert!(out.close);
+    }
+}
+
+#[test]
+fn many_small_frames_waiting_for_the_socket_are_taken_in_one_pass() {
+    let mut web = Web::new(3, false, "a.test".into());
+    let mut rng = Rng::default();
+    web.from_guest(
+        b"GET / HTTP/1.1\r\nHost: a.test\r\nUpgrade: websocket\r\nSec-WebSocket-Key: k\r\n\r\n",
+        None,
+        &mut rng,
+    );
+    // A million empty binary messages, sent before the host's socket is open: moving what is
+    // left after each one would take hours
+    let frames = [0x82, 0x80, 0, 0, 0, 0].repeat(1_000_000);
+    web.from_guest(&frames, None, &mut rng);
+    let start = std::time::Instant::now();
+    let out = web.ws_accept("");
+    assert_eq!(out.events.len(), 1_000_000);
+    assert!(start.elapsed().as_secs() < 60);
 }

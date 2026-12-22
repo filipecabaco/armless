@@ -124,12 +124,13 @@ impl Elf {
             .segs
             .iter()
             .filter(|s| s.0 == 1)
-            .map(|s| s.2 + s.4)
+            .map(|s| s.2.saturating_add(s.4))
             .max()
             .unwrap_or(0);
         Header {
             dyn_: self.dyn_,
-            span: span.next_multiple_of(PAGE),
+            // (Too big to round up is too big for any space: `plan` refuses it)
+            span: span.checked_next_multiple_of(PAGE).unwrap_or(!(PAGE - 1)),
         }
     }
 }
@@ -152,11 +153,15 @@ pub(crate) fn plan(elf: &Elf, limit: u64, base: u64) -> Result<(Loaded, Vec<Seg>
     let mut segs = Vec::new();
     for &(ty, off, vaddr, filesz, memsz, flags) in &elf.segs {
         match ty {
-            6 => phdr = base + vaddr,
+            // (The numbers are the file's: any of them may be anything)
+            6 => phdr = base.wrapping_add(vaddr),
             1 => {
-                let at = base + vaddr;
+                let at = base.saturating_add(vaddr);
                 if at.checked_add(memsz).is_none_or(|e| e > limit) || filesz > memsz {
                     return Err(format!("segment at {at:#x} is past the address space"));
+                }
+                if off.checked_add(filesz).is_none_or(|e| e > i64::MAX as u64) {
+                    return Err("truncated ELF".into());
                 }
                 // PF_X, PF_W, PF_R as PROT_EXEC, PROT_WRITE, PROT_READ
                 let prot = (flags & 4 != 0) as u8 | (flags & 2) as u8 | ((flags & 1) as u8) << 2;
@@ -168,7 +173,7 @@ pub(crate) fn plan(elf: &Elf, limit: u64, base: u64) -> Result<(Loaded, Vec<Seg>
                     prot,
                 });
                 if phdr == 0 && off == 0 {
-                    phdr = at + elf.phoff;
+                    phdr = at.wrapping_add(elf.phoff);
                 }
                 end = end.max(at + memsz);
             },
@@ -176,7 +181,7 @@ pub(crate) fn plan(elf: &Elf, limit: u64, base: u64) -> Result<(Loaded, Vec<Seg>
         }
     }
     let loaded = Loaded {
-        entry: base + elf.entry,
+        entry: base.wrapping_add(elf.entry),
         phdr,
         phnum: elf.phnum,
         end,

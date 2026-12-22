@@ -2,8 +2,9 @@
 //! (TLS_AES_128_GCM_SHA256), X25519 or P-256 key shares, an ECDSA P-256 certificate minted for
 //! the name the client asked for (SNI). Every current OpenSSL, Node, Python, Go, Rust and Java
 //! client offers that. Sessions resume with the tickets it issues (psk_dhe_ke: a fresh key
-//! exchange every time, so forward secrecy holds); no 0-RTT, no client certificates, no
-//! HelloRetryRequest.
+//! exchange every time, so forward secrecy holds); no 0-RTT, no client certificates. A client
+//! that supports X25519 or P-256 but sent a key share for neither (rustls leads with P-384) is
+//! asked for one with a HelloRetryRequest.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes128Gcm, Nonce};
@@ -12,7 +13,7 @@ use p256::ecdsa::signature::Signer;
 use sha2::{Digest, Sha256};
 
 use super::cert::{der, TlsKeys};
-use super::Rng;
+use super::{host_name, Rng};
 
 const CCS: u8 = 20;
 const ALERT: u8 = 21;
@@ -28,9 +29,21 @@ const FINISHED: u8 = 20;
 const TLS13: u16 = 0x0304;
 const AES_128_GCM_SHA256: u16 = 0x1301;
 const ECDSA_P256_SHA256: u16 = 0x0403;
+/// The handshake type that stands for the first ClientHello in the transcript after a retry
+const MESSAGE_HASH: u8 = 254;
+/// The ServerHello random that makes it a HelloRetryRequest (RFC 8446, 4.1.3)
+const RETRY_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
 const X25519: u16 = 0x001d;
 const SECP256R1: u16 = 0x0017;
 const MAX_RECORD: usize = 16384;
+/// The longest ClientHello buffered (real ones are a few kilobytes, post-quantum shares included)
+const MAX_CLIENT_HELLO: usize = 1 << 16;
+/// What a ClientHello after a HelloRetryRequest may change: padding, pre_shared_key,
+/// early_data, cookie and key_share (RFC 8446, 4.1.2)
+const MAY_CHANGE: [u16; 5] = [21, 41, 42, 44, 51];
 /// How long a session ticket can be used (seconds)
 const TICKET_LIFETIME: u32 = 86400;
 /// Sealed tickets say what they are (and which version of this layout)
@@ -109,6 +122,8 @@ struct Hello {
     session_id: Vec<u8>,
     suites: Vec<u16>,
     versions: Vec<u16>,
+    /// supported_groups: what the client can do a key exchange with
+    groups: Vec<u16>,
     shares: Vec<(u16, Vec<u8>)>,
     host: Option<String>,
     /// psk_key_exchange_modes offers psk_dhe_ke
@@ -173,6 +188,7 @@ fn parse_client_hello(b: &[u8]) -> Option<Hello> {
         session_id,
         suites,
         versions: Vec::new(),
+        groups: Vec::new(),
         shares: Vec::new(),
         host: None,
         psk_dhe: false,
@@ -188,7 +204,12 @@ fn parse_client_hello(b: &[u8]) -> Option<Hello> {
             // server_name: list, type 0 (host_name)
             0 if data.len() > 5 && data[2] == 0 => {
                 let n = be16(data, 3)? as usize;
-                h.host = Some(String::from_utf8_lossy(data.get(5..5 + n)?).to_ascii_lowercase());
+                let name = String::from_utf8_lossy(data.get(5..5 + n)?).to_ascii_lowercase();
+                h.host = Some(name).filter(|n| host_name(n));
+            },
+            10 => {
+                let n = be16(data, 0)? as usize;
+                h.groups = (0..n / 2).filter_map(|i| be16(data, 2 + 2 * i)).collect();
             },
             // pre_shared_key: only as the last extension; one that doesn't parse is ignored
             41 if p == end && end == b.len() => h.psk = parse_psk(data, data_at),
@@ -214,6 +235,31 @@ fn parse_client_hello(b: &[u8]) -> Option<Hello> {
         }
     }
     Some(h)
+}
+
+/// A digest of what a ClientHello body (one that parses) must say again after a
+/// HelloRetryRequest: everything before the extensions, and the extensions but `MAY_CHANGE`, in
+/// any order.
+fn unchanging(b: &[u8]) -> Option<[u8; 32]> {
+    let mut p = 34;
+    p += 1 + *b.get(p)? as usize;
+    p += 2 + be16(b, p)? as usize;
+    p += 1 + *b.get(p)? as usize;
+    let fixed = b.get(..p)?;
+    let end = (p + 2 + be16(b, p)? as usize).min(b.len());
+    p += 2;
+    let mut extensions = Vec::new();
+    while p + 4 <= end {
+        let ty = be16(b, p)?;
+        let len = be16(b, p + 2)? as usize;
+        let whole = b.get(p..p + 4 + len)?;
+        if !MAY_CHANGE.contains(&ty) {
+            extensions.push(whole);
+        }
+        p += 4 + len;
+    }
+    extensions.sort_unstable();
+    Some(sha256(&[fixed, &extensions.concat()]))
 }
 
 /// What a ticket holds.
@@ -270,6 +316,25 @@ fn open_ticket(key: &[u8; 32], ticket: &[u8]) -> Option<Ticket> {
     })
 }
 
+/// A ServerHello, or with `RETRY_RANDOM` a HelloRetryRequest.
+fn server_hello(random: &[u8; 32], session_id: &[u8], ext: &[u8]) -> Vec<u8> {
+    let mut body = vec![0x03, 0x03];
+    body.extend_from_slice(random);
+    body.push(session_id.len() as u8);
+    body.extend_from_slice(session_id);
+    body.extend_from_slice(&AES_128_GCM_SHA256.to_be_bytes());
+    body.push(0);
+    body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+    body.extend_from_slice(ext);
+    handshake_msg(SERVER_HELLO, &body)
+}
+
+fn plaintext_record(message: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&[HANDSHAKE, 3, 3]);
+    out.extend_from_slice(&(message.len() as u16).to_be_bytes());
+    out.extend_from_slice(message);
+}
+
 /// Key exchange: our public share and the shared secret.
 fn key_share(group: u16, peer: &[u8], rng: &mut Rng) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut seed = [0u8; 32];
@@ -316,7 +381,12 @@ pub struct Tls {
     client_app: Option<Keys>,
     /// The name the client asked for
     pub host: Option<String>,
-    /// Until the client's Finished: the transcript so far, the key its Finished is made
+    /// The group a HelloRetryRequest asked for, once one was sent
+    retry: Option<u16>,
+    /// `unchanging` of the ClientHello it answered
+    first_hello: Option<[u8; 32]>,
+    /// Until the client's Finished: the transcript so far (before the second ClientHello:
+    /// what stands for the first, and the HelloRetryRequest), the key its Finished is made
     /// with, and the master secret (for the resumption secret)
     transcript: Vec<u8>,
     client_finished_key: Vec<u8>,
@@ -346,6 +416,8 @@ impl Default for Tls {
             write: None,
             client_app: None,
             host: None,
+            retry: None,
+            first_hello: None,
             transcript: Vec::new(),
             client_finished_key: Vec::new(),
             master: [0; 32],
@@ -355,6 +427,11 @@ impl Default for Tls {
 }
 
 impl Tls {
+    /// What is held of the client's, records and handshake messages still arriving.
+    pub(crate) fn buffered(&self) -> usize {
+        self.incoming.len() + self.handshake.len()
+    }
+
     pub fn receive(&mut self, bytes: &[u8], keys: Option<&mut TlsKeys>, rng: &mut Rng) -> Received {
         let mut r = Received::default();
         if self.state == State::Closed {
@@ -410,13 +487,18 @@ impl Tls {
                 let n = (self.handshake[1] as usize) << 16
                     | (self.handshake[2] as usize) << 8
                     | self.handshake[3] as usize;
+                if n > MAX_CLIENT_HELLO {
+                    return Err(Some(50)); // decode_error
+                }
                 if self.handshake.len() < 4 + n {
                     return Ok(());
                 }
-                if self.handshake[0] != CLIENT_HELLO {
+                // Nothing may follow it in its record: the keys change next (RFC 8446, 5.1)
+                if self.handshake[0] != CLIENT_HELLO || self.handshake.len() > 4 + n {
                     return Err(Some(10)); // unexpected_message
                 }
-                let hello = self.handshake[..4 + n].to_vec();
+                // Taken: after a HelloRetryRequest the second ClientHello starts afresh
+                let hello = std::mem::take(&mut self.handshake);
                 let keys = keys.ok_or(Some(40u8))?;
                 return self.server_handshake(&hello, keys, rng, &mut r.out);
             },
@@ -479,16 +561,35 @@ impl Tls {
         }
         // An IP literal sends no SNI: there is no name to make a certificate for
         let host = h.host.clone().ok_or(Some(112u8))?; // unrecognized_name
+        if self.retry.is_some() && self.first_hello != unchanging(&hello[4..]) {
+            return Err(Some(47)); // illegal_parameter
+        }
         self.host = Some(host.clone());
-        let psk = self.resumable(&h, hello, &host, keys)?;
+        // After a retry, only the group it asked for will do
+        let wanted = match &self.retry {
+            Some(g) => vec![*g],
+            None => vec![X25519, SECP256R1],
+        };
+        let exchange = wanted.iter().find_map(|&g| {
+            let (_, peer) = h.shares.iter().find(|(gg, _)| *gg == g)?;
+            key_share(g, peer, rng).map(|(o, s)| (g, o, s))
+        });
+        let Some((group, ours, shared)) = exchange else {
+            if self.retry.is_some() {
+                return Err(Some(47)); // illegal_parameter
+            }
+            // A group it can do but sent no share for. (A share that is there and doesn't
+            // work is a failure, not a reason to retry)
+            let group = wanted
+                .into_iter()
+                .find(|g| h.groups.contains(g) && h.shares.iter().all(|(s, _)| s != g))
+                .ok_or(Some(40u8))?; // handshake_failure
+            self.hello_retry(group, hello, &h.session_id, out);
+            return Ok(());
+        };
+        let before = std::mem::take(&mut self.transcript);
+        let psk = self.resumable(&h, &before, hello, &host, keys)?;
         self.resumed = psk.is_some();
-        let (group, ours, shared) = [X25519, SECP256R1]
-            .iter()
-            .find_map(|&g| {
-                let (_, peer) = h.shares.iter().find(|(gg, _)| *gg == g)?;
-                key_share(g, peer, rng).map(|(o, s)| (g, o, s))
-            })
-            .ok_or(Some(40u8))?; // handshake_failure
 
         let mut ext = Vec::new();
         ext.extend_from_slice(&[0, 43, 0, 2, 0x03, 0x04]);
@@ -503,24 +604,15 @@ impl Tls {
         }
         let mut random = [0u8; 32];
         rng.fill(&mut random);
-        let mut body = vec![0x03, 0x03];
-        body.extend_from_slice(&random);
-        body.push(h.session_id.len() as u8);
-        body.extend_from_slice(&h.session_id);
-        body.extend_from_slice(&AES_128_GCM_SHA256.to_be_bytes());
-        body.push(0);
-        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
-        body.extend_from_slice(&ext);
-        let server_hello = handshake_msg(SERVER_HELLO, &body);
-        out.extend_from_slice(&[HANDSHAKE, 3, 3]);
-        out.extend_from_slice(&(server_hello.len() as u16).to_be_bytes());
-        out.extend_from_slice(&server_hello);
-        if !h.session_id.is_empty() {
+        let server_hello = server_hello(&random, &h.session_id, &ext);
+        plaintext_record(&server_hello, out);
+        // The one change_cipher_spec goes after the first of the server's hellos
+        if !h.session_id.is_empty() && self.retry.is_none() {
             out.extend_from_slice(&[CCS, 3, 3, 0, 1, 1]);
         }
 
         let zeros = [0u8; 32];
-        let mut transcript = [hello, &server_hello[..]].concat();
+        let mut transcript = [&before[..], hello, &server_hello[..]].concat();
         let early = match &psk {
             Some((_, early)) => *early,
             None => hmac(&zeros, &[&zeros]),
@@ -562,12 +654,28 @@ impl Tls {
         Ok(())
     }
 
+    /// Ask for a second ClientHello with a key share for `group`.
+    fn hello_retry(&mut self, group: u16, first: &[u8], session_id: &[u8], out: &mut Vec<u8>) {
+        let mut ext = vec![0, 43, 0, 2, 0x03, 0x04, 0, 51, 0, 2];
+        ext.extend_from_slice(&group.to_be_bytes());
+        let retry = server_hello(&RETRY_RANDOM, session_id, &ext);
+        plaintext_record(&retry, out);
+        if !session_id.is_empty() {
+            out.extend_from_slice(&[CCS, 3, 3, 0, 1, 1]);
+        }
+        self.transcript = handshake_msg(MESSAGE_HASH, &sha256(&[first]));
+        self.transcript.extend_from_slice(&retry);
+        self.retry = Some(group);
+        self.first_hello = unchanging(&first[4..]);
+    }
+
     /// The PSK to resume with, if the client offered a ticket of ours (for this name, still
     /// fresh) and psk_dhe_ke: its index and the early secret. A wrong binder on it fails the
     /// handshake; any other ticket just means a full handshake.
     fn resumable(
         &self,
         h: &Hello,
+        before: &[u8],
         hello: &[u8],
         host: &str,
         keys: &TlsKeys,
@@ -596,7 +704,7 @@ impl Tls {
         // The ClientHello up to its binders (header included: it carries the full length)
         let truncated = &hello[..4 + psk.binders_at];
         let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&finished_key).unwrap();
-        mac.update(&sha256(&[truncated]));
+        mac.update(&sha256(&[before, truncated]));
         mac.verify_slice(&psk.binders[index])
             .map_err(|_| Some(51u8))?; // decrypt_error
         Ok(Some((index, early)))

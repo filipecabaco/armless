@@ -107,6 +107,14 @@ const MAX_HEAD: usize = 1 << 16;
 /// a WebSocket being opened): a body and a head more is pipelining, past that it is a flood.
 const MAX_PENDING: usize = MAX_BODY + MAX_HEAD;
 
+/// What may be a host's name (or an IPv4 address): nothing that could end it, or the line it is
+/// on, in a URL or a request.
+pub(crate) fn host_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+}
+
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
@@ -365,6 +373,8 @@ pub struct Web {
     chunks: Chunks,
     /// A proxy connection may tunnel to port 443 (the machine has the site's CA)
     can_tls: bool,
+    /// Bytes for the guest it has not acknowledged yet (the stack says, before each step)
+    pub(crate) backlog: usize,
 }
 
 /// What a CONNECT may ask for, at most (its request line and headers).
@@ -447,7 +457,16 @@ impl Web {
             continued: false,
             chunks: Chunks::default(),
             can_tls: false,
+            backlog: 0,
         }
+    }
+
+    /// What is held of the guest's.
+    pub(crate) fn buffered(&self) -> usize {
+        self.buf.len()
+            + self.chunks.out.len()
+            + self.ws_messages.len()
+            + self.tls.as_ref().map_or(0, |t| t.buffered())
     }
 
     /// Plaintext for the guest (encrypted if this is HTTPS).
@@ -859,14 +878,17 @@ impl Web {
 
     /// The guest's frames: masked, and a message may span several.
     fn frames(&mut self, out: &mut Out) {
+        // Taken out of the buffer once, after: taking each would move the rest every time, and
+        // what waited for the socket to open may be millions of them
+        let mut at = 0;
         while self.phase == Phase::WebSocket {
-            if ws::oversized(&self.buf) {
+            if ws::oversized(&self.buf[at..]) {
                 return self.ws_too_big(out);
             }
-            let Some((frame, used)) = ws::parse(&self.buf) else {
-                return;
+            let Some((frame, used)) = ws::parse(&self.buf[at..]) else {
+                break;
             };
-            self.buf.drain(..used);
+            at += used;
             match frame.opcode {
                 ws::CLOSE => {
                     // Close: echo it, and tell the host
@@ -877,10 +899,16 @@ impl Web {
                         code: ws::close_code(p),
                     });
                     self.finish(out);
-                    return;
+                    break;
                 },
-                // Ping: answered here; the host keeps its own connection alive
-                ws::PING => self.send(&ws::encode(ws::PONG, &frame.payload, None), out),
+                // Ping: answered here; the host keeps its own connection alive. A control frame
+                // is 125 bytes at most, and a guest not reading what it was sent gets no more
+                // pongs to pile up (RFC 6455 5.5.3 lets all but the latest go unanswered)
+                ws::PING => {
+                    if frame.payload.len() <= 125 && self.backlog + out.to_guest.len() <= MAX_HEAD {
+                        self.send(&ws::encode(ws::PONG, &frame.payload, None), out);
+                    }
+                },
                 ws::PONG => {},
                 _ => match self.ws_messages.push(frame) {
                     Ok(Some((text, data))) => out.events.push(Event::WsMessage {
@@ -893,6 +921,7 @@ impl Web {
                 },
             }
         }
+        self.buf.drain(..at);
     }
 
     /// A frame or message over ws::MAX_MESSAGE from the guest: close both sides with 1009.

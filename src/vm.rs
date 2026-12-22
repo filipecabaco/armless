@@ -122,10 +122,12 @@ impl Board {
             Some((_, p)) => {
                 // The budget the host set (set_fs_cache, or DeviceConfig::fs_cache) before the tree came is
                 // the new tree's too: a page sets it right after the machine is made, and the tree is read
-                // after that
+                // after that. So is a write limit, counted from the new tree
                 let limit = p.fs.cache_limit();
+                let write_limit = p.fs.write_budget().map(|b| b.limit);
                 p.fs = fs;
                 p.fs.set_cache_limit(limit);
+                p.fs.set_write_limit(write_limit);
                 Ok(())
             },
             None => Err("this machine has no 9p filesystem".into()),
@@ -1286,6 +1288,24 @@ impl StateLoader {
 mod restore_tests {
     use super::Config;
     const PAGE: u64 = super::PAGE as u64;
+
+    #[test]
+    fn a_tree_loaded_after_the_write_limit_is_held_to_it() {
+        let (vm, _clock) = crate::runner::new_vm(Config {
+            memory_size: 16 << 20,
+            cpus: 1,
+            devices: crate::dev::DeviceConfig {
+                fs_tag: Some("t".into()),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        assert!(vm.board.set_fs_write_limit(Some(1000)));
+        let tree = br#"{"version":3,"fsroot":[["a",0,0,33188,0,0],["b",0,0,33188,0,0]]}"#;
+        vm.board.load_filesystem(tree).unwrap();
+        let budget = vm.board.fs_write_budget().expect("still set");
+        assert_eq!((budget.limit, budget.used()), (1000, 0));
+    }
 
     #[test]
     fn restore_clears_what_the_snapshot_lacks_and_keeps_what_it_has() {

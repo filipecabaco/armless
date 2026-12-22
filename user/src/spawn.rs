@@ -143,6 +143,7 @@ impl Process {
                 auxv: Vec::new(),
             },
         );
+        self.fs(|fs| fs.add_ref(cwd_ino));
         // Its program loaded into its address space, which is the one the process that runs has
         let before = self.p.pid;
         self.switch_to(pid);
@@ -153,6 +154,7 @@ impl Process {
                 self.teardown();
                 self.switch_to(before);
                 self.procs.remove(&pid);
+                self.fs(|fs| fs.drop_ref(cwd_ino));
                 return Err(e);
             },
         };
