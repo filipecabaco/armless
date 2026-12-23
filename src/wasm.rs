@@ -1116,6 +1116,28 @@ pub extern "C" fn armless_jit_config(enabled: u32, threshold: u32) {
     c.jit.flush_all();
 }
 
+/// Compile the pages of a JIT profile (`jit::profile::write`) now, those that hold the code they
+/// were profiled with (`Cpu::jit_prewarm`). Returns the modules queued, or -1.
+///
+/// # Safety
+/// `ptr` must reference `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn armless_jit_prewarm(ptr: u32, len: u32) -> i32 {
+    match crate::jit::profile::read(slice(ptr, len)) {
+        Ok(pages) => cpu().jit_prewarm(&pages) as i32,
+        Err(e) => {
+            set_error(e);
+            -1
+        },
+    }
+}
+
+/// The JIT profile of what this CPU compiled and ran (at `armless_buf`, its length returned).
+#[no_mangle]
+pub extern "C" fn armless_jit_profile() -> u32 {
+    out(crate::jit::profile::write(&cpu().jit_profile()))
+}
+
 /// Testing aid: return from armless_run after each JIT compile request.
 #[no_mangle]
 pub extern "C" fn armless_jit_sync(on: u32) {

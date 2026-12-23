@@ -70,6 +70,20 @@ async function two_cpus(t) {
   return { m, ctrl, ran, saves: () => saves };
 }
 
+test("a JIT profile that can't be had or read is a warning, and the machine goes on", async (t) => {
+  const warnings = [];
+  t.mock.method(console, "warn", (w) => warnings.push(w));
+  const given = [];
+  const m = machine(Armless, { exports: { armless_jit_prewarm: (p, n) => (given.push(n), n === 3 ? 2 : -1) } });
+  await m._jit_prewarm(Promise.resolve(new Uint8Array(3)));
+  assert.deepEqual([given, warnings], [[3], []]);
+  await m._jit_prewarm(Promise.resolve(new Uint8Array(4)));
+  await m._jit_prewarm(Promise.reject(new Error("404")));
+  assert.equal(given.length, 2);
+  assert.equal(warnings.length, 2);
+  assert.match(warnings[1], /JIT profile: 404/);
+});
+
 test("saves that overlap each wait their turn, with the CPUs still", async (t) => {
   const { m, ctrl, saves } = await two_cpus(t);
   for (let i = 0; i < 20; i++) await within(Promise.all([m.save_state(), m.save_state(), m.save_state()]));

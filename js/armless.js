@@ -676,10 +676,14 @@
       // whose state it replaces, and before a boot, which hands it to Linux as /chosen/rng-seed
       if (user && !e.armless_user_exec) throw new Error("armless: this build has no user mode");
       if (o.initial_state) {
+        // (fetched with the snapshot, which is larger: it holds up nothing)
+        const profile = o.jit_profile && o.jit && !smp ? load(o.jit_profile.url ?? o.jit_profile) : null;
+        profile?.catch(() => {});
         await this._restore(o.initial_state.url ?? o.initial_state);
         if (this.destroyed) return this;
         this._seed();
         if (o.user_state) await this._user_restore(o.user_state.url ?? o.user_state, o.user_asleep_ms);
+        if (profile) await this._jit_prewarm(profile);
       } else {
         this._seed();
         if (o.user) await this._user_exec(o.user);
@@ -1616,6 +1620,31 @@
       } finally {
         this.exports.armless_free(p, bytes.length);
       }
+    }
+
+    // Compile what earlier runs of the restored snapshot ran (see jit_profile()), rather than
+    // interpreting it until it gets hot. The machine is as right without: a profile that can't be
+    // had or read only costs the head start.
+    async _jit_prewarm(profile) {
+      try {
+        const bytes = await profile;
+        if (this.destroyed) return;
+        this._with_bytes(bytes, (p, n) => {
+          if (this.exports.armless_jit_prewarm(p, n) < 0) throw new Error(this._error());
+        });
+      } catch (err) {
+        console.warn("armless: JIT profile: " + (err && err.message || err));
+      }
+    }
+
+    /**
+     * The JIT profile of this machine: the code it compiled and ran since it was made or restored, for the
+     * `jit_profile` option of machines restored from the same snapshot. One CPU only.
+     */
+    jit_profile() {
+      if (this.cpus > 1) throw new Error("armless: a JIT profile takes a machine with one CPU");
+      const n = this.exports.armless_jit_profile();
+      return new Uint8Array(this.memory.buffer, this.exports.armless_buf() >>> 0, n).slice();
     }
 
     _jit_compile(slot, ptr, len) {
