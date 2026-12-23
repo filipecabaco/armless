@@ -70,18 +70,69 @@ async function two_cpus(t) {
   return { m, ctrl, ran, saves: () => saves };
 }
 
+/** A machine whose wasm takes a profile of `pages` pages, noting the calls that compile them. */
+function profiled(pages, state = {}) {
+  const calls = [];
+  let left = 0;
+  const m = machine(Armless, { ...state, _jit_pending: new Set(), exports: {
+    armless_jit_prewarm: (p, n) => (n === 4 ? -1 : (left = pages)),
+    armless_jit_prewarm_some: (n) => { calls.push(n); return (left = Math.max(0, left - n)); },
+  } });
+  return { m, calls };
+}
+
 test("a JIT profile that can't be had or read is a warning, and the machine goes on", async (t) => {
   const warnings = [];
   t.mock.method(console, "warn", (w) => warnings.push(w));
-  const given = [];
-  const m = machine(Armless, { exports: { armless_jit_prewarm: (p, n) => (given.push(n), n === 3 ? 2 : -1) } });
-  await m._jit_prewarm(Promise.resolve(new Uint8Array(3)));
-  assert.deepEqual([given, warnings], [[3], []]);
-  await m._jit_prewarm(Promise.resolve(new Uint8Array(4)));
-  await m._jit_prewarm(Promise.reject(new Error("404")));
-  assert.equal(given.length, 2);
+  const { m, calls } = profiled(8, { running: true });
+  await m._take_profile(Promise.resolve(new Uint8Array(4)));
+  await m._take_profile(Promise.reject(new Error("404")));
+  await sleep(20);
+  assert.equal(calls.length, 0);
   assert.equal(warnings.length, 2);
   assert.match(warnings[1], /JIT profile: 404/);
+});
+
+test("a JIT profile compiles only while the machine runs, each part once the last is compiled", async () => {
+  const { m, calls } = profiled(1000);
+  m.exports.armless_jit_prewarm_some = ((some) => (n) => {
+    for (const end = performance.now() + 5; performance.now() < end;);
+    return some(n);
+  })(m.exports.armless_jit_prewarm_some);
+  await m._take_profile(Promise.resolve(new Uint8Array(3)));
+  await sleep(20);
+  assert.equal(calls.length, 0, "not before it runs");
+  let compiled;
+  m._jit_pending.add(new Promise((r) => { compiled = r; }));
+  m.running = true;
+  m._prewarm();
+  await sleep(40);
+  assert.equal(calls.length, 1, "the browser is still compiling the first part");
+  m._jit_pending.clear();
+  compiled();
+  await sleep(40);
+  assert.ok(calls.length > 1);
+  m.running = false;
+  await sleep(20);
+  const stopped = calls.length;
+  await sleep(40);
+  assert.equal(calls.length, stopped, "not while it is stopped");
+  m.running = true;
+  m._prewarm();
+  await sleep(40);
+  assert.ok(calls.length > stopped, "it goes on when the machine does");
+  m.destroy();
+});
+
+test("a restore drops the JIT profile of the state before it", async () => {
+  const { m, calls } = profiled(1000, { running: true });
+  let had;
+  const taking = m._take_profile(new Promise((r) => { had = r; }));
+  m._profile = null; // as restore_state() does
+  had(new Uint8Array(3));
+  await taking;
+  await sleep(20);
+  assert.equal(calls.length, 0);
 });
 
 test("saves that overlap each wait their turn, with the CPUs still", async (t) => {

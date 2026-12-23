@@ -136,7 +136,7 @@ vm.on("stop", ({ reason, code }) => console.log(reason, code)); // "exit", 0
 | `free_page_reporting` | a virtio-balloon that zeroes the memory the guest's kernel reports free, so snapshots leave it out (default off; a snapshot restores only onto the devices it was saved with; the kernel needs CONFIG_VIRTIO_BALLOON and CONFIG_PAGE_REPORTING) |
 | `mac` | the NIC's MAC address, `"aa:bb:cc:dd:ee:ff"` |
 | `jit`, `jit_threshold` | the wasm JIT on or off (default on) and how often a block runs before it is compiled |
-| `jit_profile` | with `initial_state` and one CPU: a JIT profile (URL or bytes) of an earlier run of the same snapshot, from `vm.jit_profile()` or natively from `Runner::jit_profile`. Its code compiles as soon as the machine is restored, instead of when it gets hot; a page that holds other code now is skipped |
+| `jit_profile` | with `initial_state` and one CPU: a JIT profile (URL or bytes) of an earlier run of the same snapshot, from `vm.jit_profile()` or natively from `Runner::jit_profile`. Its code compiles in the background once the machine runs, instead of when it gets hot; a page that holds other code now is skipped |
 | `autostart` | run as soon as it is set up (default true); otherwise call `run()` |
 | `debug` | off by default. On, the machine samples its memory every few seconds and where it moves (loaded, restored, a save), keeps the last 400 in `vm.debug.samples` and emits them as `memory` events; see `memory_report()` |
 

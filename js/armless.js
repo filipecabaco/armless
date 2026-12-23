@@ -45,6 +45,9 @@
   // is looked at again (input, a resize and blobs wake it at once)
   const USER_SLICE_MS = 10;
   const USER_IDLE_MS = 1000;
+  // A JIT profile is compiled in slices of about this long, as long apart (the guest runs meanwhile),
+  // this many of its pages at a time
+  const PREWARM_SLICE_MS = 4, PREWARM_PAGES = 4;
   // SMP control block (Int32Array over a SharedArrayBuffer)
   const CTRL_PAUSE = 0, CTRL_PARKED = 1, CTRL_QUIT = 2, CTRL_EXITED = 3, CTRL_WORDS = 4;
   // What each vCPU worker's time went on (a Float64Array over a SharedArrayBuffer, STAT_WORDS a
@@ -676,14 +679,14 @@
       // whose state it replaces, and before a boot, which hands it to Linux as /chosen/rng-seed
       if (user && !e.armless_user_exec) throw new Error("armless: this build has no user mode");
       if (o.initial_state) {
-        // (fetched with the snapshot, which is larger: it holds up nothing)
+        // (fetched with the snapshot; the machine starts without waiting for it)
         const profile = o.jit_profile && o.jit && !smp ? load(o.jit_profile.url ?? o.jit_profile) : null;
         profile?.catch(() => {});
         await this._restore(o.initial_state.url ?? o.initial_state);
         if (this.destroyed) return this;
         this._seed();
         if (o.user_state) await this._user_restore(o.user_state.url ?? o.user_state, o.user_asleep_ms);
-        if (profile) await this._jit_prewarm(profile);
+        if (profile) this._take_profile(profile);
       } else {
         this._seed();
         if (o.user) await this._user_exec(o.user);
@@ -1183,7 +1186,10 @@
 
     _start() {
       if (this.cpus > 1) this._start_workers().catch((e) => this._fail(e));
-      else this._schedule(0);
+      else {
+        this._schedule(0);
+        this._prewarm();
+      }
     }
 
     /**
@@ -1534,6 +1540,9 @@
       return this._exclusive(async () => {
         const was_partial = this._partial;
         try {
+          // (the profile was of the state it was made with)
+          this._profile = null;
+          this._prewarm_left = 0;
           await this._restore(src);
           this._drop_connections();
           this._seed();
@@ -1623,18 +1632,45 @@
     }
 
     // Compile what earlier runs of the restored snapshot ran (see jit_profile()), rather than
-    // interpreting it until it gets hot. The machine is as right without: a profile that can't be
+    // interpreting it until it gets hot: once the machine runs, a little at a time, so that it holds
+    // up neither the start nor the page. The machine is as right without: a profile that can't be
     // had or read only costs the head start.
-    async _jit_prewarm(profile) {
+    async _take_profile(profile) {
+      this._profile = profile;
       try {
         const bytes = await profile;
-        if (this.destroyed) return;
+        // (replaced since: a restore put another state in the machine)
+        if (this.destroyed || this._profile !== profile) return;
         this._with_bytes(bytes, (p, n) => {
-          if (this.exports.armless_jit_prewarm(p, n) < 0) throw new Error(this._error());
+          const pages = this.exports.armless_jit_prewarm(p, n);
+          if (pages < 0) throw new Error(this._error());
+          this._prewarm_left = pages;
         });
+        this._prewarm();
       } catch (err) {
         console.warn("armless: JIT profile: " + (err && err.message || err));
       }
+    }
+
+    _prewarm() {
+      if (!this._prewarm_left || this._prewarm_timer || !this.running || this._held) return;
+      this._prewarm_timer = setTimeout(async () => {
+        try {
+          // (stopped, or held by a save: _start() goes on with it)
+          if (!this._prewarm_left || !this.running || this._held) return;
+          const until = performance.now() + PREWARM_SLICE_MS;
+          do {
+            this._prewarm_left = this.exports.armless_jit_prewarm_some(PREWARM_PAGES);
+          } while (this._prewarm_left && performance.now() < until);
+          // The browser compiles these before it gets more: code the guest needs now doesn't queue behind them
+          await Promise.all([...this._jit_pending]);
+        } catch (e) {
+          this._fail(e);
+        } finally {
+          this._prewarm_timer = null;
+          this._prewarm();
+        }
+      }, PREWARM_SLICE_MS);
     }
 
     /**
