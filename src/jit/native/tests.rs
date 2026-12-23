@@ -519,6 +519,42 @@ fn a_profile_prewarms_the_same_code_and_skips_changed_pages() {
     assert_eq!(c.x[0], 2);
 }
 
+/// Code dropped because no more fits is still in the profile: what a guest that compiles more than
+/// that ran, not what it ran since the last flush. A flush that was asked for starts a new one.
+#[test]
+fn a_profile_outlives_a_flush_for_want_of_room() {
+    let Some(mut a) = at_block(1) else { return };
+    for _ in 0..3 {
+        enter(&mut a);
+        a.wait_native_jit();
+    }
+    let profile = a.jit_profile();
+    assert!(!profile.is_empty());
+    let flushes = a.jit.flushes;
+    a.flush_for_room();
+    a.flush_for_room();
+    assert_eq!(a.jit.flushes, flushes + 2);
+    assert_eq!(a.jit_profile(), profile);
+    // Compiled again: once in the profile
+    for _ in 0..3 {
+        enter(&mut a);
+        a.wait_native_jit();
+    }
+    assert_eq!(a.jit_profile(), profile);
+    // The page holds other code when it is compiled again: only that
+    a.flush_for_room();
+    a.mem.write(CODE, &0x9100_0800u32.to_le_bytes());
+    for _ in 0..3 {
+        enter(&mut a);
+        a.wait_native_jit();
+    }
+    let changed = a.jit_profile();
+    assert_eq!(changed.len(), profile.len());
+    assert_ne!(changed, profile);
+    a.jit.flush_all();
+    assert!(a.jit_profile().is_empty());
+}
+
 /// Compiling on the caller's thread: a profile is compiled before `jit_prewarm` returns, with
 /// no thread; once compiling moves to a thread, that code still runs and new code goes into a
 /// module of the thread's own.

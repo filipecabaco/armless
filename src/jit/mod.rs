@@ -182,6 +182,8 @@ pub struct Jit {
     /// whose code ran, not everything compiled (a profile's pages are compiled whether or not
     /// they run).
     slot_used: Vec<bool>,
+    /// The profile's pages that a flush for want of room dropped (`flush_for_room`), by page key.
+    flushed: HashMap<u64, profile::Page>,
     /// Whether each slot compiling is a profile's, still waiting behind code needed now.
     slot_later: Vec<bool>,
     lookup_key: Vec<u64>,
@@ -287,6 +289,7 @@ impl Jit {
             prewarming: false,
             slot_used: vec![false; SLOTS as usize],
             slot_later: vec![false; SLOTS as usize],
+            flushed: HashMap::new(),
             lookup_key: vec![u64::MAX; LOOKUP],
             lookup_slot: vec![0; LOOKUP],
             pages: HashMap::new(),
@@ -468,6 +471,7 @@ impl Jit {
         self.page_keys.clear();
         self.covered.clear();
         self.decoded_writes.clear();
+        self.flushed.clear();
         self.code_page.fill(0);
         self.pre.clear();
         self.lookup_key.fill(u64::MAX);
@@ -675,7 +679,7 @@ impl<H: Host> Cpu<H> {
         #[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
         if self.jit.native.as_ref().is_some_and(|n| n.full()) {
             // Start a new module: no slot may point into the old one.
-            self.jit.flush_all();
+            self.flush_for_room();
             if let Some(n) = self.jit.native.as_mut() {
                 n.reset();
             }
@@ -737,10 +741,10 @@ impl<H: Host> Cpu<H> {
         entries.dedup();
         info.warm.clear();
 
-        let Some(slot) = self.jit.free.pop().or_else(|| {
-            self.jit.flush_all();
-            self.jit.free.pop()
-        }) else {
+        if self.jit.free.is_empty() {
+            self.flush_for_room();
+        }
+        let Some(slot) = self.jit.free.pop() else {
             return Compile::Waiting;
         };
         // flush_all may have removed the page info
@@ -959,10 +963,20 @@ impl<H: Host> Cpu<H> {
         }
     }
 
-    /// The code this CPU has compiled and run: each page with its entry points and a
-    /// hash of what the page holds. Pages are physical (with their EL and SPSel), so a profile
-    /// stays meaningful across a save and restore; the hash tells `jit_prewarm` whether a page
-    /// still holds the same code (a new process can land on other pages from run to run).
+    /// Flush everything because there is no room for more, remembering what ran for the profile: a
+    /// guest that compiles more than fits would else have one of only what ran since.
+    #[cold]
+    fn flush_for_room(&mut self) {
+        let seen = self.jit_profile();
+        self.jit.flush_all();
+        self.jit.flushed = seen.into_iter().map(|p| (p.key, p)).collect();
+    }
+
+    /// The code this CPU has compiled and run since the last flush that was asked for (not one for
+    /// want of room): each page with its entry points and a hash of what the page holds. Pages are
+    /// physical (with their EL and SPSel), so a profile stays meaningful across a save and restore;
+    /// the hash tells `jit_prewarm` whether a page still holds the same code (a new process can
+    /// land on other pages from run to run).
     pub fn jit_profile(&self) -> Vec<profile::Page> {
         let mut pages: Vec<profile::Page> = self
             .jit
@@ -997,6 +1011,16 @@ impl<H: Host> Cpu<H> {
                 })
             })
             .collect();
+        let mut flushed = self.jit.flushed.clone();
+        for p in &mut pages {
+            // (one that held other code before a flush is what it is now)
+            if let Some(old) = flushed.remove(&p.key).filter(|old| old.hash == p.hash) {
+                p.entries.extend(old.entries);
+                p.entries.sort_unstable();
+                p.entries.dedup();
+            }
+        }
+        pages.extend(flushed.into_values());
         pages.sort_unstable_by_key(|p| (p.key, p.hash));
         pages
     }
@@ -1136,6 +1160,10 @@ impl<H: Host> Cpu<H> {
         let before = self.insn_count;
         self.jit_limit = before.wrapping_add(budget.clamp(1, CHAIN_BUDGET));
         let pc = self.pc;
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.jit.slot_used[slot as usize] = true;
+        }
         // SAFETY: the table entry the host filled with this slot's compiled function, of this type
         #[cfg(target_arch = "wasm32")]
         let status = unsafe {
