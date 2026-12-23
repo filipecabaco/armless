@@ -82,9 +82,11 @@ fn main() -> std::io::Result<()> {
     gpu.dispatch(pipeline, &[(0, group)], x, y, 1)?;
     let out = gpu.read_buffer(bo, 0, bytes)?;
     let wrong = out
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .enumerate()
-        .filter(|(i, c)| f32::from_le_bytes((*c).try_into().unwrap()) != 3.0 * *i as f32)
+        .filter(|(i, c)| f32::from_le_bytes(**c) != 3.0 * *i as f32)
         .count();
     println!(
         "vector add of {n} floats on the host GPU: {} in {:.0} ms",

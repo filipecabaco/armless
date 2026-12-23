@@ -29,6 +29,7 @@ fn config(
             include_bytes!("fixtures/ca.der").to_vec(),
         ))
         .unwrap();
+    #[allow(deprecated)] // as src/native/egress.rs
     let mut provider = rustls::crypto::ring::default_provider();
     if let Some(g) = groups {
         provider.kx_groups = vec![g];
@@ -1074,6 +1075,7 @@ use rustls::{HandshakeKind, NamedGroup};
 /// ClientHello carries no key share the relay can use.
 fn p384_first(then: &'static dyn rustls::crypto::SupportedKxGroup) -> rustls::ClientConfig {
     use rustls::crypto::ring::kx_group::SECP384R1;
+    #[allow(deprecated)] // as src/native/egress.rs
     let mut provider = rustls::crypto::ring::default_provider();
     provider.kx_groups = vec![SECP384R1, then];
     let mut roots = rustls::RootCertStore::empty();

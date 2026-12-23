@@ -69,8 +69,10 @@ fn a_dispatch_then_a_copy_then_a_write_keep_their_order() {
         .unwrap();
     let out = c.read_buffer(dst, 0, n * 4).unwrap();
     assert!(out
-        .chunks_exact(4)
-        .all(|b| f32::from_le_bytes(b.try_into().unwrap()) == 2.0));
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|b| f32::from_le_bytes(*b) == 2.0));
     let out = c.read_buffer(src, 0, 8).unwrap();
     assert_eq!(f32::from_le_bytes(out[..4].try_into().unwrap()), 9.0);
 }
@@ -128,7 +130,7 @@ fn pipeline_constants_reach_the_shader() {
     let g = c.create_bind_group(p, 0, &[(0, out, 0, 0)]).unwrap();
     c.dispatch(p, &[(0, g)], 1, 1, 1).unwrap();
     let r = c.read_buffer(out, 0, 16).unwrap();
-    let v: Vec<f32> = r.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+    let v: Vec<f32> = r.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     assert_eq!(v, [0.0, 2.5, 5.0, 7.5]);
 }
 
