@@ -403,6 +403,9 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
                 roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             }
             use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+            // Deprecated for having no post-quantum key exchange; the other provider, aws-lc-rs, adds a
+            // C library to every build
+            #[allow(deprecated)]
             let mut provider = rustls::crypto::ring::default_provider();
             // X25519 first: rustls 0.23.48 moved P-384 ahead of it
             provider.kx_groups = vec![X25519, SECP256R1, SECP384R1];
