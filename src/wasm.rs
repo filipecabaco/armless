@@ -120,6 +120,9 @@ std::thread_local! {
     /// Output of the last call that returned a length.
     static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Last error message.
+    /// The pages of the JIT profile still to compile (`armless_jit_prewarm`), the next one last.
+    static PROFILE: std::cell::RefCell<Vec<crate::jit::profile::Page>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     static ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// A snapshot being restored (on the main thread), and its decompressor.
     static LOADER: std::cell::RefCell<Option<(StateLoader, Option<crate::zstd::Stream>)>> =
@@ -1116,20 +1119,38 @@ pub extern "C" fn armless_jit_config(enabled: u32, threshold: u32) {
     c.jit.flush_all();
 }
 
-/// Compile the pages of a JIT profile (`jit::profile::write`) now, those that hold the code they
-/// were profiled with (`Cpu::jit_prewarm`). Returns the modules queued, or -1.
+/// Take a JIT profile (`jit::profile::write`) to compile with `armless_jit_prewarm_some`, in place of
+/// one taken before. Returns its pages, or -1.
 ///
 /// # Safety
 /// `ptr` must reference `len` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn armless_jit_prewarm(ptr: u32, len: u32) -> i32 {
     match crate::jit::profile::read(slice(ptr, len)) {
-        Ok(pages) => cpu().jit_prewarm(&pages) as i32,
+        Ok(mut pages) => {
+            let n = pages.len();
+            pages.reverse(); // taken from the end
+            PROFILE.set(pages);
+            n as i32
+        },
         Err(e) => {
             set_error(e);
             -1
         },
     }
+}
+
+/// Compile the next `pages` pages of the profile taken, those that hold the code they were profiled
+/// with (`Cpu::jit_prewarm`). Returns how many pages are left: translating them all at once would hold
+/// up the page's thread.
+#[no_mangle]
+pub extern "C" fn armless_jit_prewarm_some(pages: u32) -> u32 {
+    PROFILE.with_borrow_mut(|left| {
+        let mut now = left.split_off(left.len().saturating_sub(pages as usize));
+        now.reverse();
+        cpu().jit_prewarm(&now);
+        left.len() as u32
+    })
 }
 
 /// The JIT profile of what this CPU compiled and ran (at `armless_buf`, its length returned).
