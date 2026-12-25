@@ -131,6 +131,25 @@ costs merges, register pressure and reloads after every helper call, and most of
 the fast TLB's checks, the budget and interrupt check, and helpers. Measured interleaved, median
 of five runs each: the TLB and TTBR phases 11–17% slower, nothing faster beyond noise.
 
+Going from page to page in compiled code was added on 2026-12-25. The benchmark guest had hidden what
+it was worth: it runs about 570 instructions per entry into compiled code, where CPython ran 17, and
+spent a quarter of its time in the run loop finding the next block. Measured in user mode with CPython
+3.14 on an Apple M5 Pro, on calls, dicts and string joins once everything is compiled (ms, less is
+better):
+
+| | wasm JIT (Node 26) | native JIT |
+|---|---|---|
+| before | 311 | 218 |
+| linked, registers in locals (wasm) | 205 | - |
+| and flags worked out only where read, one TLB look per LDP/STP | 191 | 157 |
+| and branches ahead in a page without the dispatch | 170 | 145 |
+
+What did not pay: `wasm-opt -O3` on armless.wasm; fusing a compare with its branch while still storing
+the flags; a lower `jit_threshold` in the browser (2048 is about 5% faster than 1024 on JSON and
+regular expressions, and 8% on starting Python); a larger `CHAIN_BUDGET` (3%, for later interrupts).
+
+`armless-exec` runs the interpreter unless `ARMLESS_JIT=native` is set: compare with that.
+
 ## `cargo bench --bench machine`
 
 Host-side costs with [criterion](https://github.com/bheisler/criterion.rs): one guest

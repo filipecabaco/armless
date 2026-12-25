@@ -66,6 +66,8 @@ pub struct Import {
 #[derive(Default)]
 pub struct Code {
     pub b: Vec<u8>,
+    /// The blocks, loops and ifs open here.
+    pub depth: u32,
 }
 
 impl Code {
@@ -75,21 +77,36 @@ impl Code {
 
     // control
     pub fn block(&mut self, ty: u8) {
+        self.depth += 1;
         self.b.push(0x02);
         self.b.push(ty);
     }
     pub fn loop_(&mut self, ty: u8) {
+        self.depth += 1;
         self.b.push(0x03);
         self.b.push(ty);
     }
     pub fn if_(&mut self, ty: u8) {
+        self.depth += 1;
         self.b.push(0x04);
         self.b.push(ty);
     }
     pub fn else_(&mut self) {
         self.b.push(0x05);
     }
+    pub fn br(&mut self, depth: u32) {
+        self.b.push(0x0c);
+        leb_u(&mut self.b, depth as u64);
+    }
+    /// Leave this function for the one in the table at the i32 on the stack, of type `ty`, with the
+    /// arguments under it. The native JIT takes a function's address (i64) there.
+    pub fn return_call_indirect(&mut self, ty: u32) {
+        self.b.push(0x13);
+        leb_u(&mut self.b, ty as u64);
+        self.b.push(0);
+    }
     pub fn end(&mut self) {
+        self.depth -= 1;
         self.b.push(0x0b);
     }
     pub fn br_if(&mut self, depth: u32) {
@@ -309,11 +326,21 @@ impl Code {
     }
 }
 
+/// The index of a compiled function's own type in its module.
+pub const BLOCK_TYPE: u32 = 0;
+
 /// Assemble a module: `imports` are functions 0..n, the body is function n,
 /// exported as "f" with signature (i64) -> i32. Locals beyond the parameter
 /// are given as (count, type) runs. `shared`: the imported memory is the
-/// threaded build's shared memory (max 4 GiB).
-pub fn module(imports: &[Import], locals: &[(u32, u8)], code: &Code, shared: bool) -> Vec<u8> {
+/// threaded build's shared memory (max 4 GiB). `link`: it imports the function table too, for
+/// `Code::return_call_indirect`.
+pub fn module(
+    imports: &[Import],
+    locals: &[(u32, u8)],
+    code: &Code,
+    shared: bool,
+    link: bool,
+) -> Vec<u8> {
     let mut types: Vec<FuncType> = Vec::new();
     let mut type_of = |t: &FuncType| -> u32 {
         if let Some(i) = types.iter().position(|x| x == t) {
@@ -323,11 +350,12 @@ pub fn module(imports: &[Import], locals: &[(u32, u8)], code: &Code, shared: boo
             (types.len() - 1) as u32
         }
     };
-    let import_types: Vec<u32> = imports.iter().map(|i| type_of(&i.ty)).collect();
     let main_type = type_of(&FuncType {
         params: vec![I64],
         results: vec![I32],
     });
+    debug_assert_eq!(main_type, BLOCK_TYPE);
+    let import_types: Vec<u32> = imports.iter().map(|i| type_of(&i.ty)).collect();
 
     let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
 
@@ -343,7 +371,7 @@ pub fn module(imports: &[Import], locals: &[(u32, u8)], code: &Code, shared: boo
     section(&mut out, 1, &s);
 
     let mut s = Vec::new();
-    leb_u(&mut s, imports.len() as u64 + 1);
+    leb_u(&mut s, imports.len() as u64 + 1 + link as u64);
     name(&mut s, "e");
     name(&mut s, "m");
     s.push(0x02); // memory
@@ -354,6 +382,11 @@ pub fn module(imports: &[Import], locals: &[(u32, u8)], code: &Code, shared: boo
     } else {
         s.push(0x00); // limits: min only
         leb_u(&mut s, 1);
+    }
+    if link {
+        name(&mut s, "e");
+        name(&mut s, "t");
+        s.extend_from_slice(&[0x01, 0x70, 0x00, 0x00]); // funcref table, min 0
     }
     for (imp, &t) in imports.iter().zip(&import_types) {
         name(&mut s, "e");
@@ -530,7 +563,7 @@ mod tests {
     fn minimal_module_is_well_formed() {
         let mut c = Code::new();
         c.i32c(7);
-        let m = module(&[], &[], &c, false);
+        let m = module(&[], &[], &c, false, false);
         assert_eq!(&m[0..4], b"\0asm");
     }
 }

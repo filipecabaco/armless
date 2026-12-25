@@ -195,6 +195,47 @@ fn compiled_blocks_do_what_the_interpreter_does() {
     fuzz(0x2545_f491_4f6c_dd1d, 6000, BODY, false);
 }
 
+/// A loop whose flags are only noted in locals, as each pass sets them again before anything reads them
+/// (`gen::Flags`), that a fault leaves on some pass: the exception saves the flags of the pass before.
+#[test]
+fn a_fault_in_a_loop_saves_the_flags_the_pass_before_set() {
+    const LOOP: u64 = 0x6000;
+    // LOOP: ldr x2, [x1], #8; subs x3, x2, x4; b.ne LOOP; cmp x3, #0; b EXIT
+    let words = [
+        0xf840_8422u32,
+        0xeb04_0043,
+        0x54ff_ffc1,
+        0xf100_007f,
+        0x1400_0000 | (((EXIT as i64 - (LOOP + 16) as i64) / 4) as u32 & 0x3ff_ffff),
+    ];
+    let Some(mut jit) = at_block(1) else { return };
+    let mut interp = at_block(1).unwrap();
+    interp.jit.enabled = false;
+    for (last, x4) in [(1u64, 2u64), (3, 2), (1 << 63, 1), (0, 1), (u64::MAX, 1)] {
+        let mut saved = Vec::new();
+        for c in [&mut jit, &mut interp] {
+            for (i, w) in words.iter().enumerate() {
+                c.mem.write(LOOP + 4 * i as u64, &w.to_le_bytes());
+            }
+            c.mem.write(RAM as u64 - 8, &last.to_le_bytes());
+            c.sys.vbar = 0x8000;
+            c.mem.write(0x8200, &0x1400_0000u32.to_le_bytes());
+            for _ in 0..5 {
+                // The last word of RAM is read, then what is past it
+                (c.el, c.spsel, c.pc, c.x[1], c.x[4]) = (1, true, LOOP, RAM as u64 - 64, x4);
+                (c.n, c.z, c.c, c.v) = (false, true, false, false);
+                c.jit_entry = true;
+                c.run(40);
+                c.wait_native_jit();
+                assert_eq!(c.pc, 0x8200);
+            }
+            saved.push((c.sys.spsr, c.sys.elr, c.sys.esr, c.sys.far, c.x[2]));
+        }
+        assert_eq!(saved[0], saved[1], "{last:#x} - {x4}");
+    }
+    assert!(jit.jit.block_runs > 0);
+}
+
 /// Indirect branches (BLR, RET) within a page continue in compiled code; across pages, to an
 /// address no block starts at, or misaligned (a PC alignment fault), they must still do
 /// exactly what the interpreter does.
@@ -687,6 +728,13 @@ fn fuzz(seed: u64, cases: usize, body: &[(u32, u32)], fp_bias: bool) {
 
 /// `strict`: every instruction `body` makes is translated, so a compiled block of them never
 /// hands one to the interpreter (results alone can't tell: the interpreter's are the same).
+/// The same with the general registers in locals, as the browser's code has them (`Options::regs`).
+#[test]
+fn blocks_with_registers_in_locals_do_what_the_interpreter_does() {
+    fuzz_regs(0x3c6e_f372_fe94_f82b, 4000, BODY, false, false, &[], true);
+    fuzz_regs(0xa54f_f53a_5f1d_36f1, 3000, NARROW, false, false, &[], true);
+}
+
 fn fuzz_with(
     seed: u64,
     cases: usize,
@@ -695,9 +743,22 @@ fn fuzz_with(
     strict: bool,
     system: &[(u32, u32)],
 ) {
+    fuzz_regs(seed, cases, body, fp_bias, strict, system, false)
+}
+
+fn fuzz_regs(
+    seed: u64,
+    cases: usize,
+    body: &[(u32, u32)],
+    fp_bias: bool,
+    strict: bool,
+    system: &[(u32, u32)],
+    regs: bool,
+) {
     let mut rng = Rng(seed);
     let mut interp = Cpu::new(RAM, NoDevices);
     let mut jit = Cpu::new(RAM, NoDevices);
+    jit.jit.regs = regs;
     if !jit.enable_native_jit() {
         return; // no Cranelift backend for this host
     }

@@ -1,13 +1,16 @@
 //! Page JIT: the hot entry points of a physical code page are translated to
 //! one WebAssembly module (see `gen`), compiled by the host (JavaScript
 //! instantiates it asynchronously and puts it into the shared function table)
-//! and then called from the run loop. Inside a module, direct branches
-//! between its entries do not return to the run loop.
+//! and then called from the run loop. Inside a module, branches between its
+//! entries do not return to the run loop; nor do those to another module,
+//! which a jump cache finds by virtual address (`Jit::jc`), where the host
+//! can make a tail call.
 //!
 //! Entries are keyed by physical address, exception level and SPSel; modules
 //! by physical page, EL and SPSel. When another entry on a compiled page gets
-//! hot, the page is recompiled with all of its entries and the new module
-//! replaces the old one once it is ready. Any write to a physical page
+//! hot, it gets a module of its own; after a few of those the page is
+//! compiled again with all of its entries, and the new module replaces them
+//! once it is ready. Any write to a physical page
 //! holding translated code (by the guest, or DMA from the host via
 //! `armless_jit_dirty`) drops that page's module. Pages with code are never
 //! entered into the fast write TLB, so guest stores to them always reach the
@@ -127,7 +130,7 @@ struct PageInfo {
     compiling_entries: Vec<u16>,
     /// Entries that got warm: included in the next compile of the page.
     warm: Vec<u16>,
-    /// Natively: modules compiled besides the page's own (`slot`) for entries it lacks, so that an
+    /// Modules compiled besides the page's own (`slot`) for entries it lacks, so that an
     /// entry that gets hot is compiled at once rather than waiting for the page to be compiled
     /// again with it. Ready ones and ones being compiled, each with its entries.
     extra: Vec<(u32, Vec<u16>)>,
@@ -176,6 +179,8 @@ pub struct Jit {
     pub(crate) yielded: bool,
     /// Executions of an entry before it is compiled.
     pub threshold: u32,
+    /// `gen::Options::regs`: in the browser. (The native JIT compiles that code too, for its tests.)
+    pub(crate) regs: bool,
     /// Compiles are a profile's (`jit_prewarm`), so they wait for the ones code needs now.
     prewarming: bool,
     /// Whether each slot's module has run since it was compiled: a profile keeps only the pages
@@ -188,6 +193,16 @@ pub struct Jit {
     slot_later: Vec<bool>,
     lookup_key: Vec<u64>,
     lookup_slot: Vec<u32>,
+    /// The jump caches, one per EL and SPSel, of `gen::JC_ENTRIES` each: the PC of an entry that ran, or
+    /// u64::MAX, and the function that has it. Compiled code goes on from module to module through the
+    /// one of its own EL and SPSel, without the run loop. (An address is only looked for in the cache of
+    /// the context it is run in, and a misaligned one never gets into any.) Empty: not linked.
+    ///
+    /// An entry stands for the translation of its PC and for the module of its slot, so what drops
+    /// either clears them all (`jc_clear`).
+    jc: Vec<[u64; 2]>,
+    /// The entries filled since they were last cleared.
+    jc_filled: Vec<u16>,
     pages: HashMap<u64, PageInfo>,
     slot_page: Vec<u64>,
     slot_state: Vec<SlotState>,
@@ -239,6 +254,9 @@ pub struct Jit {
     pub(crate) native: Option<native::Native>,
     #[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
     native_fns: Vec<usize>,
+    /// How to call them (`native::Done::enter`): any module's does for every function that is not freed.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
+    native_enter: usize,
     /// For the perf map (`native::perf_map`): the virtual page each slot was compiled for (the
     /// PC's when it got hot; u64::MAX for a profile's), and its entries.
     #[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
@@ -267,7 +285,9 @@ impl Jit {
             + self.slot_page.capacity() * 8
             + self.slot_state.capacity()
             + self.free.capacity() * 4
-            + self.code_page.capacity();
+            + self.code_page.capacity()
+            + self.jc.capacity() * 16
+            + self.jc_filled.capacity() * 2;
         let maps = (self.pages.capacity() * std::mem::size_of::<(u64, PageInfo)>())
             + self.page_keys.capacity() * 32
             + self.covered.capacity() * (4 + 8 + 128)
@@ -280,18 +300,22 @@ impl Jit {
             enabled: false,
             sync_compile: false,
             yielded: false,
-            // ARMLESS_JIT_THRESHOLD: executions of an entry before it is compiled
+            // ARMLESS_JIT_THRESHOLD: executions of an entry before it is compiled. A module costs a
+            // browser more than a function costs the native JIT.
             threshold: std::env::var("ARMLESS_JIT_THRESHOLD")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(1024)
+                .unwrap_or(if cfg!(target_arch = "wasm32") { 2048 } else { 1024 })
                 .max(1),
+            regs: cfg!(target_arch = "wasm32"),
             prewarming: false,
             slot_used: vec![false; SLOTS as usize],
             slot_later: vec![false; SLOTS as usize],
             flushed: HashMap::new(),
             lookup_key: vec![u64::MAX; LOOKUP],
             lookup_slot: vec![0; LOOKUP],
+            jc: Vec::new(),
+            jc_filled: Vec::new(),
             pages: HashMap::new(),
             slot_page: vec![u64::MAX; SLOTS as usize],
             slot_state: vec![SlotState::Free; SLOTS as usize],
@@ -324,6 +348,8 @@ impl Jit {
             #[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
             native_fns: vec![0; SLOTS as usize],
             #[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
+            native_enter: 0,
+            #[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
             slot_va: vec![(u64::MAX, 0); SLOTS as usize],
         }
     }
@@ -349,7 +375,43 @@ impl Jit {
         }
     }
 
+    /// Have compiled code go from module to module by itself (the host must know tail calls), or
+    /// return to the run loop at every exit. Drops what is compiled.
+    pub fn set_link(&mut self, on: bool) {
+        self.flush_all();
+        self.jc_clear();
+        self.jc = if on { vec![[u64::MAX, 0]; 4 * gen::JC_ENTRIES] } else { Vec::new() };
+    }
+
+    /// Forget the jump caches: a translation or a module changed.
+    #[inline]
+    pub(crate) fn jc_clear(&mut self) {
+        for i in self.jc_filled.drain(..) {
+            self.jc[i as usize][0] = u64::MAX;
+        }
+    }
+
+    /// The code at `pc`, run at `el` and `spsel`, is `function`.
+    #[cfg_attr(not(any(target_arch = "wasm32", feature = "native-jit")), allow(dead_code))]
+    #[inline(always)]
+    fn jc_fill(&mut self, pc: u64, el: u8, spsel: bool, function: u64) {
+        let i = Self::jc_context(el, spsel) + gen::jc_index(pc);
+        if let Some(e) = self.jc.get_mut(i) {
+            if e[0] == u64::MAX {
+                self.jc_filled.push(i as u16);
+            }
+            *e = [pc, function];
+        }
+    }
+
+    /// Where the jump cache of `el` and `spsel` starts.
+    #[inline(always)]
+    fn jc_context(el: u8, spsel: bool) -> usize {
+        ((el as usize & 1) << 1 | spsel as usize) * gen::JC_ENTRIES
+    }
+
     fn free_slot(&mut self, slot: u32) {
+        self.jc_clear();
         let s = slot as usize;
         match self.slot_state[s] {
             SlotState::Compiling => self.slot_state[s] = SlotState::Dead,
@@ -764,9 +826,13 @@ impl<H: Host> Cpu<H> {
             .map(|&c| u32::from_le_bytes(c))
             .collect();
         let layout = self.jit_layout_for(page_key);
-        // Only the native JIT takes the fused multiply-add WebAssembly lacks
-        let code =
-            gen::translate_page_code(&layout, &words, &entries, MAX_BLOCK, self.jit_additive());
+        let native = !cfg!(target_arch = "wasm32");
+        let options = gen::Options {
+            max_block: MAX_BLOCK,
+            native,
+            regs: self.jit.regs,
+        };
+        let code = gen::translate_page_code(&layout, &words, &entries, options);
 
         let page = (page_pa >> 12) as usize;
         // The words these blocks were translated from: writes to them drop the page's code
@@ -817,9 +883,12 @@ impl<H: Host> Cpu<H> {
         Compile::Started
     }
 
-    /// Whether a page gets a module of its own for entries that get hot after it was compiled
-    /// (natively, where small modules compile quickly) instead of being compiled again.
+    /// Whether an entry that gets hot after its page was compiled gets a module of its own, instead
+    /// of the page being compiled again with it: where something compiles, not in a test without.
     fn jit_additive(&self) -> bool {
+        if cfg!(target_arch = "wasm32") {
+            return true;
+        }
         #[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
         if self.jit.native.is_some() {
             return true;
@@ -853,7 +922,7 @@ impl<H: Host> Cpu<H> {
                 n.submit(slot, code.b.clone(), cached, bases)
             };
         }
-        let wasm = wasm::module(&gen::imports(), gen::LOCALS, code, layout.smp != 0);
+        let wasm = wasm::module(&gen::imports(), gen::LOCALS_REGS, code, layout.smp != 0, layout.jc != 0);
         self.host.jit_compile(SLOT_BASE + slot, &wasm)
     }
 
@@ -920,6 +989,7 @@ impl<H: Host> Cpu<H> {
             self.jit.native_fns[done.slot as usize] =
                 if done.generation == generation { done.function } else { 0 };
             if done.generation == generation && done.function != 0 {
+                self.jit.native_enter = done.enter;
                 self.jit_perf_map_line(done.slot, done.function, done.size);
             }
             self.jit.ready(SLOT_BASE + done.slot);
@@ -1069,7 +1139,9 @@ impl<H: Host> Cpu<H> {
             }
             return self.jit.enabled;
         }
-        self.jit.native = native::Native::new(gen::LOCALS, self.native_helpers());
+        let locals = if self.jit.regs { gen::LOCALS_REGS } else { gen::LOCALS };
+        self.jit.native = native::Native::new(locals, self.native_helpers());
+        self.jit_link_native();
         self.jit.enabled = self.jit.native.is_some();
         self.jit_entry = true;
         self.jit.enabled
@@ -1083,9 +1155,17 @@ impl<H: Host> Cpu<H> {
     #[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
     pub fn enable_native_jit_here(&mut self) -> bool {
         self.jit.native = native::Native::new_here(gen::LOCALS, self.native_helpers());
+        self.jit_link_native();
         self.jit.enabled = self.jit.native.is_some();
         self.jit_entry = true;
         self.jit.enabled
+    }
+
+    /// Native code goes from page to page by itself, unless ARMLESS_JIT_LINK=0.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
+    fn jit_link_native(&mut self) {
+        let off = std::env::var("ARMLESS_JIT_LINK").is_ok_and(|v| v == "0");
+        self.jit.set_link(self.jit.native.is_some() && !off);
     }
 
     #[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
@@ -1095,6 +1175,7 @@ impl<H: Host> Cpu<H> {
             write: native_write::<H> as *const () as usize,
             interp: native_interp::<H> as *const () as usize,
             fp3: native_fp3::<H> as *const () as usize,
+            flags: native_flags::<H> as *const () as usize,
         }
     }
 
@@ -1145,6 +1226,7 @@ impl<H: Host> Cpu<H> {
             read_base: a(f.read_base_ptr()),
             write_tag: a(f.write_tag_ptr()),
             write_base: a(f.write_base_ptr()),
+            jc: self.jit.jc.get(Jit::jc_context(el, spsel)..).filter(|j| !j.is_empty()).map_or(0, |j| a(j.as_ptr() as *const u8)),
             banks: (self.mem.end() > crate::board::HIGH_RAM_BASE) as u64,
         }
     }
@@ -1163,6 +1245,8 @@ impl<H: Host> Cpu<H> {
         #[cfg(target_arch = "wasm32")]
         {
             self.jit.slot_used[slot as usize] = true;
+            self.jit
+                .jc_fill(pc, self.el, self.spsel, (SLOT_BASE + slot) as u64);
         }
         // SAFETY: the table entry the host filled with this slot's compiled function, of this type
         #[cfg(target_arch = "wasm32")]
@@ -1177,6 +1261,7 @@ impl<H: Host> Cpu<H> {
                 return JitStep::NotCompiled;
             }
             self.jit.slot_used[slot as usize] = true;
+            self.jit.jc_fill(pc, self.el, self.spsel, f as u64);
             // The regions the function was compiled with: its page's EL is this one (the slot was
             // found by a key with it)
             let b = self.jit_bases(self.el as usize).0;
@@ -1186,9 +1271,9 @@ impl<H: Host> Cpu<H> {
             // is passed (the same ones), and its helpers through CURRENT, while nothing else uses
             // the CPU.
             let status = unsafe {
-                type Block = extern "C" fn(i64, i64, i64, i64, i64, i64, i64) -> i32;
-                let f: Block = std::mem::transmute(f);
-                f(
+                type Enter = extern "C" fn(i64, i64, i64, i64, i64, i64, i64, usize) -> i32;
+                let enter: Enter = std::mem::transmute(self.jit.native_enter);
+                enter(
                     pc as i64,
                     b[0].0 as i64,
                     b[1].0 as i64,
@@ -1196,6 +1281,7 @@ impl<H: Host> Cpu<H> {
                     b[3].0 as i64,
                     b[4].0 as i64,
                     b[5].0 as i64,
+                    f,
                 )
             };
             CURRENT.set(previous);
@@ -1293,6 +1379,13 @@ impl<H: Host> Cpu<H> {
         let r = crate::advsimd::fp3_helper(&mut st, op, x, y, d).unwrap_or(0);
         self.sys.fpsr = fpsr;
         r
+    }
+
+    /// Work out the flags a block kept in locals (`gen::flags_of`), where it leaves.
+    pub fn jit_helper_flags(&mut self, code: i32, x: u64, y: u64, r: u64) {
+        if code != 0 {
+            (self.n, self.z, self.c, self.v) = gen::flags_of(code, x, y, r);
+        }
     }
 
     /// Interpret one instruction for a block. See `gen` for the status codes.
@@ -1446,6 +1539,15 @@ extern "C" fn native_fp3<H: Host>(op: i32, x: i64, y: i64, d: i64) -> i64 {
     // (of this H) for the duration of the call.
     let cpu = unsafe { &mut *current::<H>() };
     cpu.jit_helper_fp3(op as u32, x as u64, y as u64, d as u64) as i64
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
+#[allow(unsafe_code)]
+extern "C" fn native_flags<H: Host>(code: i32, x: i64, y: i64, r: i64) {
+    // SAFETY: only blocks call the helpers, and only from `jit_run`, which set CURRENT to its CPU
+    // (of this H) for the duration of the call.
+    let cpu = unsafe { &mut *current::<H>() };
+    cpu.jit_helper_flags(code, x as u64, y as u64, r as u64)
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]

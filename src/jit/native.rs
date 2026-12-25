@@ -11,8 +11,10 @@
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F32, F64, I16, I32, I64, I8};
 use cranelift_codegen::ir::{
-    AbiParam, Block, BlockArg, InstBuilder, JumpTableData, MemFlagsData, SigRef, Type, Value,
+    AbiParam, Block, BlockArg, InstBuilder, JumpTableData, MemFlagsData, SigRef, Signature, Type,
+    Value,
 };
+use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::{settings, settings::Configurable, Context};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -99,6 +101,8 @@ pub struct Helpers {
     pub interp: usize,
     /// (op: i32, x: i64, y: i64, d: i64) -> i64
     pub fp3: usize,
+    /// (code: i32, x: i64, y: i64, r: i64)
+    pub flags: usize,
 }
 
 /// A request to a CPU's compiler thread.
@@ -123,6 +127,8 @@ pub struct Done {
     pub slot: u32,
     pub function: usize,
     pub size: usize,
+    /// How to call it (`Compiler::enter`).
+    pub enter: usize,
 }
 
 /// ARMLESS_JIT_CODE_DUMP=DIR: the code of every compiled function, appended to
@@ -311,6 +317,7 @@ impl Native {
                 slot,
                 function,
                 size,
+                enter: compiler.enter,
             });
             self.shared.pending.fetch_add(1, Ordering::Release);
             return true;
@@ -499,6 +506,7 @@ fn spawn(
                                 slot,
                                 function,
                                 size,
+                                enter: compiler.enter,
                             })
                             .is_err()
                         {
@@ -519,6 +527,7 @@ fn spawn(
                                     slot,
                                     function: 0,
                                     size: 0,
+                                    enter: 0,
                                 });
                                 thread_shared.pending.fetch_add(1, Ordering::Release);
                                 thread_shared.in_flight.fetch_sub(1, Ordering::Release);
@@ -581,6 +590,10 @@ struct Compiler {
     exec_offset: isize,
     /// Whether `ctx` and `fctx` hold the buffers of a compile since `release_scratch`.
     scratch: bool,
+    /// The function of this module that calls the others for the run loop: `(pc, the BASES starts,
+    /// function) -> status`, in the host's calling convention. Theirs is Cranelift's for tail calls,
+    /// by which they go on in one another (`gen`'s jump cache).
+    enter: usize,
 }
 
 impl Compiler {
@@ -596,6 +609,8 @@ impl Compiler {
         flags.set("enable_verifier", "false").ok()?;
         flags.set("use_colocated_libcalls", "false").ok()?;
         flags.set("is_pic", "false").ok()?;
+        // Tail calls need them
+        flags.set("preserve_frame_pointers", "true").ok()?;
         let isa = cranelift_native::builder()
             .ok()?
             .finish(settings::Flags::new(flags))
@@ -610,7 +625,7 @@ impl Compiler {
         }
         let module = JITModule::new(builder);
         let ctx = module.make_context();
-        Some(Compiler {
+        let mut compiler = Compiler {
             module: std::mem::ManuallyDrop::new(module),
             ctx,
             fctx: FunctionBuilderContext::new(),
@@ -618,7 +633,38 @@ impl Compiler {
             functions: 0,
             exec_offset,
             scratch: false,
-        })
+            enter: 0,
+        };
+        compiler.enter = compiler.compile_enter()? as usize;
+        Some(compiler)
+    }
+
+    /// The signature of the functions `gen` writes: (pc, the BASES starts) -> status.
+    fn block_signature() -> Signature {
+        let mut sig = Signature::new(CallConv::Tail);
+        sig.params.extend([AbiParam::new(I64); BASES + 1]);
+        sig.returns.push(AbiParam::new(I32));
+        sig
+    }
+
+    fn compile_enter(&mut self) -> Option<*const u8> {
+        let mut sig = self.module.make_signature();
+        sig.params.extend([AbiParam::new(I64); BASES + 2]);
+        sig.returns.push(AbiParam::new(I32));
+        self.ctx.func.signature = sig.clone();
+        let target = self.module.target_config();
+        let mut b = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let (function, args) = b.block_params(entry).to_vec().split_last().map(|(f, a)| (*f, a.to_vec()))?;
+        let callee = b.import_signature(Self::block_signature());
+        let call = b.ins().call_indirect(callee, function, &args);
+        let status = b.inst_results(call)[0];
+        b.ins().return_(&[status]);
+        b.seal_all_blocks();
+        b.finalize(target);
+        self.define("enter", &sig).map(|(f, _)| f)
     }
 
     /// Compile the body of a `gen` function, `(pc: i64) -> i32` with `locals` after the
@@ -633,23 +679,14 @@ impl Compiler {
         bases: &Bases,
     ) -> Option<(*const u8, usize)> {
         self.scratch = true;
-        let mut sig = self.module.make_signature();
-        // (pc, the BASES starts) -> status
-        for _ in 0..=BASES {
-            sig.params.push(AbiParam::new(I64));
-        }
-        sig.returns.push(AbiParam::new(I32));
+        let sig = Self::block_signature();
         let name = format!("page{}", self.functions);
         self.functions += 1;
-        let id = self
-            .module
-            .declare_function(&name, Linkage::Local, &sig)
-            .ok()?;
-        self.ctx.func.signature = sig;
+        self.ctx.func.signature = sig.clone();
         let target = self.module.target_config();
         let translated = {
             let mut b = FunctionBuilder::new(&mut self.ctx.func, &mut self.fctx);
-            let ok = Translator::new(&mut b, locals, h, cached, bases)
+            let ok = Translator::new(&mut b, target.default_call_conv, locals, h, cached, bases)
                 .run(body)
                 .is_some();
             if ok {
@@ -662,6 +699,15 @@ impl Compiler {
             self.module.clear_context(&mut self.ctx);
             return None;
         }
+        self.define(&name, &sig)
+    }
+
+    /// Compile what `ctx` holds into the module, as `name`.
+    fn define(&mut self, name: &str, sig: &Signature) -> Option<(*const u8, usize)> {
+        let id = self
+            .module
+            .declare_function(name, Linkage::Local, sig)
+            .ok()?;
         code_writable(true);
         let defined = self.module.define_function(id, &mut self.ctx);
         // Code that runs where it was written may refer to other addresses; elsewhere it must
@@ -777,7 +823,9 @@ struct Translator<'a, 'b> {
     unreachable: bool,
     /// Blocks opened inside unreachable code.
     skipped: u32,
-    sigs: [Option<SigRef>; 4],
+    sigs: [Option<SigRef>; 5],
+    /// The calling convention of the helpers.
+    host: CallConv,
     /// The fields whose values are remembered, and what is known of them here.
     cached: &'a [Cached],
     known: Known,
@@ -858,6 +906,7 @@ impl Reader<'_> {
 impl<'a, 'b> Translator<'a, 'b> {
     fn new(
         b: &'a mut FunctionBuilder<'b>,
+        host: CallConv,
         locals: &[(u32, u8)],
         h: &'a Helpers,
         cached: &'a [Cached],
@@ -900,7 +949,8 @@ impl<'a, 'b> Translator<'a, 'b> {
             }],
             unreachable: false,
             skipped: 0,
-            sigs: [None; 4],
+            sigs: [None; 5],
+            host,
             cached,
             known: Known::new(),
             consts: std::collections::HashMap::new(),
@@ -1120,13 +1170,13 @@ impl<'a, 'b> Translator<'a, 'b> {
         if let Some(s) = self.sigs[i] {
             return s;
         }
-        let call_conv = self.b.func.signature.call_conv;
-        let mut s = cranelift_codegen::ir::Signature::new(call_conv);
+        let mut s = Signature::new(self.host);
         let (params, ret): (&[Type], Option<Type>) = match i {
             0 => (&[I64, I32], Some(I64)),
             1 => (&[I64, I32, I64], None),
             2 => (&[I32, I64], Some(I32)),
-            _ => (&[I32, I64, I64, I64], Some(I64)),
+            3 => (&[I32, I64, I64, I64], Some(I64)),
+            _ => (&[I32, I64, I64, I64], None),
         };
         s.params.extend(params.iter().map(|&t| AbiParam::new(t)));
         s.returns.extend(ret.map(AbiParam::new));
@@ -1143,6 +1193,7 @@ impl<'a, 'b> Translator<'a, 'b> {
             1 => (1, self.h.write, 3),
             2 => (2, self.h.interp, 2),
             3 => (3, self.h.fp3, 4),
+            4 => (4, self.h.flags, 4),
             _ => return None,
         };
         let sig = self.sig(i);
@@ -1379,6 +1430,15 @@ impl<'a, 'b> Translator<'a, 'b> {
             },
             0x05 => self.else_()?,
             0x0b => self.end()?,
+            0x0c => {
+                let depth = r.leb_u()? as usize;
+                self.flush();
+                let args = self.branch_args(depth)?;
+                let target = self.target(depth)?;
+                self.b.ins().jump(target, &args);
+                self.reaches(depth)?;
+                self.unreachable = true;
+            },
             0x0d => {
                 let depth = r.leb_u()? as usize;
                 let c = self.pop()?;
@@ -1427,6 +1487,21 @@ impl<'a, 'b> Translator<'a, 'b> {
             0x10 => {
                 let f = r.leb_u()?;
                 self.call(f)?;
+            },
+            0x13 => {
+                // To another function of this CPU, given what this one was: its regions are the same,
+                // as the jump cache is that of one EL
+                r.leb_u()?;
+                r.leb_u()?;
+                let function = self.pop()?;
+                let pc = self.pop()?;
+                self.flush();
+                let mut args = vec![pc];
+                args.extend(self.bases.iter().map(|b| b.2));
+                let sig = self.b.func.signature.clone();
+                let sig = self.b.import_signature(sig);
+                self.b.ins().return_call_indirect(sig, function, &args);
+                self.unreachable = true;
             },
             0x1a => {
                 self.pop()?;
@@ -1566,7 +1641,7 @@ fn immediates(op: u8, r: &mut Reader) -> Option<()> {
                 r.leb_u()?;
             }
         },
-        0x28..=0x3e => {
+        0x13 | 0x28..=0x3e => {
             r.leb_u()?;
             r.leb_u()?;
         },

@@ -182,7 +182,7 @@ impl Gen<'_> {
     ) -> bool {
         use crate::advsimd::Fp3;
         let fused = matches!(op, Fp3::Fmla | Fp3::Fmls);
-        if !matches!(op, Fp3::Add | Fp3::Sub | Fp3::Mul | Fp3::Div) && !(fused && self.fma) {
+        if !matches!(op, Fp3::Add | Fp3::Sub | Fp3::Mul | Fp3::Div) && !(fused && self.options.native) {
             return false;
         }
         self.fpcr_unusual();
@@ -556,7 +556,7 @@ impl Gen<'_> {
         let fused = insn & 0xffc0_0000 == 0x1f40_0000;
         let op = field(insn, 12, 4);
         if fused {
-            if !self.fma {
+            if !self.options.native {
                 return false;
             }
         } else if insn & 0xffe0_0c00 != 0x1e60_0800 || !matches!(op, 0 | 1 | 8) {
