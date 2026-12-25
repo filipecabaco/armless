@@ -14,7 +14,7 @@
 #                   landing page's snippet; the version; whether the machines are in the build
 #   _out/static/    site/static as it is (scripts, styles, fonts, and demo/: the machines)
 
-Mix.install([{:mdex, "~> 0.13"}])
+Mix.install([{:mdex, "~> 0.16.0"}, {:mdex_native, "~> 0.5.0"}])
 
 defmodule Site.Build do
   @repo "https://github.com/filipecabaco/armless"
