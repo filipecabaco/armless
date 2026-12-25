@@ -137,6 +137,143 @@ fn branches_to_tagged_addresses_go_to_the_clean_ones() {
     }
 }
 
+// ------------------------------------------------------------- code that goes from module to module
+
+/// blr x1; subs x11, x11, #1; b.ne .-8; hlt #1
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
+const CALLS: [u32; 4] = [0xd63f_0020, 0xf100_056b, 0x54ff_ffc1, 0xd440_0020];
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
+const RET: u32 = 0xd65f_03c0;
+
+/// `CALLS` at CODE, `n` times round, until what it runs is compiled and goes on by itself.
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
+fn calls(c: &mut C, n: u64) {
+    c.pc = CODE;
+    c.x[11] = n;
+    c.jit_entry = true;
+    assert_eq!(run(c), StopReason::Halt(1));
+    c.wait_native_jit();
+}
+
+/// A machine that ran `CALLS` into the page at VA 0x4000_5000, mapped to 0x20_0000, until both pages
+/// were compiled and called each other without the run loop. Its PTE is at the address returned.
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
+fn linked() -> Option<(C, u64, u64)> {
+    // (not in the jump cache entry of CODE, which would drop it each time)
+    const VA: u64 = 0x4000_5000;
+    assert_ne!(crate::jit::gen::jc_index(VA), crate::jit::gen::jc_index(CODE));
+    let mut c = C::new(16 << 20, TestHost::default());
+    // The first GiB on itself; VA's page: valid, accessed, not global
+    put(&c, TABLE, 1 | AF);
+    put(&c, TABLE + 8 * (VA >> 30), (TABLE + 0x1000) | 3);
+    put(&c, TABLE + 0x1000 + 8 * ((VA >> 21) & 0x1ff), (TABLE + 0x2000) | 3);
+    let pte = TABLE + 0x2000 + 8 * ((VA >> 12) & 0x1ff);
+    put(&c, pte, 0x20_0000 | 3 | AF | 1 << 11);
+    mmu_on(&mut c, TCR);
+    program(&c.machine, CODE, &CALLS);
+    program(&c.machine, 0x20_0000, &[0xd280_0022, RET]); // mov x2, #1
+    program(&c.machine, 0x30_0000, &[0xd280_0042, RET]); // mov x2, #2
+    if !c.enable_native_jit() {
+        return None;
+    }
+    c.jit.threshold = 4;
+    c.x[1] = VA;
+    for _ in 0..4 {
+        calls(&mut c, 100);
+    }
+    let runs = c.jit.block_runs;
+    calls(&mut c, 100);
+    assert!(c.jit.block_runs - runs < 20, "{} runs: not linked", c.jit.block_runs - runs);
+    assert_eq!(c.x[2], 1);
+    Some((c, VA, pte))
+}
+
+/// What compiled code goes on in is what its address translates to now, not what it did.
+#[test]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
+fn linked_code_goes_where_the_address_is_mapped_now() {
+    let Some((mut c, va, pte)) = linked() else { return };
+    // Mapped to the other page
+    put(&c, pte, 0x30_0000 | 3 | AF | 1 << 11);
+    c.tlb_flush_page(va >> 12);
+    calls(&mut c, 1);
+    assert_eq!(c.x[2], 2);
+    for _ in 0..4 {
+        calls(&mut c, 100);
+    }
+    assert_eq!(c.x[2], 2);
+    // Another address space, whose tables have the first page there
+    put(&c, pte, 0x20_0000 | 3 | AF | 1 << 11);
+    c.tlb_flush();
+    calls(&mut c, 100);
+    assert_eq!(c.x[2], 1);
+    // Mapped nowhere: a fault
+    put(&c, pte, 0);
+    c.tlb_flush_page(va >> 12);
+    c.sys.vbar = 0x8000;
+    program(&c.machine, 0x8200, &[0xd440_0040]); // hlt #2
+    (c.pc, c.x[11], c.jit_entry) = (CODE, 3, true);
+    assert_eq!(run(&mut c), StopReason::Halt(2));
+    assert_eq!((c.sys.esr >> 26, c.sys.far), (crate::cpu::ec::IABT_CUR as u64, va));
+}
+
+/// Nor does it go on in code that was rewritten since.
+#[test]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
+fn linked_code_goes_on_in_what_was_written_last() {
+    let Some((mut c, _, _)) = linked() else { return };
+    program(&c.machine, 0x20_0000, &[0xd280_0062]); // mov x2, #3
+    c.jit.code_written(0x20_0000, 4);
+    calls(&mut c, 1);
+    assert_eq!(c.x[2], 3);
+    for _ in 0..4 {
+        calls(&mut c, 100);
+        assert_eq!(c.x[2], 3);
+    }
+}
+
+/// EL1's code is not found from EL0, in particular through an address with the low bits set, which a
+/// cache of code tagged with them and the exception level would take for one of EL1's.
+#[test]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
+fn linked_code_of_el1_is_not_reached_from_el0() {
+    const AT: u64 = 0x3000;
+    let mut c = C::new(16 << 20, TestHost::default());
+    program(&c.machine, CODE, &CALLS);
+    // mrs x2, TPIDR_EL1, which EL0 can't; ret
+    program(&c.machine, AT, &[0xd538_d082, RET]);
+    program(&c.machine, 0x4000, &[0x9100_0442, RET]); // add x2, x2, #1; ret
+    if !c.enable_native_jit() {
+        return;
+    }
+    c.jit.threshold = 4;
+    c.sys.tpidr_el1 = 0x5ec2e7;
+    c.x[1] = AT;
+    for _ in 0..4 {
+        calls(&mut c, 100);
+    }
+    assert_eq!(c.x[2], 0x5ec2e7);
+    let el0 = |c: &mut C| (c.el, c.spsel) = (0, false);
+    for low in 0..4 {
+        // The caller compiled and linked at EL0
+        c.x[1] = 0x4000;
+        c.sys.vbar = 0x8000;
+        for _ in 0..4 {
+            el0(&mut c);
+            calls(&mut c, 100);
+        }
+        // Then what it may not run, or may not even go to
+        el0(&mut c);
+        (c.x[1], c.x[2]) = (AT | low, 0);
+        program(&c.machine, 0x8400, &[0xd440_0040]); // hlt #2
+        (c.pc, c.x[11], c.jit_entry) = (CODE, 3, true);
+        assert_eq!(run(&mut c), StopReason::Halt(2), "low bits {low}");
+        let ec = if low == 0 { crate::cpu::ec::UNKNOWN } else { crate::cpu::ec::PC_ALIGN };
+        assert_eq!((c.sys.esr >> 26, c.sys.elr), (ec as u64, AT | low), "low bits {low}");
+        assert_eq!(c.x[2], 0, "low bits {low}");
+    }
+}
+
 // ------------------------------------------------------------- walks
 
 #[test]

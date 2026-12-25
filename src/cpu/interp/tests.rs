@@ -671,6 +671,11 @@ impl Rng {
 /// flags and pc, wherever the run ends (in the middle of a page, between a compare and its branch, in the
 /// first instruction of a page that a branch led to), and the budget is the exact one.
 fn paged_vs_execute(tier: Tier, seed: u64, programs: usize) {
+    paged_vs_execute_regs(tier, seed, programs, false)
+}
+
+/// `regs`: compiled with the general registers in locals (`jit::gen::Options::regs`).
+fn paged_vs_execute_regs(tier: Tier, seed: u64, programs: usize, regs: bool) {
     const EDGES: [u64; 8] = [
         0,
         1,
@@ -690,6 +695,7 @@ fn paged_vs_execute(tier: Tier, seed: u64, programs: usize) {
         let mut b = Cpu::new(4 << 20, Takes);
         a.sys.cpacr = 3 << 20;
         b.sys.cpacr = 3 << 20;
+        a.jit.regs = regs;
         match tier {
             Tier::Off => {},
             Tier::Stub => {
@@ -792,6 +798,7 @@ fn the_loop_agrees_with_execute_on_programs_of_several_pages_with_compiles_in_fl
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
 fn the_loop_agrees_with_execute_on_programs_of_several_pages_with_the_native_jit() {
     paged_vs_execute(Tier::Native, 0x7c3a_9e15_b2d8_4f61, 25);
+    paged_vs_execute_regs(Tier::Native, 0x1f83_d9ab_fb41_bd6b, 25, true);
 }
 
 /// Two pages that branch to each other, run with every budget up to a few laps: the budget is exact, and

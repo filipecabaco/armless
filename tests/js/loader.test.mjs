@@ -255,14 +255,34 @@ test("a WebSocket message is consumed once it has left the socket", async () => 
 });
 
 /** armless.js as a page loads it: no `process`, so redirects are the browser's to follow. */
-function page() {
+function page(more = {}) {
   const context = vm.createContext({
+    WebAssembly, ...more,
     URL, Headers, TextEncoder, TextDecoder, AbortController, setTimeout, clearTimeout, console, queueMicrotask,
     location: { protocol: "https:", origin: "https://page.test", href: "https://page.test/" },
   });
   vm.runInContext(fs.readFileSync(path.join(root, "js/armless.js"), "utf8"), context);
   return context.Armless;
 }
+
+test("compiled code is linked where tail calls work", () => {
+  const safari = (version, os = "Macintosh; Intel Mac OS X 10_15_7") =>
+    `Mozilla/5.0 (${os}) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/${version} Safari/605.1.15`;
+  const links = (userAgent, option, wasm = WebAssembly) =>
+    page({ navigator: { userAgent }, WebAssembly: wasm })._jit_links(option);
+  const chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
+  for (const agent of [chrome, safari("18.2"), safari("26.4"), safari("27.3"), safari("27.10")]) assert.equal(links(agent), true, agent);
+  // WebKit bug 325447
+  for (const version of ["27.0", "27.1", "27.2", "27.2.1"]) assert.equal(links(safari(version)), false, version);
+  // (another browser on iOS has the system's WebKit)
+  const chrome_ios = "Mozilla/5.0 (iPhone; CPU iPhone OS 27_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/143.0 Mobile/15E148 Safari/604.1";
+  assert.equal(links(chrome_ios), false);
+  assert.equal(links(safari("27.1"), true), true, "asked for");
+  assert.equal(links(chrome, false), false, "asked not to");
+  const none = { validate: () => false };
+  assert.equal(links(chrome, undefined, none), false, "no tail calls");
+  assert.equal(links(chrome, true, none), false, "no tail calls, though asked for");
+});
 
 test("in a browser, what a redirect to a refused place answered stays from the guest", async () => {
   const Page = page();

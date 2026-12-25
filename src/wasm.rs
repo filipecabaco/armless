@@ -1096,6 +1096,12 @@ pub extern "C" fn armless_jit_fp3(op: i32, x: i64, y: i64, d: i64) -> i64 {
     cpu().jit_helper_fp3(op as u32, x as u64, y as u64, d as u64) as i64
 }
 
+/// The flags a JIT block kept in locals, where it leaves (`Cpu::jit_helper_flags`).
+#[no_mangle]
+pub extern "C" fn armless_jit_flags(code: i32, x: i64, y: i64, r: i64) {
+    cpu().jit_helper_flags(code, x as u64, y as u64, r as u64)
+}
+
 /// Interpret one instruction on behalf of a JIT block.
 #[no_mangle]
 pub extern "C" fn armless_jit_interp(insn: i32, pc: i64) -> i32 {
@@ -1117,6 +1123,13 @@ pub extern "C" fn armless_jit_config(enabled: u32, threshold: u32) {
         c.jit.threshold = threshold;
     }
     c.jit.flush_all();
+}
+
+/// Whether JIT blocks go on in other blocks' modules by tail calls (`Jit::set_link`): only where
+/// WebAssembly has them. Off until turned on.
+#[no_mangle]
+pub extern "C" fn armless_jit_link(on: u32) {
+    cpu().jit.set_link(on != 0);
 }
 
 /// Take a JIT profile (`jit::profile::write`) to compile with `armless_jit_prewarm_some`, in place of

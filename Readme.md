@@ -135,7 +135,8 @@ vm.on("stop", ({ reason, code }) => console.log(reason, code)); // "exit", 0
 | `console` | virtio-console on or off (default on) |
 | `free_page_reporting` | a virtio-balloon that zeroes the memory the guest's kernel reports free, so snapshots leave it out (default off; a snapshot restores only onto the devices it was saved with; the kernel needs CONFIG_VIRTIO_BALLOON and CONFIG_PAGE_REPORTING) |
 | `mac` | the NIC's MAC address, `"aa:bb:cc:dd:ee:ff"` |
-| `jit`, `jit_threshold` | the wasm JIT on or off (default on) and how often a block runs before it is compiled |
+| `jit`, `jit_threshold` | the wasm JIT on or off (default on) and how often a block runs before it is compiled (default 2048) |
+| `jit_link` | whether compiled pages go on in one another by WebAssembly tail calls, instead of returning to the run loop: by default where the browser has them (Chrome 112, Firefox 121, Safari 18.2), except Safari 27.0 to 27.2, which could crash on them |
 | `jit_profile` | with `initial_state` and one CPU: a JIT profile (URL or bytes) of an earlier run of the same snapshot, from `vm.jit_profile()` or natively from `Runner::jit_profile`. Its code compiles in the background once the machine runs, instead of when it gets hot; a page that holds other code now is skipped |
 | `autostart` | run as soon as it is set up (default true); otherwise call `run()` |
 | `debug` | off by default. On, the machine samples its memory every few seconds and where it moves (loaded, restored, a save), keeps the last 400 in `vm.debug.samples` and emits them as `memory` events; see `memory_report()` |
@@ -309,8 +310,10 @@ depend on it too) links no Cranelift).
 [docs/armless.md](docs/armless.md) has the design in full; the main points:
 
 - **Interpreter and JIT.** The interpreter decodes and runs instructions. Hot entries (1024
-  runs by default, `ARMLESS_JIT_THRESHOLD`) are compiled a page at a time: to WebAssembly
-  in the browser, to host code with Cranelift natively, on a compiler thread per CPU.
+  runs by default, 2048 in the browser, `ARMLESS_JIT_THRESHOLD`) are compiled a page at a
+  time: to WebAssembly in the browser, to host code with Cranelift natively, on a compiler
+  thread per CPU. Compiled pages go on in one another by tail calls (`ARMLESS_JIT_LINK=0`
+  turns that off natively).
   Compiled code covers the integer instructions, SIMD&FP loads and stores, the common
   integer NEON operations, scalar floating point (inline when FPCR is as Linux runs it and
   the numbers are ordinary), and in-page indirect branches. Vector floating point runs lane

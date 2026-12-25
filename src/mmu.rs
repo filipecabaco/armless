@@ -190,6 +190,7 @@ impl<H: Host> Cpu<H> {
     /// A TTBR write: the main TLB keeps its entries, tagged with their ASIDs (the guest
     /// invalidates what it changes); the untagged fast tables are dropped.
     pub fn ttbr_changed(&mut self) {
+        self.jit.jc_clear();
         self.fast[0].flush();
         self.fast[1].flush();
     }
@@ -373,6 +374,7 @@ impl<H: Host> Cpu<H> {
     }
 
     pub fn tlb_flush(&mut self) {
+        self.jit.jc_clear();
         self.tlb.flush();
         self.fast[0].flush();
         self.fast[1].flush();
@@ -391,6 +393,7 @@ impl<H: Host> Cpu<H> {
         if e.tag != u64::MAX && e.tag & PAGE_MASK == page & PAGE_MASK {
             e.tag = u64::MAX;
         }
+        self.jit.jc_clear();
         for f in self.fast.iter_mut() {
             f.forget_page(page & PAGE_MASK, PAGE_MASK);
         }

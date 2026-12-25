@@ -686,3 +686,34 @@ test("spawn: a job at work isn't the program going quiet, one waiting for its st
     vm.destroy();
   }
 });
+
+// ------------------------------------------------------------------ the JIT
+
+/** Calls a function on another page 5 million times, which adds 3 to x0: the exit code */
+function calls_prog() {
+  const p = new Prog();
+  p.put(0x100, new Uint8Array(new Uint32Array([0x91000c00, 0xd65f03c0]).buffer)); // add x0, x0, #3; ret
+  p.arg(1, D(0x100));
+  p.li(11, 5_000_000);
+  p.li(0, 0);
+  p.code.push(0xd63f0020, 0xf100056b, 0x54ffffc1); // blr x1; subs x11, x11, #1; b.ne back 2
+  return p.exit_x0().elf();
+}
+
+test("compiled pages go on in one another, unless jit_link is off", async () => {
+  const entries = {};
+  for (const jit_link of [undefined, true, false]) {
+    const vm = new Armless({
+      wasm, memory_mb: 64, autostart: false, jit_link, jit_threshold: 64, filesystem: filesystem({ calls: calls_prog() }),
+      user: { argv: ["/bin/calls"] },
+    });
+    await vm.ready;
+    const stopped = new Promise((r) => vm.on("stop", r));
+    vm.run();
+    assert.equal((await stopped).code, 15_000_000, `jit_link: ${jit_link}`);
+    entries[jit_link] = vm.exports.armless_jit_stat(2);
+    vm.destroy();
+  }
+  assert.ok(entries.true * 20 < entries.false, `entries into compiled code: ${JSON.stringify(entries)}`);
+  assert.ok(entries.undefined * 20 < entries.false, `entries into compiled code: ${JSON.stringify(entries)}`);
+});

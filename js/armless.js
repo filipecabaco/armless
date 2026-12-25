@@ -200,7 +200,7 @@
       const compiled = [];
       const table = new WebAssembly.Table({ element: "anyfunc", initial: msg.table_size });
       let exports = null;
-      const jit_imports = { m: memory };
+      const jit_imports = { m: memory, t: table };
       const env = {
         memory,
         __indirect_function_table: table,
@@ -259,6 +259,8 @@
       jit_imports.armless_jit_write = exports.armless_jit_write;
       jit_imports.armless_jit_interp = exports.armless_jit_interp;
       jit_imports.armless_jit_fp3 = exports.armless_jit_fp3;
+      jit_imports.armless_jit_flags = exports.armless_jit_flags;
+      exports.armless_jit_link(msg.jit_link ? 1 : 0);
       exports.armless_jit_config(msg.jit ? 1 : 0, msg.jit_threshold | 0);
       const mem32 = new Int32Array(memory.buffer);
       const wake = exports.armless_smp_wake_addr(index) >>> 2;
@@ -312,6 +314,21 @@
       Atomics.notify(ctrl, 3);
       post({ t: "exit" });
     }
+  }
+
+  /**
+   * Whether JIT modules may go on in one another by tail calls (the `jit_link` option, by default where
+   * they work). WebKit of Safari 27.0 to 27.2 could crash on a tail call into another instance
+   * (https://bugs.webkit.org/show_bug.cgi?id=325447), so not there.
+   */
+  function jit_links(option) {
+    if (option === false) return false;
+    // (module (type (func)) (func (type 0) (return_call 0)))
+    const tail_calls = WebAssembly.validate(new Uint8Array(
+      [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 18, 0, 11]));
+    if (option === true || !tail_calls) return tail_calls;
+    const agent = globalThis.navigator?.userAgent ?? "";
+    return !(/\bVersion\/27\.[0-2]\b.*\bSafari\//.test(agent) || /\b(iPhone|CPU) OS 27_[0-2]\b/.test(agent));
   }
 
   function worker_source() {
@@ -630,8 +647,10 @@
       }
       this._jit_imports = {
         m: this.memory,
+        t: this.table,
         armless_jit_read: e.armless_jit_read,
         armless_jit_write: e.armless_jit_write,
+        armless_jit_flags: e.armless_jit_flags,
         armless_jit_interp: e.armless_jit_interp,
         armless_jit_fp3: e.armless_jit_fp3,
       };
@@ -646,6 +665,7 @@
       let mac = 0;
       if (o.mac) mac = this._copy_in(Uint8Array.from(o.mac.split(":").map((x) => parseInt(x, 16))));
       if (e.armless_create(o.memory_mb, this.cpus, flags, mac) !== 0) throw new Error("armless: " + this._error());
+      e.armless_jit_link(o.jit && jit_links(o.jit_link) ? 1 : 0);
       e.armless_jit_config(o.jit ? 1 : 0, o.jit_threshold | 0);
       if (o.debug) {
         // Off by default: samples of the memory, every few seconds and where it moves (see memory_report)
@@ -1355,6 +1375,7 @@
           stack_top: stack + STACK_SIZE, tls, ctrl: this._ctrl.buffer, stats: this._stats.buffer,
           time_origin: performance.timeOrigin, table_size: TABLE_SIZE,
           jit: this.options.jit, jit_threshold: this.options.jit_threshold | 0, budget: BUDGET,
+          jit_link: this.options.jit && jit_links(this.options.jit_link),
           banks: this._banks || null,
         });
       }
@@ -2151,6 +2172,7 @@
   Armless.private_host = private_host;
   Armless._web_options = web_options; // for tests
 
+  Armless._jit_links = jit_links; // (for its test)
   root.Armless = Armless;
   if (typeof module === "object" && module.exports) module.exports = { Armless };
 })(typeof globalThis !== "undefined" ? globalThis : this);
