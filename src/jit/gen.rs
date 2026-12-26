@@ -80,16 +80,15 @@ pub struct Layout {
     /// The jump cache of this EL and SPSel (`Jit::jc`): where code leaves its module for a PC that has
     /// one, it goes there by a tail call. 0: every exit returns to the run loop.
     pub jc: u64,
+    /// Its entries, a power of two.
+    pub jc_entries: usize,
 }
 
-/// Entries of a jump cache (a power of two): 16 bytes each, the PC (u64::MAX: none) and the function
-/// that has it (the table index in the browser, the address natively).
-pub const JC_ENTRIES: usize = 4096;
-
-/// The jump cache's entry for `pc`. `translate_page_code` emits the same sum.
+/// The entry for `pc` of a jump cache of `entries` (a power of two): 16 bytes each, the PC (u64::MAX:
+/// none) and the function that has it (the table index in the browser, the address natively). `translate_page_code` emits the same sum.
 #[inline(always)]
-pub fn jc_index(pc: u64) -> usize {
-    (((pc >> 2) ^ (pc >> 13)) as usize) & (JC_ENTRIES - 1)
+pub fn jc_index(pc: u64, entries: usize) -> usize {
+    (((pc >> 2) ^ (pc >> 13)) as usize) & (entries - 1)
 }
 
 // What a block returns, and what the interpreter helper returns to it (a non-zero one ends the
@@ -955,7 +954,7 @@ impl Gen<'_> {
     fn load(&mut self, size: u32) {
         let l = *self.l;
         self.tlb_probe(l.read_tag, size);
-        self.c.if_(I64);
+        self.c.if_hint(I64, true);
         {
             self.host_addr(l.read_base);
             match size {
@@ -979,7 +978,7 @@ impl Gen<'_> {
     fn store(&mut self, size: u32) {
         let l = *self.l;
         self.tlb_probe_unarmed(l.write_tag, size);
-        self.c.if_(EMPTY);
+        self.c.if_hint(EMPTY, true);
         {
             self.host_addr(l.write_base);
             self.c.get(DATA);
@@ -1006,7 +1005,7 @@ impl Gen<'_> {
     fn load_two(&mut self, size: u32, a: u32, b: u32) {
         let l = *self.l;
         self.tlb_probe(l.read_tag, 2 * size);
-        self.c.if_(EMPTY);
+        self.c.if_hint(EMPTY, true);
         {
             self.host_addr(l.read_base);
             self.c.set(IDX);
@@ -1039,7 +1038,7 @@ impl Gen<'_> {
     fn store_two(&mut self, size: u32, a: u32, b: u32) {
         let l = *self.l;
         self.tlb_probe_unarmed(l.write_tag, 2 * size);
-        self.c.if_(EMPTY);
+        self.c.if_hint(EMPTY, true);
         {
             self.host_addr(l.write_base);
             self.c.set(IDX);
@@ -1096,8 +1095,6 @@ impl Gen<'_> {
             return;
         }
         self.c.get(IDX);
-        self.c.i32c(2);
-        self.c.i32_shl();
         self.c.i32_load(if tags == l.read_tag { l.read_base } else { l.write_base });
         self.c.i32c(0xfff);
         self.c.i32_and();
@@ -1128,9 +1125,9 @@ impl Gen<'_> {
         self.c.i32_wrap_i64();
         self.c.i32c(crate::cpu::FAST_ENTRIES as i32 - 1);
         self.c.i32_and();
-        self.c.tee(IDX);
-        self.c.i32c(3);
+        self.c.i32c(std::mem::size_of::<crate::cpu::FastPage>().trailing_zeros() as i32);
         self.c.i32_shl();
+        self.c.tee(IDX);
         self.c.i64_load(tags);
         self.c.get(VA);
         if size > 1 {
@@ -1144,8 +1141,6 @@ impl Gen<'_> {
     /// Push the i32 host offset (page base + VA & 0xfff), relative to `mem`.
     fn host_addr(&mut self, bases: u64) {
         self.c.get(IDX);
-        self.c.i32c(2);
-        self.c.i32_shl();
         self.c.i32_load(bases);
         self.c.get(VA);
         self.c.i32_wrap_i64();
@@ -1159,7 +1154,7 @@ impl Gen<'_> {
         let l = *self.l;
         self.c.i32c(0);
         self.c.i32_load8_u(l.pending);
-        self.c.if_(EMPTY);
+        self.c.if_hint(EMPTY, false);
         self.flush_flags();
         let off = self.off;
         self.store_pc(|g| g.pc_at(off));
@@ -1190,7 +1185,7 @@ impl Gen<'_> {
         self.c.call(H_INTERP);
         self.valid = 0;
         self.c.tee(ST);
-        self.c.if_(EMPTY);
+        self.c.if_hint(EMPTY, false);
         let k = self.k + 1;
         self.count(k);
         self.c.get(ST);
@@ -3578,7 +3573,7 @@ pub fn translate_page_code(
         g.c.i64_shr_u();
         g.c.i64_xor();
         g.c.i32_wrap_i64();
-        g.c.i32c(JC_ENTRIES as i32 - 1);
+        g.c.i32c(layout.jc_entries as i32 - 1);
         g.c.i32_and();
         g.c.i32c(4);
         g.c.i32_shl();
@@ -3596,7 +3591,7 @@ pub fn translate_page_code(
         g.c.i32_load8_u(layout.irq_dirty);
         g.c.i32_eqz();
         g.c.i32_and();
-        g.c.if_(EMPTY);
+        g.c.if_hint(EMPTY, true);
         g.c.get(L_PC);
         g.c.get(IDX);
         if options.native {

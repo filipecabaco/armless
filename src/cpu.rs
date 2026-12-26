@@ -307,15 +307,28 @@ fn each_filled(filled: &[u16], chunks: u64, mut f: impl FnMut(usize)) {
     }
 }
 
+/// An entry of the fast tables: a page the guest reads and one it writes, of the same low bits. The
+/// tags are virtual page numbers (u64::MAX: none). One entry is one line of the cache, and compiled
+/// code finds all of it with one index.
+#[derive(Clone, Copy)]
+#[repr(C, align(32))]
+pub(crate) struct FastPage {
+    pub(crate) read_tag: u64,
+    pub(crate) write_tag: u64,
+    /// RAM pages, as `ram::fast_base` keeps them (u32 in every build: the JIT's code reads them
+    /// as 4-byte entries).
+    pub(crate) read_base: u32,
+    pub(crate) write_base: u32,
+}
+
+impl FastPage {
+    const NONE: FastPage = FastPage { read_tag: u64::MAX, write_tag: u64::MAX, read_base: 0, write_base: 0 };
+}
+
 /// Virtual page -> the RAM page it maps to, for pages known to be RAM
 /// with the needed permission at one exception level.
 pub(crate) struct FastTlb {
-    read_tag: Vec<u64>,
-    /// RAM pages, as `ram::fast_base` keeps them (u32 in every build: the JIT's code reads them
-    /// as 4-byte entries).
-    read_base: Vec<u32>,
-    write_tag: Vec<u64>,
-    write_base: Vec<u32>,
+    pub(crate) pages: Vec<FastPage>,
     pub(crate) code_page: u64,
     pub(crate) code_base: u64,
     code_tag: Vec<u64>,
@@ -331,11 +344,13 @@ pub(crate) struct FastTlb {
 
 impl FastTlb {
     fn new() -> FastTlb {
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut pages = Vec::with_capacity(FAST_ENTRIES);
+        #[cfg(target_arch = "wasm32")]
+        let mut pages = crate::heap::low(crate::heap::LOW_TABLE, crate::heap::LOW_END, FAST_ENTRIES);
+        pages.resize(FAST_ENTRIES, FastPage::NONE);
         FastTlb {
-            read_tag: vec![u64::MAX; FAST_ENTRIES],
-            read_base: vec![0; FAST_ENTRIES],
-            write_tag: vec![u64::MAX; FAST_ENTRIES],
-            write_base: vec![0; FAST_ENTRIES],
+            pages,
             code_page: u64::MAX,
             code_base: 0,
             code_tag: vec![u64::MAX; CODE_ENTRIES],
@@ -349,8 +364,8 @@ impl FastTlb {
     #[inline]
     fn fill_read(&mut self, page: u64, base: u64) {
         let i = page as usize & (FAST_ENTRIES - 1);
-        self.read_tag[i] = page;
-        self.read_base[i] = crate::ram::fast_base(base);
+        self.pages[i].read_tag = page;
+        self.pages[i].read_base = crate::ram::fast_base(base);
         self.filled(i);
     }
 
@@ -358,8 +373,8 @@ impl FastTlb {
     #[inline]
     fn fill_write(&mut self, page: u64, base: u64) {
         let i = page as usize & (FAST_ENTRIES - 1);
-        self.write_tag[i] = page;
-        self.write_base[i] = crate::ram::fast_base(base);
+        self.pages[i].write_tag = page;
+        self.pages[i].write_base = crate::ram::fast_base(base);
         self.filled(i);
     }
 
@@ -374,8 +389,8 @@ impl FastTlb {
     pub(crate) fn flush(&mut self) {
         // Only filled slots hold entries: a context switch clears what it filled, not the table
         each_filled(&self.filled, self.chunks, |i| {
-            self.read_tag[i] = u64::MAX;
-            self.write_tag[i] = u64::MAX;
+            self.pages[i].read_tag = u64::MAX;
+            self.pages[i].write_tag = u64::MAX;
         });
         self.filled.clear();
         self.chunks = 0;
@@ -387,11 +402,11 @@ impl FastTlb {
     pub(crate) fn forget_page(&mut self, page: u64, mask: u64) {
         let i = page as usize & (FAST_ENTRIES - 1);
         // The slot is chosen by the low page bits, which `mask` keeps.
-        if self.read_tag[i] & mask == page {
-            self.read_tag[i] = u64::MAX;
+        if self.pages[i].read_tag & mask == page {
+            self.pages[i].read_tag = u64::MAX;
         }
-        if self.write_tag[i] & mask == page {
-            self.write_tag[i] = u64::MAX;
+        if self.pages[i].write_tag & mask == page {
+            self.pages[i].write_tag = u64::MAX;
         }
         if self.code_page & mask == page {
             self.code_page = u64::MAX;
@@ -407,38 +422,29 @@ impl FastTlb {
         let base = crate::ram::fast_base(base);
         // Only filled slots can hold an entry
         each_filled(&self.filled, self.chunks, |i| {
-            if self.write_tag[i] != u64::MAX && self.write_base[i] == base {
-                self.write_tag[i] = u64::MAX;
+            if self.pages[i].write_tag != u64::MAX && self.pages[i].write_base == base {
+                self.pages[i].write_tag = u64::MAX;
             }
         });
     }
 
     pub(crate) fn read_tag_ptr(&self) -> *const u8 {
-        self.read_tag.as_ptr() as *const u8
+        self.pages.as_ptr() as *const u8
     }
     pub(crate) fn read_base_ptr(&self) -> *const u8 {
-        self.read_base.as_ptr() as *const u8
+        self.read_tag_ptr().wrapping_add(std::mem::offset_of!(FastPage, read_base))
     }
     pub(crate) fn write_tag_ptr(&self) -> *const u8 {
-        self.write_tag.as_ptr() as *const u8
+        self.read_tag_ptr().wrapping_add(std::mem::offset_of!(FastPage, write_tag))
     }
     pub(crate) fn write_base_ptr(&self) -> *const u8 {
-        self.write_base.as_ptr() as *const u8
+        self.read_tag_ptr().wrapping_add(std::mem::offset_of!(FastPage, write_base))
     }
 
-    /// The four tables compiled code reads, as (start, bytes): read tags, read bases, write tags,
-    /// write bases. They are allocated once and never move.
+    /// The table compiled code reads, as (start, bytes). It is allocated once and never moves.
     #[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
-    pub(crate) fn tables(&self) -> [(u64, u64); 4] {
-        fn span<T>(v: &[T]) -> (u64, u64) {
-            (v.as_ptr() as u64, std::mem::size_of_val(v) as u64)
-        }
-        [
-            span(&self.read_tag),
-            span(&self.read_base),
-            span(&self.write_tag),
-            span(&self.write_base),
-        ]
+    pub(crate) fn table(&self) -> (u64, u64) {
+        (self.pages.as_ptr() as u64, std::mem::size_of_val(&self.pages[..]) as u64)
     }
 }
 
@@ -1730,10 +1736,10 @@ impl<H: Host> Cpu<H> {
         if !unpriv && off + size as u64 <= 0x1000 {
             let f = &self.fast[self.el as usize];
             let i = (va >> 12) as usize & (FAST_ENTRIES - 1);
-            if f.read_tag[i] == va >> 12 {
+            if f.pages[i].read_tag == va >> 12 {
                 // SAFETY: a read hit, with `off + size <= 0x1000` checked above.
                 return Ok(unsafe {
-                    self.ram_load_in_page(crate::ram::fast_page(f.read_base[i]) + off, size)
+                    self.ram_load_in_page(crate::ram::fast_page(f.pages[i].read_base) + off, size)
                 });
             }
         }
@@ -1749,10 +1755,10 @@ impl<H: Host> Cpu<H> {
         if off + size as u64 <= 0x1000 {
             let f = &self.fast[self.el as usize];
             let i = (va >> 12) as usize & (FAST_ENTRIES - 1);
-            if f.read_tag[i] == va >> 12 {
+            if f.pages[i].read_tag == va >> 12 {
                 // SAFETY: a read hit, with `off + size <= 0x1000` checked above.
                 return Some(unsafe {
-                    self.ram_load_in_page(crate::ram::fast_page(f.read_base[i]) + off, size)
+                    self.ram_load_in_page(crate::ram::fast_page(f.pages[i].read_base) + off, size)
                 });
             }
         }
@@ -1767,8 +1773,8 @@ impl<H: Host> Cpu<H> {
         if off + 2 * size as u64 <= 0x1000 {
             let f = &self.fast[self.el as usize];
             let i = (va >> 12) as usize & (FAST_ENTRIES - 1);
-            if f.read_tag[i] == va >> 12 {
-                let a = crate::ram::fast_page(f.read_base[i]) + off;
+            if f.pages[i].read_tag == va >> 12 {
+                let a = crate::ram::fast_page(f.pages[i].read_base) + off;
                 // SAFETY: a read hit, with `off + 2 * size <= 0x1000` checked above.
                 return Some(unsafe {
                     (
@@ -1809,8 +1815,8 @@ impl<H: Host> Cpu<H> {
         if !unpriv && off + size as u64 <= 0x1000 && self.excl_armed == 0 {
             let f = &self.fast[self.el as usize];
             let i = (va >> 12) as usize & (FAST_ENTRIES - 1);
-            if f.write_tag[i] == va >> 12 {
-                let a = crate::ram::fast_page(f.write_base[i]) + off;
+            if f.pages[i].write_tag == va >> 12 {
+                let a = crate::ram::fast_page(f.pages[i].write_base) + off;
                 // SAFETY: a write hit, with `off + size <= 0x1000` checked above.
                 unsafe { self.ram_store_in_page(a, size, value) };
                 return Ok(());
@@ -1828,8 +1834,8 @@ impl<H: Host> Cpu<H> {
         if off + size as u64 <= 0x1000 && self.excl_armed == 0 {
             let f = &self.fast[self.el as usize];
             let i = (va >> 12) as usize & (FAST_ENTRIES - 1);
-            if f.write_tag[i] == va >> 12 {
-                let a = crate::ram::fast_page(f.write_base[i]) + off;
+            if f.pages[i].write_tag == va >> 12 {
+                let a = crate::ram::fast_page(f.pages[i].write_base) + off;
                 // SAFETY: a write hit, with `off + size <= 0x1000` checked above.
                 unsafe { self.ram_store_in_page(a, size, value) };
                 return true;
@@ -1847,8 +1853,8 @@ impl<H: Host> Cpu<H> {
         if off + 2 * size as u64 <= 0x1000 && self.excl_armed == 0 {
             let f = &self.fast[self.el as usize];
             let i = (va >> 12) as usize & (FAST_ENTRIES - 1);
-            if f.write_tag[i] == va >> 12 {
-                let a = crate::ram::fast_page(f.write_base[i]) + off;
+            if f.pages[i].write_tag == va >> 12 {
+                let a = crate::ram::fast_page(f.pages[i].write_base) + off;
                 // SAFETY: a write hit, with `off + 2 * size <= 0x1000` checked above.
                 unsafe {
                     self.ram_store_in_page(a, size, first);
@@ -1999,7 +2005,7 @@ mod fast_tlb_tests {
     }
 
     fn empty(f: &FastTlb) -> bool {
-        f.read_tag.iter().chain(&f.write_tag).all(|&t| t == u64::MAX)
+        f.pages.iter().all(|p| p.read_tag == u64::MAX && p.write_tag == u64::MAX)
     }
 
     /// A flush leaves no entry whether the fills were few (the exact list), many and clustered,
@@ -2026,8 +2032,8 @@ mod fast_tlb_tests {
         let b = fill(&mut f, 0x9_0800u64..0x9_0808, 0x6000); // slots apart from a's
         f.forget_write_page(0x5000);
         let slot = |p: u64| p as usize & (FAST_ENTRIES - 1);
-        assert!(a.iter().all(|&p| f.write_tag[slot(p)] == u64::MAX && f.read_tag[slot(p)] == p));
-        assert!(b.iter().all(|&p| f.write_tag[slot(p)] == p));
+        assert!(a.iter().all(|&p| f.pages[slot(p)].write_tag == u64::MAX && f.pages[slot(p)].read_tag == p));
+        assert!(b.iter().all(|&p| f.pages[slot(p)].write_tag == p));
     }
 }
 

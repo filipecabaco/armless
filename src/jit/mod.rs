@@ -45,8 +45,11 @@ const CHAIN_BUDGET: u64 = 0x400;
 /// Extra modules a page gets (see `PageInfo::extra`) before its own module is compiled again with
 /// all their entries, so that they chain to one another again. None with `Jit::merge`.
 const CONSOLIDATE: usize = 3;
-const LOOKUP_BITS: u32 = 14;
-const LOOKUP: usize = 1 << LOOKUP_BITS;
+/// Entries of the lookup table and of a jump cache (powers of two), and with `Jit::large_tables`. Two
+/// entries of the code that share one take it from each other. A Supabase stack has more hot ones than the
+/// small tables: its md5 query went to the interpreter 760,000 times for code that was compiled.
+const LOOKUP: [usize; 2] = [1 << 14, 1 << 17];
+const JC_ENTRIES: [usize; 2] = [1 << 12, 1 << 15];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SlotState {
@@ -64,7 +67,9 @@ enum Compile {
     Started,
     /// Not now: a compile that has the entry, or one of its page, is in flight.
     Waiting,
-    /// Not at all: the entry has a module, or the page has all the entries it may, or nothing can compile it.
+    /// It has this module, but had lost its place in the lookup table to another entry.
+    Ready(u32),
+    /// Not at all: the page has all the entries it may, or nothing can compile it.
     Declined,
 }
 
@@ -192,6 +197,11 @@ pub struct Jit {
     /// compiles more often, which costs Cranelift more than it does a browser: natively only if asked for,
     /// ARMLESS_JIT_MERGE=1.
     pub merge: bool,
+    /// Whether modules say which branches are rare (WebAssembly's branch hints), so that the browser keeps
+    /// the slow paths out of the way of the others.
+    pub hints: bool,
+    /// Whether the lookup table and the jump caches have their larger sizes (`set_large_tables`).
+    large_tables: bool,
     /// Compiles are a profile's (`jit_prewarm`), so they wait for the ones code needs now.
     prewarming: bool,
     /// Whether each slot's module has run since it was compiled: a profile keeps only the pages
@@ -209,7 +219,7 @@ pub struct Jit {
     slot_later: Vec<bool>,
     lookup_key: Vec<u64>,
     lookup_slot: Vec<u32>,
-    /// The jump caches, one per EL and SPSel, of `gen::JC_ENTRIES` each: the PC of an entry that ran, or
+    /// The jump caches, one per EL and SPSel, of `JC_ENTRIES` each: the PC of an entry that ran, or
     /// u64::MAX, and the function that has it. Compiled code goes on from module to module through the
     /// one of its own EL and SPSel, without the run loop. (An address is only looked for in the cache of
     /// the context it is run in, and a misaligned one never gets into any.) Empty: not linked.
@@ -218,7 +228,7 @@ pub struct Jit {
     /// either clears them all (`jc_clear`).
     jc: Vec<[u64; 2]>,
     /// The entries filled since they were last cleared.
-    jc_filled: Vec<u16>,
+    jc_filled: Vec<u32>,
     pages: HashMap<u64, PageInfo>,
     slot_page: Vec<u64>,
     slot_state: Vec<SlotState>,
@@ -279,9 +289,10 @@ pub struct Jit {
     slot_va: Vec<(u64, u16)>,
 }
 
+/// The entry for `key` of a lookup table of `entries` (a power of two).
 #[inline(always)]
-fn hash(key: u64) -> usize {
-    (((key >> 2) ^ (key >> 13)) as usize) & (LOOKUP - 1)
+pub(crate) fn hash(key: u64, entries: usize) -> usize {
+    (((key >> 2) ^ (key >> 13)) as usize) & (entries - 1)
 }
 
 /// Page key of an entry key.
@@ -303,7 +314,7 @@ impl Jit {
             + self.free.capacity() * 4
             + self.code_page.capacity()
             + self.jc.capacity() * 16
-            + self.jc_filled.capacity() * 2;
+            + self.jc_filled.capacity() * 4;
         let maps = (self.pages.capacity() * std::mem::size_of::<(u64, PageInfo)>())
             + self.page_keys.capacity() * 32
             + self.covered.capacity() * (4 + 8 + 128)
@@ -312,7 +323,11 @@ impl Jit {
     }
 
     pub fn new(memory_size: u64) -> Jit {
+        // ARMLESS_JIT_LARGE_TABLES=0: the smaller ones
+        let large_tables = !std::env::var("ARMLESS_JIT_LARGE_TABLES").is_ok_and(|v| v == "0");
         Jit {
+            large_tables,
+            hints: true,
             enabled: false,
             sync_compile: false,
             yielded: false,
@@ -331,8 +346,8 @@ impl Jit {
             flushed: HashMap::new(),
             known: Arc::default(),
             known_compiled: 0,
-            lookup_key: vec![u64::MAX; LOOKUP],
-            lookup_slot: vec![0; LOOKUP],
+            lookup_key: vec![u64::MAX; LOOKUP[large_tables as usize]],
+            lookup_slot: vec![0; LOOKUP[large_tables as usize]],
             jc: Vec::new(),
             jc_filled: Vec::new(),
             pages: HashMap::new(),
@@ -381,12 +396,12 @@ impl Jit {
     /// Whether a module is ready for the entry `key`.
     #[inline(always)]
     pub(crate) fn has_module(&self, key: u64) -> bool {
-        self.lookup_key[hash(key)] == key
+        self.lookup_key[hash(key, self.lookup_key.len())] == key
     }
 
     #[inline(always)]
     fn ready_slot(&self, key: u64) -> Option<u32> {
-        let i = hash(key);
+        let i = hash(key, self.lookup_key.len());
         if self.lookup_key[i] == key {
             Some(self.lookup_slot[i])
         } else {
@@ -399,7 +414,22 @@ impl Jit {
     pub fn set_link(&mut self, on: bool) {
         self.flush_all();
         self.jc_clear();
-        self.jc = if on { vec![[u64::MAX, 0]; 4 * gen::JC_ENTRIES] } else { Vec::new() };
+        self.jc = if on { vec![[u64::MAX, 0]; 4 * self.jc_entries()] } else { Vec::new() };
+    }
+
+    /// Have the larger tables (3.5 MB) or the smaller ones (0.5 MB). Drops what is compiled.
+    pub fn set_large_tables(&mut self, on: bool) {
+        self.flush_all();
+        self.large_tables = on;
+        self.lookup_key = vec![u64::MAX; LOOKUP[on as usize]];
+        self.lookup_slot = vec![0; LOOKUP[on as usize]];
+        self.set_link(!self.jc.is_empty());
+    }
+
+    /// Entries of each jump cache.
+    #[inline(always)]
+    pub(crate) fn jc_entries(&self) -> usize {
+        JC_ENTRIES[self.large_tables as usize]
     }
 
     /// How many modules the pages' compiled code is in.
@@ -419,19 +449,20 @@ impl Jit {
     #[cfg_attr(not(any(target_arch = "wasm32", feature = "native-jit")), allow(dead_code))]
     #[inline(always)]
     fn jc_fill(&mut self, pc: u64, el: u8, spsel: bool, function: u64) {
-        let i = Self::jc_context(el, spsel) + gen::jc_index(pc);
+        let entries = self.jc_entries();
+        let i = Self::jc_context(el, spsel) * entries + gen::jc_index(pc, entries);
         if let Some(e) = self.jc.get_mut(i) {
             if e[0] == u64::MAX {
-                self.jc_filled.push(i as u16);
+                self.jc_filled.push(i as u32);
             }
             *e = [pc, function];
         }
     }
 
-    /// Where the jump cache of `el` and `spsel` starts.
+    /// Which jump cache is that of `el` and `spsel`.
     #[inline(always)]
     fn jc_context(el: u8, spsel: bool) -> usize {
-        ((el as usize & 1) << 1 | spsel as usize) * gen::JC_ENTRIES
+        (el as usize & 1) << 1 | spsel as usize
     }
 
     fn free_slot(&mut self, slot: u32) {
@@ -451,7 +482,7 @@ impl Jit {
     fn unmap_entries(&mut self, page_key: u64, entries: &[u16]) {
         for &e in entries {
             let key = page_key | ((e as u64) << 2);
-            let i = hash(key);
+            let i = hash(key, self.lookup_key.len());
             if self.lookup_key[i] == key {
                 self.lookup_key[i] = u64::MAX;
             }
@@ -583,7 +614,7 @@ impl Jit {
                     let (slot, entries) = info.extra_compiling.swap_remove(i);
                     for &e in &entries {
                         let key = page_key | ((e as u64) << 2);
-                        let i = hash(key);
+                        let i = hash(key, self.lookup_key.len());
                         self.lookup_key[i] = key;
                         self.lookup_slot[i] = slot;
                     }
@@ -612,7 +643,7 @@ impl Jit {
                 }
                 for e in entries {
                     let key = page_key | ((e as u64) << 2);
-                    let i = hash(key);
+                    let i = hash(key, self.lookup_key.len());
                     self.lookup_key[i] = key;
                     self.lookup_slot[i] = slot;
                 }
@@ -741,6 +772,7 @@ impl<H: Host> Cpu<H> {
                 // physical code shares, while a page has its entries per context: one that has all the
                 // entries it may must not keep another from reaching the threshold, so the count stays.
                 Compile::Declined => {},
+                Compile::Ready(slot) => return self.jit_run(slot, budget),
             }
         } else if c == threshold.div_ceil(4) {
             self.jit_warm(key);
@@ -776,10 +808,10 @@ impl<H: Host> Cpu<H> {
         let info = self.jit.pages.entry(page_key).or_default();
         if let Some(slot) = info.slot_of(off) {
             // Compiled, but its lookup entry was evicted by a collision.
-            let i = hash(key);
+            let i = hash(key, self.jit.lookup_key.len());
             self.jit.lookup_key[i] = key;
             self.jit.lookup_slot[i] = slot;
-            return Compile::Declined;
+            return Compile::Ready(slot);
         }
         // An entry that got hot on a page a profile queued is needed now: it gets a module of its
         // own at once rather than waiting behind the rest of the profile
@@ -962,7 +994,7 @@ impl<H: Host> Cpu<H> {
                 n.submit(slot, code.b.clone(), cached, bases)
             };
         }
-        let wasm = wasm::module(&gen::imports(), gen::LOCALS_REGS, code, layout.smp != 0, layout.jc != 0);
+        let wasm = wasm::module(&gen::imports(), gen::LOCALS_REGS, code, layout.smp != 0, layout.jc != 0, self.jit.hints);
         self.host.jit_compile(SLOT_BASE + slot, &wasm)
     }
 
@@ -971,18 +1003,14 @@ impl<H: Host> Cpu<H> {
     #[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
     #[inline(always)]
     fn jit_bases(&self, el: usize) -> native::Bases {
-        let [rt, rb, wt, wb] = self.fast[el].tables();
-        native::Bases([
+                native::Bases([
             (
                 self as *const Self as u64,
                 std::mem::size_of::<Self>() as u64,
             ),
             // What blocks address themselves: RAM below 4 GiB (`gen::Layout::banks`)
             (self.mem.as_ptr() as u64, crate::board::ram_low(self.mem.len())),
-            rt,
-            rb,
-            wt,
-            wb,
+            self.fast[el].table(),
         ])
     }
 
@@ -1266,7 +1294,8 @@ impl<H: Host> Cpu<H> {
             read_base: a(f.read_base_ptr()),
             write_tag: a(f.write_tag_ptr()),
             write_base: a(f.write_base_ptr()),
-            jc: self.jit.jc.get(Jit::jc_context(el, spsel)..).filter(|j| !j.is_empty()).map_or(0, |j| a(j.as_ptr() as *const u8)),
+            jc_entries: self.jit.jc_entries(),
+            jc: self.jit.jc.get(Jit::jc_context(el, spsel) * self.jit.jc_entries()..).filter(|j| !j.is_empty()).map_or(0, |j| a(j.as_ptr() as *const u8)),
             banks: (self.mem.end() > crate::board::HIGH_RAM_BASE) as u64,
         }
     }
@@ -1304,25 +1333,16 @@ impl<H: Host> Cpu<H> {
             self.jit.jc_fill(pc, self.el, self.spsel, f as u64);
             // The regions the function was compiled with: its page's EL is this one (the slot was
             // found by a key with it)
-            let b = self.jit_bases(self.el as usize).0;
+            let [cpu, ram, table] = self.jit_bases(self.el as usize).0.map(|(start, _)| start as i64);
             let previous = CURRENT.replace(self as *mut Self as *mut ());
             // SAFETY: `f` is the function compiled for this slot, in the module the JIT holds; the
             // block reaches this CPU through the addresses in its layout and the region starts it
             // is passed (the same ones), and its helpers through CURRENT, while nothing else uses
             // the CPU.
             let status = unsafe {
-                type Enter = extern "C" fn(i64, i64, i64, i64, i64, i64, i64, usize) -> i32;
+                type Enter = extern "C" fn(i64, i64, i64, i64, usize) -> i32;
                 let enter: Enter = std::mem::transmute(self.jit.native_enter);
-                enter(
-                    pc as i64,
-                    b[0].0 as i64,
-                    b[1].0 as i64,
-                    b[2].0 as i64,
-                    b[3].0 as i64,
-                    b[4].0 as i64,
-                    b[5].0 as i64,
-                    f,
-                )
+                enter(pc as i64, cpu, ram, table, f)
             };
             CURRENT.set(previous);
             status

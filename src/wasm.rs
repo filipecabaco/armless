@@ -267,7 +267,7 @@ pub extern "C" fn armless_set_fs_write_limit(bytes: f64) -> i32 {
     }
 }
 
-/// The most each CPU keeps of pre-decoded instructions, in MiB (24 by default). Set before the machine runs:
+/// The most each CPU keeps of pre-decoded instructions, in MiB (24 by default, 64 at most). Set before the machine runs:
 /// what a CPU allocated past it stays.
 #[no_mangle]
 pub extern "C" fn armless_set_predecode(mb: u32) {
@@ -1136,6 +1136,26 @@ pub extern "C" fn armless_jit_link(on: u32) {
 #[no_mangle]
 pub extern "C" fn armless_jit_merge(on: u32) {
     cpu().jit.merge = on != 0;
+}
+
+/// Keep the CPUs' state out of the low memory, where compiled code reaches it with fewer instructions
+/// (`heap::low`). Before `armless_create`.
+#[no_mangle]
+pub extern "C" fn armless_no_low_memory() {
+    #[cfg(target_arch = "wasm32")]
+    crate::heap::no_low_memory();
+}
+
+/// Whether the modules compiled from now on have branch hints (`Jit::hints`). On until turned off.
+#[no_mangle]
+pub extern "C" fn armless_jit_hints(on: u32) {
+    cpu().jit.hints = on != 0;
+}
+
+/// Whether compiled code is found through the larger tables (`Jit::set_large_tables`). On until turned off.
+#[no_mangle]
+pub extern "C" fn armless_jit_large_tables(on: u32) {
+    cpu().jit.set_large_tables(on != 0);
 }
 
 /// Take a JIT profile (`jit::profile::write`) to compile with `armless_jit_prewarm_some`, in place of

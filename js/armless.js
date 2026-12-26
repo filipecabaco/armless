@@ -260,6 +260,8 @@
       jit_imports.armless_jit_interp = exports.armless_jit_interp;
       jit_imports.armless_jit_fp3 = exports.armless_jit_fp3;
       jit_imports.armless_jit_flags = exports.armless_jit_flags;
+      if (!msg.jit_large_tables) exports.armless_jit_large_tables(0);
+      if (!msg.jit_hints) exports.armless_jit_hints(0);
       exports.armless_jit_link(msg.jit_link ? 1 : 0);
       exports.armless_jit_merge(msg.jit_merge ? 1 : 0);
       exports.armless_jit_config(msg.jit ? 1 : 0, msg.jit_threshold | 0);
@@ -667,7 +669,10 @@
         | (o.free_page_reporting ? DEV_BALLOON : 0);
       let mac = 0;
       if (o.mac) mac = this._copy_in(Uint8Array.from(o.mac.split(":").map((x) => parseInt(x, 16))));
+      if (o.low_memory === false) e.armless_no_low_memory();
       if (e.armless_create(o.memory_mb, this.cpus, flags, mac) !== 0) throw new Error("armless: " + this._error());
+      if (o.jit_large_tables === false) e.armless_jit_large_tables(0);
+      if (o.jit_hints === false) e.armless_jit_hints(0);
       e.armless_jit_link(o.jit && jit_links(o.jit_link) ? 1 : 0);
       e.armless_jit_merge(o.jit_merge === false ? 0 : 1);
       e.armless_jit_config(o.jit ? 1 : 0, o.jit_threshold | 0);
@@ -681,8 +686,9 @@
       if (o.fs_cache_mb != null) e.armless_set_fs_cache(o.fs_cache_mb >>> 0);
       // What the guest's writes to the filesystem may keep in this page (no limit by default)
       if (o.fs_write_limit_mb != null) this.set_fs_write_limit(o.fs_write_limit_mb * 2 ** 20);
-      // Pre-decoded instructions each CPU keeps (24 MiB by default): what the interpreter runs from
-      if (o.predecode_mb != null && e.armless_set_predecode) e.armless_set_predecode(o.predecode_mb >>> 0);
+      // Pre-decoded instructions each CPU keeps, in MiB: what the interpreter runs from, and counts in what
+      // to compile, so code whose pages don't fit is never compiled. (Several CPUs share one 4 GiB memory)
+      if (e.armless_set_predecode) e.armless_set_predecode((o.predecode_mb ?? (this.cpus > 1 ? 24 : 64)) >>> 0);
       // Testing aid: every block is compiled before it first runs
       if (o.jit_sync) e.armless_jit_sync(1);
       this._jit_pending = new Set();
@@ -1393,6 +1399,8 @@
           jit: this.options.jit, jit_threshold: this.options.jit_threshold | 0, budget: BUDGET,
           jit_link: this.options.jit && jit_links(this.options.jit_link),
           jit_merge: this.options.jit_merge !== false,
+          jit_large_tables: this.options.jit_large_tables !== false,
+          jit_hints: this.options.jit_hints !== false,
           banks: this._banks || null,
         });
       }

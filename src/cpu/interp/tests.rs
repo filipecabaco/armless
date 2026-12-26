@@ -162,8 +162,8 @@ fn a_pair_of_simd_stores_is_stored_whole_or_not_at_all() {
         let v2 = !v1;
         // Page 0x40 is served for writes, page 0x41 is not.
         let el = c.el as usize;
-        c.fast[el].write_tag[0x40] = 0x40;
-        c.fast[el].write_base[0x40] = 0x40000;
+        c.fast[el].pages[0x40].write_tag = 0x40;
+        c.fast[el].pages[0x40].write_base = 0x40000;
         c.mem.write(0x40000, &[0xaa; 0x1000]);
         c.mem.write(0x41000, &[0xaa; 0x1000]);
         // The first component is in page 0x40, the second is not: nothing is stored.

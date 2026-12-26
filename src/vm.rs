@@ -690,18 +690,20 @@ impl<P: Platform> Vm<P> {
         }
         let machine = Arc::new(Machine::with_ram(ram, config.cpus));
         let board = Arc::new(Board::new(machine.clone(), config.clone(), clock));
-        let cpus = (0..config.cpus)
-            .map(|i| {
-                Cpu::new_smp(
-                    machine.clone(),
-                    i,
-                    BoardHost {
-                        board: board.clone(),
-                        platform: platform(i),
-                    },
-                )
-            })
-            .collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut cpus = Vec::with_capacity(config.cpus);
+        #[cfg(target_arch = "wasm32")]
+        let mut cpus = crate::heap::low(crate::heap::LOW_CPUS, crate::heap::LOW_TABLE, config.cpus);
+        cpus.extend((0..config.cpus).map(|i| {
+            Cpu::new_smp(
+                machine.clone(),
+                i,
+                BoardHost {
+                    board: board.clone(),
+                    platform: platform(i),
+                },
+            )
+        }));
         Ok(Vm {
             board,
             cpus,
