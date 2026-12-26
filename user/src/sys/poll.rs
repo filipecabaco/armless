@@ -356,11 +356,13 @@ impl Process {
     pub(super) fn sys_epoll_ctl(&mut self, a: &[u64; 6]) -> Ret {
         let v = Ret::Val;
         let fd0 = a[0] as i32;
-        let (ev, data) = (
-            self.u32_at(a[3]).unwrap_or(0),
-            self.u64_at(a[3].wrapping_add(8)).unwrap_or(0),
-        );
         let (op, fd) = (a[1], a[2] as i32);
+        // Every one but EPOLL_CTL_DEL (2) has an event
+        let (ev, data) = match (self.u32_at(a[3]), self.u64_at(a[3].wrapping_add(8))) {
+            (Some(ev), Some(data)) => (ev, data),
+            _ if op == 2 => (0, 0),
+            _ => return v(-EFAULT),
+        };
         let (Some(ep), Some(target)) = (self.files.desc_of(fd0), self.files.desc_of(fd)) else {
             return v(-EBADF);
         };

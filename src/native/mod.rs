@@ -754,10 +754,7 @@ fn websocket(
     let mut messages = ws::Messages::default();
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
-        if closed.load(Ordering::Acquire) {
-            let _ = say(&mut conn, ws::CLOSE, &ws::close_payload(1001), closed);
-            return;
-        }
+        // What the guest sent goes out before the close that may follow it
         loop {
             match out.try_recv() {
                 Ok(WsOut::Message(t, data)) => {
@@ -770,11 +767,17 @@ fn websocket(
                     }
                 },
                 Ok(WsOut::Close(code)) => {
+                    // 1006 says there was no close frame, so none may carry it (RFC 6455 7.4.1)
+                    let code = if code == 1006 { 1001 } else { code };
                     let _ = say(&mut conn, ws::CLOSE, &ws::close_payload(code), closed);
                     return;
                 },
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                // The guest's connection ended, after what is queued
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let _ = say(&mut conn, ws::CLOSE, &ws::close_payload(1001), closed);
+                    return;
+                },
             }
         }
         if !matches!(poll(&mut conn, &mut chunk, &mut buf), Ok(true)) {
@@ -830,7 +833,6 @@ fn tunnel(h: &Host, closed: &AtomicBool, id: u32, url: &str, out: Receiver<Optio
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
         // What the guest wrote goes out before the close that may follow it
-        let mut gone = false;
         loop {
             match out.try_recv() {
                 Ok(Some(data)) => {
@@ -849,14 +851,10 @@ fn tunnel(h: &Host, closed: &AtomicBool, id: u32, url: &str, out: Receiver<Optio
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 // The guest closed, after what is queued
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    gone = true;
-                    break;
+                    let _ = say(&mut conn, ws::CLOSE, &ws::close_payload(1000), closed);
+                    return;
                 },
             }
-        }
-        if gone || closed.load(Ordering::Acquire) {
-            let _ = say(&mut conn, ws::CLOSE, &ws::close_payload(1000), closed);
-            return;
         }
         match poll(&mut conn, &mut chunk, &mut buf) {
             Ok(true) => {},

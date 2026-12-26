@@ -83,6 +83,19 @@
     : extra.initial_state ? ["fetching armless and a snapshot", "restoring"]
     : ["fetching armless, Linux and its initramfs", "booting Linux"];
 
+  // A machine that can't start (or go on): why, in its status line and in place of its console
+  function fail(root, text) {
+    const status = root.querySelector('[data-part="status"]');
+    status.dataset.state = "error";
+    status.textContent = text;
+    const box = root.querySelector('[data-part="fallback"]');
+    box.hidden = false;
+    box.textContent = text + ". ";
+    const again = Object.assign(document.createElement("button"), { type: "button", className: "btn", textContent: "reload" });
+    again.addEventListener("click", () => location.reload());
+    box.append(again);
+  }
+
   function mount(root, opts = {}) {
     const $ = (part) => root.querySelector(`[data-part="${part}"]`);
     const text = (part, value) => { const el = $(part); if (el) el.textContent = value; };
@@ -92,18 +105,9 @@
       status.dataset.state = state;
       status.textContent = text;
     };
-    const fail = (text) => {
-      set("error", text);
-      const box = $("fallback");
-      box.hidden = false;
-      box.textContent = text + ". ";
-      const again = Object.assign(document.createElement("button"), { type: "button", className: "btn", textContent: "reload" });
-      again.addEventListener("click", () => location.reload());
-      box.append(again);
-    };
 
     if (!("WebAssembly" in window)) {
-      fail("this browser has no WebAssembly");
+      fail(root, "this browser has no WebAssembly");
       return new Promise(() => {});
     }
 
@@ -207,7 +211,7 @@
         for (let i = waits.length - 1; i >= 0; i--) if (!pending(waits[i])) waits.splice(i, 1);
         announce();
       });
-      vm.on("error", (e) => fail("the machine stopped: " + (e.message || e)));
+      vm.on("error", (e) => fail(root, "the machine stopped: " + (e.message || e)));
       vm.on("stop", ({ reason }) => set("stopped", "stopped (" + reason + ")"));
 
       // The visitor taking over: the page types nothing more of its command. What is left of it
@@ -310,7 +314,7 @@
         yours: takeOver,
       };
     })().catch((e) => {
-      fail(e.message || String(e));
+      fail(root, e.message || String(e));
       return new Promise(() => {});
     });
 
@@ -382,5 +386,5 @@
       `<path class="live" d="${line}"/>`;
   }
 
-  window.ArmlessMachine = { mount, plain, at };
+  window.ArmlessMachine = { mount, fail, plain, at };
 })();

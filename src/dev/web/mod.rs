@@ -517,26 +517,36 @@ impl Web {
             return self.connect(keys, rng);
         }
         let mut out = Out::default();
-        let plain = match &mut self.tls {
-            Some(t) => {
-                let r = t.receive(data, keys, rng);
-                out.to_guest.extend_from_slice(&r.out);
-                if r.closed {
-                    self.phase = Phase::Done;
-                    out.close = true;
-                    return out;
-                }
-                r.data
-            },
-            None => data.to_vec(),
-        };
-        if plain.is_empty() {
+        let Some(t) = &mut self.tls else {
+            self.plain(data, &mut out);
             return out;
+        };
+        let r = t.receive(data, keys, rng);
+        out.to_guest.extend_from_slice(&r.out);
+        // A request can't be answered on a connection that failed; a WebSocket's messages count
+        if !r.closed || self.phase == Phase::WebSocket {
+            self.plain(&r.data, &mut out);
         }
-        self.buf.extend_from_slice(&plain);
+        // A client that has finished sending may still read, as after a TCP half-close: one that
+        // closed for good resets the connection when the answer comes
+        if r.ended || r.closed {
+            self.ended(&mut out);
+        }
+        if r.closed {
+            self.finish(&mut out);
+        }
+        out
+    }
+
+    /// Bytes from the guest, decrypted.
+    fn plain(&mut self, data: &[u8], out: &mut Out) {
+        if data.is_empty() {
+            return;
+        }
+        self.buf.extend_from_slice(data);
         match self.phase {
-            Phase::Request => self.request(&mut out),
-            Phase::WebSocket => self.frames(&mut out),
+            Phase::Request => self.request(out),
+            Phase::WebSocket => self.frames(out),
             // Anything else the guest sends while we answer (a pipelined request, or WebSocket
             // frames before the socket opened) waits in the buffer, up to a limit
             Phase::Waiting | Phase::Responding | Phase::WsOpening => {
@@ -545,19 +555,24 @@ impl Web {
                         out.events.push(Event::WsClose { id: self.id, code: ws::TOO_BIG });
                     }
                     self.buf = Vec::new();
-                    self.finish(&mut out);
+                    self.finish(out);
                 }
             },
             Phase::Done => self.buf.clear(),
-            // Read before any of this, at the top
+            // Read before any of this, in `from_guest`
             Phase::Connect => {},
         }
-        out
     }
 
     /// The guest closed its side.
     pub fn guest_eof(&mut self) -> Out {
         let mut out = Out::default();
+        self.ended(&mut out);
+        out
+    }
+
+    /// The guest sends no more: what it waits for is still answered.
+    fn ended(&mut self, out: &mut Out) {
         self.guest_done = true;
         if matches!(
             self.phase,
@@ -569,9 +584,8 @@ impl Web {
                     code: 1006,
                 });
             }
-            self.finish(&mut out);
+            self.finish(out);
         }
-        out
     }
 
     fn url(&self, head: &Head, scheme: &str) -> String {

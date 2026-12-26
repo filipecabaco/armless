@@ -146,13 +146,12 @@ impl Process {
             }
             return v(-EMFILE);
         }
-        v(
-            if self.put_u32(a[0], rf as u32) && self.put_u32(a[0].wrapping_add(4), wf as u32) {
-                0
-            } else {
-                -EFAULT
-            },
-        )
+        if !self.put_u32(a[0], rf as u32) || !self.put_u32(a[0].wrapping_add(4), wf as u32) {
+            self.close_fd(rf as i32);
+            self.close_fd(wf as i32);
+            return v(-EFAULT);
+        }
+        v(0)
     }
 
     /// eventfd2

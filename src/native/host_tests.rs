@@ -796,6 +796,102 @@ fn what_the_guest_wrote_before_closing_reaches_a_tunnels_far_side() {
     untracked(&host);
 }
 
+/// A machine whose guest has a WebSocket open through the relay to a `ws_server` greeting with
+/// "hi", on its port 40000 to `WS_AT`:80.
+struct RelayedWs {
+    host: NativeHost,
+    g: Guest,
+    /// The host's next sequence number
+    theirs: u32,
+    frames: mpsc::Receiver<(u8, Vec<u8>)>,
+}
+
+const WS_AT: [u8; 4] = [1, 2, 3, 4];
+
+impl RelayedWs {
+    fn open() -> RelayedWs {
+        let (port, frames) = ws_server(b"hi");
+        let b = board(true);
+        let (obs, _) = observer();
+        let host = NativeHost::spawn(b.clone(), options(true), obs);
+        let mut g = Guest::on_board(b);
+        g.syn(WS_AT, 40000, 80);
+        let sa = seg(&mut g, "the SYN-ACK", |s| s.has(SYN | ACK));
+        let theirs = sa.seq.wrapping_add(1);
+        g.ack(WS_AT, 40000, 80, theirs);
+        let mut r = RelayedWs { host, g, theirs, frames };
+        r.say(format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nSec-WebSocket-Key: k\r\n\r\n").as_bytes());
+        let got = r.hear("the server's greeting", &ws::encode(ws::BINARY, b"hi", None));
+        assert!(got.starts_with(b"HTTP/1.1 101 "), "{}", String::from_utf8_lossy(&got));
+        r
+    }
+
+    fn say(&mut self, bytes: &[u8]) {
+        self.g.data(WS_AT, 40000, 80, self.theirs, bytes);
+    }
+
+    /// What the guest is sent, until it ends with `end`.
+    fn hear(&mut self, what: &str, end: &[u8]) -> Vec<u8> {
+        let mut got = Vec::new();
+        until(what, || {
+            for s in self.g.segs() {
+                if s.seq == self.theirs && !s.payload.is_empty() {
+                    got.extend_from_slice(&s.payload);
+                    self.theirs = self.theirs.wrapping_add(s.payload.len() as u32);
+                    self.g.ack(WS_AT, 40000, 80, self.theirs);
+                }
+            }
+            got.ends_with(end).then_some(())
+        });
+        got
+    }
+
+    /// The next frame the server gets.
+    fn frame(&self) -> (u8, Vec<u8>) {
+        self.frames.recv_timeout(Duration::from_secs(5)).unwrap()
+    }
+}
+
+#[test]
+fn a_websockets_messages_go_both_ways_until_the_guest_closes_it() {
+    let mut r = RelayedWs::open();
+    let mask = Some([1, 2, 3, 4]);
+    r.say(&ws::encode(ws::TEXT, b"hello", mask));
+    assert_eq!(r.frame(), (ws::TEXT, b"hello".to_vec()));
+    r.say(&ws::encode(ws::BINARY, &[0, 1, 2], mask));
+    assert_eq!(r.frame(), (ws::BINARY, vec![0, 1, 2]));
+    let close = ws::close_payload(1000);
+    r.say(&ws::encode(ws::CLOSE, &close, mask));
+    assert_eq!(r.frame(), (ws::CLOSE, close.clone()));
+    r.hear("the relay's own close", &ws::encode(ws::CLOSE, &close, None));
+    r.g.rst(WS_AT, 40000, 80, r.theirs);
+    untracked(&r.host);
+}
+
+#[test]
+fn what_the_guest_wrote_before_closing_reaches_a_websockets_server() {
+    let message = ws::encode(ws::TEXT, b"the last words", Some([1, 2, 3, 4]));
+    let close = ws::encode(ws::CLOSE, &ws::close_payload(1000), Some([1, 2, 3, 4]));
+    // With a close of the WebSocket's own, whose code the server gets, and without
+    for (sent, ending, code) in [
+        ([&message[..], &close].concat(), Ending::Reset, 1000),
+        (message.clone(), Ending::Reset, 1001),
+        (message.clone(), Ending::Fin, 1001),
+    ] {
+        let mut r = RelayedWs::open();
+        // The guest writes and closes at once
+        r.say(&sent);
+        match ending {
+            Ending::Fin => r.g.fin(WS_AT, 40000, 80, r.theirs),
+            Ending::Reset => r.g.rst(WS_AT, 40000, 80, r.theirs),
+        }
+        assert_eq!(r.frame(), (ws::TEXT, b"the last words".to_vec()));
+        assert_eq!(r.frame(), (ws::CLOSE, ws::close_payload(code)));
+        r.g.rst(WS_AT, 40000, 80, r.theirs);
+        untracked(&r.host);
+    }
+}
+
 /// What the host keeps for connections (the flags, sockets, tunnels), once there are none left.
 fn untracked(host: &NativeHost) {
     until("the host to forget its connections", || {

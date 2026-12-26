@@ -258,14 +258,12 @@ fn main() {
     if let Some(file) = &restore {
         runner.load_state(&read_file(file)).unwrap_or_else(|e| die(format!("{file}: {e}")));
     }
-    let mut seen = Vec::new();
-    let mut pending_input = console_after.as_ref().map(|_| console_input.clone());
+    // --console-after: what to type, until the guest printed its text
+    let mut pending_input = console_after.clone().map(|text| (Watch::new(text), console_input.clone()));
     let b2 = board.clone();
-    let wait_for = console_after.clone();
     // --save-after: set once the guest printed its text
     let printed = Arc::new(AtomicBool::new(false));
-    let (printed2, save_text) = (printed.clone(), save_after.clone());
-    let mut out_seen = Vec::new();
+    let (printed2, mut save_text) = (printed.clone(), save_after.clone().map(Watch::new));
     let host = NativeHost::spawn(
         board.clone(),
         HostOptions {
@@ -286,21 +284,12 @@ fn main() {
                 Event::Serial(b) | Event::Console(b) => {
                     let _ = out.write_all(b);
                     let _ = out.flush();
-                    if let Some(text) = &save_text {
-                        out_seen.extend_from_slice(b);
-                        if String::from_utf8_lossy(&out_seen).contains(text.as_str()) {
-                            printed2.store(true, Ordering::Release);
-                        }
-                        // Only the end can still complete the text
-                        let keep = out_seen.len().saturating_sub(text.len());
-                        out_seen.drain(..keep);
+                    if save_text.as_mut().is_some_and(|w| w.saw(b)) {
+                        printed2.store(true, Ordering::Release);
                     }
-                    if let (Event::Console(b), Some(after)) = (e, &wait_for) {
-                        seen.extend_from_slice(b);
-                        if pending_input.is_some()
-                            && String::from_utf8_lossy(&seen).contains(after.as_str())
-                        {
-                            b2.console_input(pending_input.take().unwrap().as_bytes());
+                    if matches!(e, Event::Console(_)) {
+                        if let Some((_, input)) = pending_input.take_if(|(w, _)| w.saw(b)) {
+                            b2.console_input(input.as_bytes());
                         }
                     }
                 },
@@ -516,6 +505,29 @@ impl CpuStats {
     }
 }
 
+/// Looks for a text in the guest's output, which comes in pieces.
+struct Watch {
+    text: String,
+    /// The end of what came
+    tail: Vec<u8>,
+}
+
+impl Watch {
+    fn new(text: String) -> Watch {
+        Watch { text, tail: Vec::new() }
+    }
+
+    /// Whether the text is there with this piece.
+    fn saw(&mut self, piece: &[u8]) -> bool {
+        self.tail.extend_from_slice(piece);
+        let found = String::from_utf8_lossy(&self.tail).contains(self.text.as_str());
+        // Only the end can still complete the text
+        let keep = self.tail.len().saturating_sub(self.text.len());
+        self.tail.drain(..keep);
+        found
+    }
+}
+
 /// Whether a blob's name, which is the filesystem tree's word, is one file of the blob directory:
 /// not a path out of it.
 fn is_file_name(name: &str) -> bool {
@@ -525,6 +537,19 @@ fn is_file_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_text_is_seen_across_pieces_and_little_is_kept() {
+        let mut w = super::Watch::new("login: ".into());
+        for _ in 0..1000 {
+            assert!(!w.saw(b"logging in, some output of the guest's\n"));
+            assert!(w.tail.len() <= w.text.len(), "{} bytes kept", w.tail.len());
+        }
+        assert!(!w.saw(b"host log"));
+        assert!(!w.saw(b"in"));
+        assert!(w.saw(b": # "));
+        assert!(super::Watch::new("in one".into()).saw(b"all in one piece"));
+    }
+
     #[test]
     fn a_blob_name_stays_in_its_directory() {
         assert!(super::is_file_name("ab12cd.bin.zst"));

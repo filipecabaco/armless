@@ -2053,3 +2053,211 @@ fn utimensat_sets_a_files_times_and_says_a_missing_one_is_not_there() {
     let (_, status) = run_linked(p);
     ok(&status);
 }
+
+/// shmctl(id, IPC_STAT): so many attaches of the segment
+fn attached(p: &mut Prog, id: u64, n: i64) {
+    p.sys(195, &[I(id), I(2), D(0x800)]).expect(0);
+    p.arg(0, X(0x800 + 88));
+    p.expect(n);
+}
+
+/// clone(CLONE_VM | CLONE_VFORK | SIGCHLD): as `Prog::fork`, in the parent's memory
+fn vfork(p: &mut Prog) -> usize {
+    p.sys(220, &[I(0x4111), I(0), I(0), I(0), I(0)]);
+    p.code.push(0);
+    p.code.len() - 1
+}
+
+/// wait4(-1): the child's checks passed
+fn child_passed(p: &mut Prog) {
+    p.sys(260, &[I(0xffff_ffff), D(0x300), I(0), I(0)]).expect_ok();
+    p.arg(0, W(0x300));
+    p.expect(0);
+}
+
+/// Exits with 0 when run with one argument, as `exec_itself` runs it
+fn ends_if_execed(p: &mut Prog) {
+    p.put(0x200, b"/usr/bin/prog\0").put(0x220, &[addr(0x200), addr(0x200), [0; 8]].concat());
+    p.code.push(0xf940_03e0); // ldr x0, [sp]: argc
+    p.code.push(0xf100_081f); // cmp x0, #2
+    p.code.push(0x5400_0081); // b.ne +16
+    p.sys(94, &[I(0)]);
+}
+
+fn exec_itself(p: &mut Prog) {
+    p.sys(221, &[D(0x200), D(0x220), I(0)]).expect(0);
+}
+
+#[test]
+fn a_segments_attaches_follow_fork_exec_and_exit() {
+    let mut p = Prog::default();
+    ends_if_execed(&mut p);
+    p.sys(194, &[I(0), I(4096), I(0o1600)]).expect(0); // shmget(IPC_PRIVATE)
+    p.sys(196, &[I(0), I(0), I(0)]).save(0x118); // shmat
+    attached(&mut p, 0, 1);
+    // A child has its parent's attaches, and may detach them
+    let child = p.fork();
+    attached(&mut p, 0, 2);
+    p.sys(197, &[X(0x118)]).expect(0); // shmdt
+    attached(&mut p, 0, 1);
+    p.parent(child);
+    child_passed(&mut p);
+    attached(&mut p, 0, 1);
+    // They end with it, or with its program
+    let child = p.fork();
+    p.parent(child);
+    child_passed(&mut p);
+    attached(&mut p, 0, 1);
+    let child = p.fork();
+    exec_itself(&mut p);
+    p.parent(child);
+    child_passed(&mut p);
+    attached(&mut p, 0, 1);
+    // One that shares the memory has the same attaches: they stay when it ends or execs
+    let child = vfork(&mut p);
+    attached(&mut p, 0, 1);
+    p.parent(child);
+    child_passed(&mut p);
+    let child = vfork(&mut p);
+    exec_itself(&mut p);
+    p.parent(child);
+    child_passed(&mut p);
+    attached(&mut p, 0, 1);
+    // and are gone for both when it detaches them
+    let child = vfork(&mut p);
+    p.sys(197, &[X(0x118)]).expect(0);
+    p.parent(child);
+    child_passed(&mut p);
+    attached(&mut p, 0, 0);
+    p.sys(197, &[X(0x118)]).expect(-22);
+    let (_, status) = run_linked(p);
+    ok(&status);
+}
+
+#[test]
+fn a_removed_segment_goes_with_the_last_process_that_had_it_attached() {
+    let mut p = Prog::default();
+    ends_if_execed(&mut p);
+    for id in [0, 2] {
+        for (id, execs) in [(id, false), (id + 1, true)] {
+            let child = p.fork();
+            // 1 MiB, attached, removed and never detached, by the child nor by its own
+            p.sys(194, &[I(0), I(1 << 20), I(0o1600)]).expect(id);
+            p.sys(196, &[I(id as u64), I(0), I(0)]).save(0x118);
+            p.sys(195, &[I(id as u64), I(0), I(0)]).expect(0); // IPC_RMID
+            let grandchild = p.fork();
+            p.parent(grandchild);
+            child_passed(&mut p);
+            attached(&mut p, id as u64, 1);
+            if execs {
+                exec_itself(&mut p);
+            }
+            p.parent(child);
+            child_passed(&mut p);
+            p.sys(195, &[I(id as u64), I(2), D(0x800)]).expect(-22); // IPC_STAT: it is gone
+        }
+        stop(&mut p);
+    }
+    let frames = frames_at_stops(p, 2);
+    assert_eq!(frames[0], frames[1], "the segments' frames are back");
+}
+
+/// A program with a segment of a page attached at SHM_AT, which its child has too, and one of 16
+/// pages attached no more, saved while both processes wait
+fn saved_with_segments() -> (Vec<u8>, Vec<u8>) {
+    let mut p = Prog::default();
+    p.sys(59, &[D(0x100), I(0)]).expect(0); // pipe2: 3, 4
+    p.sys(194, &[I(0), I(4096), I(0o1600)]).expect(0);
+    p.sys(194, &[I(0), I(65536), I(0o1600)]).expect(1);
+    p.sys(196, &[I(0), I(SHM_AT), I(0)]).expect_wide(SHM_AT);
+    p.sys(196, &[I(1), I(0), I(0)]).save(0x118);
+    p.sys(197, &[X(0x118)]).expect(0);
+    let child = p.fork();
+    p.sys(63, &[I(3), D(0x140), I(1)]).expect(1);
+    attached(&mut p, 0, 2);
+    p.sys(197, &[I(SHM_AT)]).expect(0);
+    p.parent(child);
+    p.sys(63, &[I(0), D(0x140), I(1)]).expect(1);
+    attached(&mut p, 0, 2);
+    p.sys(64, &[I(4), D(0x140), I(1)]).expect(1);
+    child_passed(&mut p);
+    attached(&mut p, 0, 1);
+    p.sys(195, &[I(0), I(0), I(0)]).expect(0); // IPC_RMID
+    p.sys(197, &[I(SHM_AT)]).expect(0);
+    p.sys(195, &[I(0), I(2), D(0x800)]).expect(-22);
+    saved_idle(p)
+}
+const SHM_AT: u64 = 0x5000_0000;
+
+/// Runs `p` until it waits: its state and the machine's
+fn saved_idle(p: Prog) -> (Vec<u8>, Vec<u8>) {
+    let mut vm = machine();
+    let mut proc = start(&mut vm, p);
+    while !matches!(proc.run_on(&mut vm.cpus, Duration::from_millis(20)), armless_user::Status::Idle(_)) {}
+    (proc.save(&vm.cpus[0]), vm.save_state())
+}
+
+/// Restores a program that waits for a key and runs it to its end: the frames it had in use
+fn restored_to_the_end(process: &[u8], state: &[u8]) -> u64 {
+    let mut vm = machine();
+    vm.load_state(state).unwrap();
+    let mut proc = Process::restore(&mut vm.cpus[0], None, process, Duration::ZERO).unwrap();
+    let frames = proc.frames_in_use();
+    proc.input(b"x\n");
+    let (_, status) = run(&mut proc, &mut vm);
+    ok(&status);
+    frames
+}
+
+#[test]
+fn a_segments_attaches_survive_a_snapshot() {
+    let (process, state) = saved_with_segments();
+    restored_to_the_end(&process, &state);
+    // Two processes in one address space have one between them
+    let mut p = Prog::default();
+    p.sys(194, &[I(0), I(4096), I(0o1600)]).expect(0);
+    p.sys(196, &[I(0), I(0), I(0)]).save(0x118);
+    let child = vfork(&mut p);
+    p.sys(63, &[I(0), D(0x140), I(1)]).expect(1);
+    attached(&mut p, 0, 1);
+    p.parent(child);
+    child_passed(&mut p);
+    attached(&mut p, 0, 1);
+    p.sys(197, &[X(0x118)]).expect(0);
+    attached(&mut p, 0, 0);
+    let (process, state) = saved_idle(p);
+    restored_to_the_end(&process, &state);
+}
+
+#[test]
+fn a_state_that_miscounts_a_segments_attaches_loads_with_those_there_are() {
+    let (mut process, state) = saved_with_segments();
+    let frames = restored_to_the_end(&process, &state);
+    // An older state has the attaches each process made itself, whether or not it still had
+    // them: here the parent's and, of both segments, those of a process that ended (1005)
+    let entry = |pid: u64, at: u64, id: u64, len: u64| [pid, at, id, len].map(u64::to_le_bytes).concat();
+    let list = [&2u64.to_le_bytes()[..], &entry(1000, SHM_AT, 0, 4096), &entry(1001, SHM_AT, 0, 4096)].concat();
+    let at: Vec<usize> = (0..process.len() - list.len()).filter(|&i| process[i..].starts_with(&list)).collect();
+    assert_eq!(at.len(), 1);
+    let at = at[0];
+    let old = [
+        &3u64.to_le_bytes()[..],
+        &entry(1000, SHM_AT, 0, 4096),
+        &entry(1005, 0x6000_0000, 0, 4096),
+        &entry(1005, 0x7000_0000, 1, 65536),
+    ]
+    .concat();
+    process.splice(at..at + list.len(), old);
+    // The second segment's record is the 32 words before the list, the first's the 17 before
+    // that: the count is the 11th of each, and whether it was removed the 12th
+    let mut set = |words: usize, was: u64, v: u64| {
+        let i = at - 8 * words;
+        assert_eq!(process[i..i + 8], was.to_le_bytes());
+        process[i..i + 8].copy_from_slice(&v.to_le_bytes());
+    };
+    set(32 + 17 - 10, 2, 5);
+    set(32 - 10, 0, 1);
+    set(32 - 11, 0, 1);
+    // The second is no one's: it goes
+    assert_eq!(restored_to_the_end(&process, &state), frames - 16);
+}

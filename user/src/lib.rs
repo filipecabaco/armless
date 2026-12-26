@@ -1076,16 +1076,17 @@ impl Process {
 
     /// Gives the address space back: everything in it, its frames zeroed.
     fn teardown(&mut self) {
-        self.destroy_space(&self.p.mm);
+        self.destroy_space(&self.p.mm.clone());
     }
 
     /// Gives back everything in the address space `mm`, whose last user is done with it.
-    pub(crate) fn destroy_space(&self, mm: &mm::SharedMm) {
-        let refs = {
+    pub(crate) fn destroy_space(&mut self, mm: &mm::SharedMm) {
+        let (refs, attached) = {
             let mut m = mm.borrow_mut();
             m.destroy(&mut self.frames.borrow_mut());
-            m.take_refs()
+            (m.take_refs(), std::mem::take(&mut m.shm))
         };
+        self.shm_detach(attached.into_values());
         self.settle_refs(refs);
         self.trim_file_pages();
     }
@@ -1778,7 +1779,13 @@ impl Process {
             t.sig.save(&mut w);
             t.sched.save(&mut w);
         }
-        self.shm.save(&mut w);
+        // (Those of a space that processes share are each one's)
+        let mut attached = Vec::new();
+        for p in self.proc_list().filter(|p| p.zombie.is_none()) {
+            attached.extend(p.mm.borrow().shm.iter().map(|(&at, &(id, len))| (p.pid, at, id, len)));
+        }
+        attached.sort_unstable();
+        self.shm.save(&attached, &mut w);
         let pages = self.file_pages.borrow();
         w.u(pages.len() as u64);
         for (&(ino, off), &pa) in pages.iter() {
@@ -1985,7 +1992,7 @@ impl Process {
             });
         }
         // Before ARMLUSR6 there was no System V shared memory
-        let shm = if v6 { shm::Shm::load(&mut r)? } else { shm::Shm::default() };
+        let (mut shm, attached) = if v6 { shm::Shm::load(&mut r)? } else { Default::default() };
         let mut file_pages = BTreeMap::new();
         if v6 {
             for _ in 0..r.u()? {
@@ -2004,6 +2011,7 @@ impl Process {
             m.recount(&frames);
         }
         drop(held);
+        shm.attach_all(&attached, &spaces, &frames);
         files.net.load_cm(&mut r, ver)?;
         // Before ARMLUSR7 only ITIMER_REAL was kept
         if ver >= 7 {
@@ -2099,6 +2107,7 @@ impl Process {
             hostname,
             std,
         };
+        p.shm_reap_all();
         p.retake_refs();
         p.net_attach();
         let wanted: Vec<String> = p

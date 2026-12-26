@@ -7,6 +7,7 @@ use prog::*;
 
 const EBADF: i64 = -9;
 const EINVAL: i64 = -22;
+const EFAULT: i64 = -14;
 
 /// Runs `p` on a machine of its own and checks that it passed its checks
 fn passes(p: Prog) {
@@ -14,6 +15,25 @@ fn passes(p: Prog) {
     let mut proc = start(&mut vm, p);
     let (_, status) = run(&mut proc, &mut vm);
     ok(&status);
+}
+
+/// As `passes`, on a machine with an empty filesystem: what `p` wrote
+fn passes_with_fs(p: Prog) -> Vec<u8> {
+    let config = armless::vm::Config {
+        memory_size: 128 << 20,
+        cpus: test_cpus(),
+        devices: armless::dev::DeviceConfig {
+            console: false,
+            fs_tag: Some("host9p".into()),
+            ..Default::default()
+        },
+    };
+    let mut vm = armless::runner::new_vm(config).unwrap().0;
+    vm.board.load_filesystem(br#"{"version":3,"fsroot":[]}"#).unwrap();
+    let mut proc = start(&mut vm, p);
+    let (out, status) = run(&mut proc, &mut vm);
+    ok(&status);
+    out
 }
 
 #[test]
@@ -126,7 +146,6 @@ fn a_socket_timeout_too_long_to_say_waits_until_a_signal() {
 }
 
 const AT_FDCWD: u64 = 0xffff_ff9c;
-const EFAULT: i64 = -14;
 
 #[test]
 fn a_read_or_write_of_any_count_gives_what_fits_or_an_error() {
@@ -327,4 +346,92 @@ fn shmat_refuses_an_address_out_of_the_address_space_or_over_a_mapping() {
     p.sys(196, &[I(0), X(0x100), I(0)]).expect(EINVAL);
     p.sys(196, &[I(0), X(0x100), I(SHM_REMAP)]).expect_ok();
     passes(p);
+}
+
+#[test]
+fn a_pipe_whose_descriptors_cannot_be_stored_leaves_none() {
+    let mut p = Prog::default();
+    p.sys(59, &[I(8), I(0)]).expect(EFAULT);
+    // Only the second has nowhere to go
+    p.sys(222, &[I(0x1000_0000), I(4096), I(3), I(0x32), I(u64::MAX), I(0)]).expect_wide(0x1000_0000);
+    p.sys(59, &[I(0x1000_0ffc), I(0)]).expect(EFAULT);
+    p.sys(23, &[I(0)]).expect(3); // dup: the lowest free is still 3
+    passes(p);
+}
+
+#[test]
+fn a_lock_whose_negative_length_overflows_is_refused() {
+    let mut p = Prog::default();
+    // struct flock: F_WRLCK, SEEK_SET, a start of -1 and the most negative length
+    p.put(0x100, &1u64.to_le_bytes()).put(0x108, &(-1i64).to_le_bytes()).put(0x110, &i64::MIN.to_le_bytes());
+    p.put(0x118, &[0; 8]).put(0x200, b"/f\0");
+    p.sys(56, &[I(AT_FDCWD), D(0x200), I(0o102), I(0o644)]).expect(3);
+    p.sys(25, &[I(3), I(6), D(0x100)]).expect(EINVAL); // F_SETLK
+    passes_with_fs(p);
+}
+
+#[test]
+fn lseek_moves_in_a_proc_file_and_a_directory_from_where_they_are() {
+    let mut p = Prog::default();
+    p.put(0x200, b"/proc/meminfo\0").put(0x220, b"/\0").put(0x240, b"/proc/self\0");
+    p.sys(56, &[I(AT_FDCWD), D(0x200), I(0), I(0)]).expect(3);
+    p.sys(63, &[I(3), D(0x300), I(5)]).expect(5);
+    p.sys(62, &[I(3), I(0), I(1)]).expect(5); // SEEK_CUR
+    p.sys(62, &[I(3), I(-2i64 as u64), I(1)]).expect(3);
+    p.sys(63, &[I(3), D(0x300), I(5)]).expect(5);
+    p.out(0x300, 5);
+    p.sys(56, &[I(AT_FDCWD), D(0x220), I(0), I(0)]).expect(4);
+    p.sys(56, &[I(AT_FDCWD), D(0x240), I(0), I(0)]).expect(5);
+    for fd in [4, 5] {
+        p.sys(62, &[I(fd), I(1), I(0)]).expect(1); // SEEK_SET
+        p.sys(62, &[I(fd), I(0), I(1)]).expect(1);
+    }
+    for fd in [3, 4, 5] {
+        p.sys(62, &[I(fd), I(-100i64 as u64), I(1)]).expect(EINVAL);
+        p.sys(62, &[I(fd), I(-1i64 as u64), I(0)]).expect(EINVAL);
+        p.sys(62, &[I(fd), I(9), I(9)]).expect(EINVAL);
+    }
+    // Neither has an end to go from
+    p.sys(62, &[I(3), I(0), I(2)]).expect(EINVAL);
+    p.sys(62, &[I(4), I(0), I(2)]).expect(EINVAL);
+    assert_eq!(passes_with_fs(p), b"Total");
+}
+
+#[test]
+fn timerfd_settime_reads_its_times_before_it_looks_at_the_descriptor() {
+    let mut p = Prog::default();
+    p.put(0x100, &[0; 32]).put(0x140, &timespec(-1, 0));
+    p.sys(85, &[I(1), I(0)]).expect(3); // timerfd_create
+    p.sys(86, &[I(3), I(0), I(8), I(0)]).expect(EFAULT); // timerfd_settime
+    p.sys(86, &[I(9), I(0), I(8), I(0)]).expect(EFAULT);
+    p.sys(86, &[I(9), I(0), D(0x100), I(0)]).expect(EBADF);
+    p.sys(86, &[I(3), I(0), D(0x140), I(0)]).expect(EINVAL);
+    passes(p);
+}
+
+#[test]
+fn epoll_ctl_reads_its_event_before_it_looks_at_the_descriptors() {
+    let mut p = Prog::default();
+    p.put(0x100, &[0; 32]);
+    p.sys(85, &[I(1), I(0)]).expect(3); // timerfd_create
+    p.sys(20, &[I(0)]).expect(4);
+    for op in [1, 3] {
+        p.sys(21, &[I(4), I(op), I(3), I(8)]).expect(EFAULT); // epoll_ctl
+        p.sys(21, &[I(4), I(op), I(9), I(8)]).expect(EFAULT);
+    }
+    // Nothing was added; and one is taken away with no event
+    p.sys(21, &[I(4), I(2), I(3), I(0)]).expect(-2);
+    p.sys(21, &[I(4), I(1), I(3), D(0x100)]).expect(0);
+    p.sys(21, &[I(4), I(2), I(3), I(0)]).expect(0);
+    passes(p);
+}
+
+#[test]
+fn symlinkat_makes_a_link_that_readlinkat_reads() {
+    let mut p = Prog::default();
+    p.put(0x200, b"to\0").put(0x210, b"/link\0");
+    p.sys(36, &[D(0x200), I(AT_FDCWD), D(0x210)]).expect(0);
+    p.sys(78, &[I(AT_FDCWD), D(0x210), D(0x300), I(16)]).expect(2);
+    p.out(0x300, 2);
+    assert_eq!(passes_with_fs(p), b"to");
 }
