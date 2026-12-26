@@ -106,7 +106,10 @@ if (chrome.exitCode === null) {
   await gone;
 }
 server.close();
-fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+// (Chrome's other processes end a little after it, and write there until then)
+for (let i = 0; i < 20 && fs.existsSync(profile); i++) {
+  try { fs.rmSync(profile, { recursive: true, force: true }); } catch { await new Promise((r) => setTimeout(r, 250)); }
+}
 const benchmark = results.find((r) => r.name === "benchmark");
 if (benchmark?.out) console.log(benchmark.out.trim());
 if (end.error) console.log(`FAIL ${end.error}\n${log.slice(-3000)}`);
