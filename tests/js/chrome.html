@@ -1,0 +1,55 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>armless in the browser</title>
+<!-- Driven by chrome.mjs, which hands it what to run (/plan.json) and takes what came of it. -->
+<script src="/js/armless.js"></script>
+<script type="module">
+import { Prog, D, filesystem } from "./prog.mjs";
+
+const post = (path, body) => fetch(path, { method: "POST", body: JSON.stringify(body) });
+
+/** Runs a machine until it stops: why it did, its output, and what its compiled code did */
+async function run(options) {
+  const vm = new Armless({ wasm: "/build/armless.wasm", wasm_smp: "/build/armless-smp.wasm", ...options });
+  let out = "";
+  const text = new TextDecoder();
+  vm.on("serial", (b) => (out += text.decode(b, { stream: true })));
+  const t0 = performance.now();
+  const stop = await new Promise((resolve, reject) => {
+    vm.on("stop", resolve);
+    vm.ready.catch(reject);
+  });
+  const ms = performance.now() - t0, stat = (i) => vm.exports.armless_jit_stat(i);
+  // With several CPUs each has its own compiled code, in its worker: not counted here
+  const compiled = options.cpus > 1 ? undefined : { modules: stat(0), runs: stat(2) };
+  vm.destroy();
+  return { stop, out, ms, compiled };
+}
+
+/** A user-mode program whose exit code says whether its compiled atomics and plain stores agree */
+function exclusives() {
+  const p = new Prog();
+  p.put(0x100, new Uint8Array(8));
+  p.arg(1, D(0x100));
+  p.li(11, 1_000_000);
+  p.li(0, 0);
+  // ldxr x2, [x1]; add x3, x2, #1; str x3, [x1]; stxr w4, x2, [x1]; add x0, x0, x4: fails
+  p.code.push(0xc85f7c22, 0x91000443, 0xf9000023, 0xc8047c22, 0x8b040000);
+  // ldxr x2, [x1]; add x2, x2, #1; stxr w4, x2, [x1]; add x0, x0, x4: succeeds
+  p.code.push(0xc85f7c22, 0x91000442, 0xc8047c22, 0x8b040000);
+  // subs x11, x11, #1; b.ne back 10; ldr x2, [x1]; add x0, x0, x2
+  p.code.push(0xf100056b, 0x54fffec1, 0xf9400022, 0x8b020000);
+  return filesystem({ exclusives: p.exit_x0().elf() });
+}
+
+try {
+  for (const { name, options, user } of await (await fetch("/plan.json")).json()) {
+    const more = user ? { filesystem: exclusives(), user: { argv: ["/bin/exclusives"] } } : {};
+    const result = await run({ console: false, ...options, ...more }).catch((e) => ({ error: String(e?.stack || e) }));
+    await post("/result", { name, ...result });
+  }
+  await post("/done", { isolated: crossOriginIsolated, agent: navigator.userAgent });
+} catch (e) {
+  await post("/done", { error: String(e?.stack || e) });
+}
+</script>
