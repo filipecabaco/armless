@@ -793,7 +793,7 @@ impl<H: Host> Cpu<H> {
         // The first module of a page an extender knows has the entries it knows of, instead of one
         // module after another as each gets hot. (Compiling the page sooner than others as well made
         // short programs slower.)
-        let first = info.covered() == 0 && !self.jit.prewarming && !self.jit.known.is_empty();
+        let first = info.covered() == 0 && !self.jit.known.is_empty();
         let hash = if first { self.jit_page_hash(page_key) } else { None };
         let info = self.jit.pages.entry(page_key).or_default();
         if let Some(known) = hash.and_then(|h| self.jit.known.get(&h)) {
@@ -801,7 +801,9 @@ impl<H: Host> Cpu<H> {
             let mut known = known.clone();
             known.sort_by_key(|e| e.abs_diff(off));
             known.truncate(KNOWN_ENTRIES);
-            info.warm.splice(0..0, known);
+            // A profile's own entries go first: this very machine ran them.
+            let at = if self.jit.prewarming { info.warm.len() } else { 0 };
+            info.warm.splice(at..at, known);
         }
         // A page with a module (or one on the way) gets another for this entry and the warm ones
         // no module has; else the page's module is (re)compiled with them all, and with the
@@ -1664,6 +1666,23 @@ mod tests {
     fn a_page_an_extender_knows_is_compiled_with_every_entry_it_knows() {
         assert_eq!(compiling(3, &[0, 20, 36], false), (vec![0, 12, 20, 36], 1));
         assert_eq!(compiling(3, &[0, 20, 36], true), (vec![12], 0));
+    }
+
+    /// A page of a profile is compiled with the profile's entries and with those an extender knows, which
+    /// saw other programs run it.
+    #[test]
+    fn a_page_of_a_profile_gets_the_entries_an_extender_knows_too() {
+        let mut c = Cpu::new(4 << 20, Takes);
+        c.jit.enabled = true;
+        for w in 0..1024 {
+            c.mem.write(CODE + 4 * w, &0x1400_0000u32.to_le_bytes());
+        }
+        let key = page_of(Jit::key(CODE, c.el, c.spsel));
+        let hash = c.jit_page_hash(key).unwrap();
+        c.jit.known = Arc::new(HashMap::from([(hash, vec![0, 20, 36])]));
+        let page = profile::Page { key, hash, runs: 1, entries: vec![12, 40] };
+        assert_eq!(c.jit_prewarm(&[page]), 1);
+        assert_eq!(c.jit.pages[&key].compiling_entries, [0, 12, 20, 36, 40]);
     }
 
     /// An extender can name more entries than a page's first module should have: it gets the nearest.
