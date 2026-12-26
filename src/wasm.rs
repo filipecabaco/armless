@@ -1132,6 +1132,12 @@ pub extern "C" fn armless_jit_link(on: u32) {
     cpu().jit.set_link(on != 0);
 }
 
+/// Whether a page's compiled code is kept in one module (`Jit::merge`). On until turned off.
+#[no_mangle]
+pub extern "C" fn armless_jit_merge(on: u32) {
+    cpu().jit.merge = on != 0;
+}
+
 /// Take a JIT profile (`jit::profile::write`) to compile with `armless_jit_prewarm_some`, in place of
 /// one taken before. Returns its pages, or -1.
 ///
@@ -1220,6 +1226,7 @@ pub extern "C" fn armless_jit_stat(which: u32) -> f64 {
         5 => j.block_insns,
         6 => j.helper_interps,
         7 => j.known_compiled,
+        8 => j.modules(),
         _ => j.block_runs,
     }) as f64
 }

@@ -217,6 +217,38 @@ fn linked_code_goes_where_the_address_is_mapped_now() {
     assert_eq!((c.sys.esr >> 26, c.sys.far), (crate::cpu::ec::IABT_CUR as u64, va));
 }
 
+/// With `Jit::merge`, a page whose code gets hot bit by bit has one module, and else several for a while.
+#[test]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
+fn a_page_that_gets_hot_bit_by_bit_is_merged_into_one_module() {
+    const PAGE: u64 = 0x3000;
+    for merge in [true, false] {
+        let mut c = C::new(16 << 20, TestHost::default());
+        program(&c.machine, CODE, &CALLS);
+        for i in 0..3 {
+            // mov x2, #i; ret
+            program(&c.machine, PAGE + 0x100 * i, &[0xd280_0002 | (i as u32) << 5, RET]);
+        }
+        if !c.enable_native_jit() {
+            return;
+        }
+        (c.jit.threshold, c.jit.merge) = (4, merge);
+        for i in 0..3 {
+            c.x[1] = PAGE + 0x100 * i;
+            for _ in 0..4 {
+                calls(&mut c, 100);
+                assert_eq!(c.x[2], i, "merge={merge}");
+            }
+        }
+        // (the caller's page has one as well)
+        assert_eq!(c.jit.modules() == 2, merge, "{} modules", c.jit.modules());
+        // What was compiled first still runs
+        c.x[1] = PAGE;
+        calls(&mut c, 100);
+        assert_eq!(c.x[2], 0, "merge={merge}");
+    }
+}
+
 /// Nor does it go on in code that was rewritten since.
 #[test]
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
