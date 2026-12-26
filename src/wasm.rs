@@ -1152,6 +1152,20 @@ pub extern "C" fn armless_jit_hints(on: u32) {
     cpu().jit.hints = on != 0;
 }
 
+/// Whether the modules compiled from now on are made of what V8 needs the fewest machine instructions for
+/// (`gen::Options::compact`). On until turned off.
+#[no_mangle]
+pub extern "C" fn armless_jit_compact(on: u32) {
+    cpu().jit.compact = on != 0;
+}
+
+/// Whether the CPU's table of pages has 8192 entries or 4096 (`FastTlb::set_large`). On until turned off, before
+/// anything is compiled.
+#[no_mangle]
+pub extern "C" fn armless_large_tlb(on: u32) {
+    cpu().fast.iter_mut().for_each(|f| f.set_large(on != 0));
+}
+
 /// Whether compiled code is found through the larger tables (`Jit::set_large_tables`). On until turned off.
 #[no_mangle]
 pub extern "C" fn armless_jit_large_tables(on: u32) {

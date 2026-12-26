@@ -256,10 +256,22 @@ fn refresh() {
 /// build-wasm.sh makes larger by as much (`-zstack-size`), so nothing else is there. WebAssembly's load
 /// instructions take a constant address, and V8 has an arm64 instruction for one below 32 KiB (an x64 one anywhere),
 /// where it takes three for one past that: 0.3 s of the 1.5 of a Postgres query.
-const LOW: std::ops::Range<usize> = 1024..192 << 10;
-/// Where the CPUs go, and one CPU's fast table (`FastTlb`), which only has to start below 32 KiB.
+const LOW: std::ops::Range<usize> = 1024..320 << 10;
+/// Where the CPUs go.
 pub const LOW_CPUS: usize = LOW.start;
-pub const LOW_TABLE: usize = 28 << 10;
+static LOW_TABLE: AtomicUsize = AtomicUsize::new(0);
+
+/// Where one CPU's fast table (`FastTlb`) goes. 4-byte loads take a constant below 16 KiB, 8-byte ones below 32.
+pub fn low_table() -> usize {
+    LOW_TABLE.load(Relaxed)
+}
+
+/// An empty `Vec` for `n` CPUs, in the low memory if they fit, and the table after them.
+pub fn low_cpus<T>(n: usize) -> Vec<T> {
+    let near = 12 << 10;
+    LOW_TABLE.store(if LOW_CPUS + n * size_of::<T>() <= near { near } else { 28 << 10 }, Relaxed);
+    low(LOW_CPUS, low_table(), n)
+}
 /// Where the next allocation goes (0: wherever dlmalloc has room), and the first byte not handed out yet: a second
 /// machine in this memory gets none of it.
 static LOW_NEXT: AtomicUsize = AtomicUsize::new(0);

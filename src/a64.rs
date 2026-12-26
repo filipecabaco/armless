@@ -1317,7 +1317,10 @@ impl<H: Host> Cpu<H> {
                 self.excl().is_some_and(|e| e == pa)
                     && self.store_exclusive_smp(addr, pa, bytes, o1, rt, rt2)?
             } else {
-                let ok = self.excl().is_some_and(|e| e & !0x3f == pa & !0x3f);
+                // (The value too: compiled code may have left the monitor armed over a plain store)
+                let ok = self.excl().is_some_and(|e| e & !0x3f == pa & !0x3f)
+                    && self.read(addr, bytes, false)? == self.excl_value
+                    && (!o1 || self.read(addr.wrapping_add(bytes as u64), bytes, false)? == self.excl_value2);
                 if ok {
                     if o1 {
                         let (a, b) = (self.xr(rt), self.xr(rt2));

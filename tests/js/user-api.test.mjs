@@ -12,7 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { Prog, I, D, W, X, filesystem } from "./prog.mjs";
+import { Prog, I, D, W, X, DATA, filesystem } from "./prog.mjs";
 
 const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -791,6 +791,102 @@ test("compiled code finds the registers in the low memory, unless low_memory is 
       }
     }
     assert.equal(low > 0, low_memory !== false, `low_memory: ${low_memory}: ${low}`);
+  }
+});
+
+test("compiled code looks pages up in a table of 8192, unless large_tlb is off", async () => {
+  const p = new Prog();
+  p.put(0x100, new Uint8Array(8));
+  p.arg(1, D(0x100));
+  p.li(11, 100_000);
+  p.li(0, 7);
+  p.code.push(0xf9400022, 0xf100056b, 0x54ffffc1); // ldr x2, [x1]; subs x11, x11, #1; b.ne back 2
+  const files = filesystem({ calls: p.exit_x0().elf() });
+  // i32.const (entries - 1); i32.and; i32.const 5; i32.shl
+  const lookup = (last) => Buffer.from([0x41, 0xff, last, 0x71, 0x41, 5, 0x74]);
+  for (const large_tlb of [undefined, true, false]) {
+    const seen = await compiled_bytes(async () => (await run_calls({ large_tlb, jit_threshold: 64, filesystem: files }, 7)).destroy());
+    const has = (last) => seen.some((b) => b.includes(lookup(last)));
+    assert.deepEqual([has(0x3f), has(0x1f)], [large_tlb !== false, large_tlb === false], `large_tlb: ${large_tlb}`);
+  }
+});
+
+/** The rounds of a loop after which it runs compiled (what is compiled is there in a later slice) */
+const WARM = 1_000_000;
+
+/** Runs `p` with compiled code in each form, and interpreted: it ends with `end` each time (its exit code, or part
+ *  of its fault's message), and compiled code is in the form asked for. */
+async function run_in_each_form(p, end) {
+  const files = filesystem({ calls: p.exit_x0().elf() });
+  // i64.xor; i64.const (4096 - size), of 8 bytes and of 4; i64.le_u
+  const short = [0xf8, 0xfc].map((low) => Buffer.from([0x85, 0x42, low, 0x1f, 0x58]));
+  for (const o of [{}, { jit_compact: true }, { jit_compact: false }, { jit: false }]) {
+    const seen = await compiled_bytes(async () => {
+      const vm = new Armless({
+        wasm, memory_mb: 64, autostart: false, jit_threshold: 64, filesystem: files, user: { argv: ["/bin/calls"] }, ...o,
+      });
+      await vm.ready;
+      const stopped = new Promise((r) => vm.on("stop", r));
+      vm.run();
+      const { code, message } = await stopped;
+      if (typeof end === "number") assert.equal(code, end, JSON.stringify(o));
+      else assert.ok(message.includes(end), `${JSON.stringify(o)}: ${message}`);
+      vm.destroy();
+    });
+    const compact = seen.some((b) => short.some((s) => b.includes(s)));
+    assert.equal(compact, o.jit !== false && o.jit_compact !== false, JSON.stringify(o));
+  }
+}
+
+test("compiled loads and stores that cross into the next page reach both, with jit_compact and without", async () => {
+  // At the end of each page, eight bytes of which four are on the next one: read, added up, and written back
+  // plus one, to be read again the next time round. The loop is compiled before it meets any of them.
+  const p = new Prog(), pages = 600;
+  for (let i = 0; i < pages; i++) p.put(i * 0x1000 + 0xffc, new Uint8Array(new BigUint64Array([(BigInt(i) << 32n) + BigInt(i)]).buffer));
+  p.put((pages + 1) * 0x1000, new Uint8Array(8));
+  p.code.push(0x1400000a); // b over the loop, x11 rounds from x1 on, x13 bytes apart
+  const loop = p.code.length;
+  // ldr x2, [x1]; add x0, x0, x2, lsr #32; add x0, x0, w2, uxtw; add x2, x2, #1; str x2, [x1]
+  p.code.push(0xf9400022, 0x8b428000, 0x8b224000, 0x91000442, 0xf9000022);
+  p.code.push(0x8b0d0021, 0xf100056b, 0x54ffff21, 0xd65f03c0); // add x1, x1, x13; subs x11, x11, #1; b.ne back 7; ret
+  const run = (at, rounds, apart) => {
+    p.arg(1, D(at));
+    p.li(11, rounds);
+    p.li(13, apart);
+    p.code.push((0x94000000 | ((loop - p.code.length) & 0x3ffffff)) >>> 0); // bl loop
+  };
+  run((pages + 1) * 0x1000, WARM, 0);
+  p.li(0, 0);
+  for (let i = 0; i < 2; i++) run(0xffc, pages, 0x1000);
+  await run_in_each_form(p, 2 * pages * (pages - 1) + pages);
+});
+
+test("a store-exclusive fails once the program has stored something else there, compiled or not", async () => {
+  const p = new Prog();
+  p.put(0x100, new Uint8Array(8));
+  p.arg(1, D(0x100));
+  p.li(11, WARM);
+  p.li(0, 0);
+  // ldxr x2, [x1]; add x3, x2, #1; str x3, [x1]; stxr w4, x2, [x1]; add x0, x0, x4: fails
+  p.code.push(0xc85f7c22, 0x91000443, 0xf9000023, 0xc8047c22, 0x8b040000);
+  // ldxr x2, [x1]; add x2, x2, #1; stxr w4, x2, [x1]; add x0, x0, x4: succeeds
+  p.code.push(0xc85f7c22, 0x91000442, 0xc8047c22, 0x8b040000);
+  p.code.push(0xf100056b, 0x54fffec1); // subs x11, x11, #1; b.ne back 10
+  p.code.push(0xf9400022, 0x8b020000); // ldr x2, [x1]; add x0, x0, x2: 2 a round
+  await run_in_each_form(p, 3 * WARM);
+});
+
+test("a compiled load faults where nothing is, with jit_compact and without", async () => {
+  // The first ones have their last bytes past the end of the addresses, or only the low half of a good one's
+  for (const nowhere of [-1n, -8n, 0n, 1n << 32n, (1n << 32n) + DATA + 0x100n]) {
+    const p = new Prog();
+    p.put(0x100, new Uint8Array(8));
+    p.arg(1, D(0x100));
+    p.li(5, nowhere);
+    p.li(11, WARM);
+    // ldr x2, [x1]; subs x11, x11, #1; csel x1, x5, x1, eq; b.pl back 3: x5 is the last round's address
+    p.code.push(0xf9400022, 0xf100056b, 0x9a8100a1, 0x54ffffa5);
+    await run_in_each_form(p, `far 0x${BigInt.asUintN(64, nowhere).toString(16)}`);
   }
 });
 
