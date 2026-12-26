@@ -140,6 +140,22 @@ fn put_str(w: &mut W, s: &[u8]) {
     w.0.extend_from_slice(s);
 }
 
+/// An Rlerror message.
+fn lerror(tag: u16, errno: u32) -> Vec<u8> {
+    let mut w = W::new();
+    w.u32(11);
+    w.u8(TLERROR + 1);
+    w.u16(tag);
+    w.u32(errno);
+    w.0
+}
+
+/// Answer the request `chain` holds with `msg`.
+fn reply(io: &Io, t: &mut Transport, chain: &Chain, msg: &[u8]) {
+    let n = chain.write_all(io, msg);
+    t.complete(io, 0, chain.head, n as u32);
+}
+
 impl P9 {
     pub const FEATURES: u64 = F_MOUNT_TAG;
 
@@ -168,12 +184,17 @@ impl P9 {
     }
 
     pub fn reset(&mut self) {
-        for (_, f) in std::mem::take(&mut self.fids) {
-            self.fs.drop_ref(f.ino);
-        }
+        self.drop_fids();
         self.parked.clear();
         self.full.clear();
         self.unfinished.clear();
+    }
+
+    /// Let go of every fid, and of what it holds.
+    fn drop_fids(&mut self) {
+        for (_, f) in std::mem::take(&mut self.fids) {
+            self.fs.drop_ref(f.ino);
+        }
     }
 
     /// A Twrite's data into the file. One refused takes the file's next write with it, if that
@@ -259,38 +280,20 @@ impl P9 {
                 p.request.len() >= 7 && u16::from_le_bytes([p.request[5], p.request[6]]) == old
             }) {
                 let p = self.parked.remove(pos);
-                let mut w = W::new();
-                w.u32(11);
-                w.u8(TLERROR + 1);
-                w.u16(old);
-                w.u32(4); // EINTR
-                let n = p.chain.write_all(io, &w.0);
-                t.complete(io, 0, p.chain.head, n as u32);
+                reply(io, t, &p.chain, &lerror(old, 4)); // EINTR
             }
         }
         self.data_at = chain.data_after(WRITE_HEADER);
         match self.handle(io, &request) {
-            Ok(response) => {
-                let n = chain.write_all(io, &response);
-                t.complete(io, 0, chain.head, n as u32);
-            },
+            Ok(response) => reply(io, t, &chain, &response),
             // A driver has at most a queue's worth of requests in flight: one that offers the
             // same buffers again without waiting for them can't pile up more here
             Err(_) if self.parked.len() >= t.queues[0].max as usize => {
-                let mut w = W::new();
-                w.u32(11);
-                w.u8(TLERROR + 1);
-                w.0.extend_from_slice(request.get(5..7).unwrap_or(&[0, 0]));
-                w.u32(fs::EAGAIN);
-                let n = chain.write_all(io, &w.0);
-                t.complete(io, 0, chain.head, n as u32);
+                let tag = u16::from_le_bytes([request[5], request[6]]);
+                reply(io, t, &chain, &lerror(tag, fs::EAGAIN));
             },
             Err(blobs) => {
-                for blob in &blobs {
-                    if self.requested.insert(blob.clone()) {
-                        io.out.push(Event::Blob(blob.clone()));
-                    }
-                }
+                self.request(io, &blobs);
                 self.parked.push(Parked {
                     chain,
                     request,
@@ -339,7 +342,7 @@ impl P9 {
         let ty = msg[4];
         let tag = u16::from_le_bytes([msg[5], msg[6]]);
         let mut body = W::new();
-        let result = self.dispatch(io, ty, tag, Req(R(&msg[7..])), &mut body);
+        let result = self.dispatch(io, ty, Req(R(&msg[7..])), &mut body);
         let (rty, body) = match result {
             Ok(()) => (ty + 1, body.0),
             Err(Fail::Need(blobs)) => return Err(blobs),
@@ -389,16 +392,14 @@ impl P9 {
         Ok(())
     }
 
-    fn dispatch(&mut self, io: &Io, ty: u8, _tag: u16, mut r: Req, w: &mut W) -> Res<()> {
+    fn dispatch(&mut self, io: &Io, ty: u8, mut r: Req, w: &mut W) -> Res<()> {
         let now = io.now();
         match ty {
             TVERSION => {
                 let msize = r.u32()?;
                 let version = r.str()?;
                 self.msize = msize.clamp(4096, MAX_MSIZE);
-                for (_, f) in std::mem::take(&mut self.fids) {
-                    self.fs.drop_ref(f.ino);
-                }
+                self.drop_fids();
                 w.u32(self.msize);
                 put_str(
                     w,
@@ -767,14 +768,9 @@ impl P9 {
                 head: r.u16()?,
                 ..Default::default()
             };
-            for k in 0..2 {
+            for list in [&mut chain.readable, &mut chain.writable] {
                 for _ in 0..r.u32()? {
-                    let e = (r.u64()?, r.u32()?);
-                    if k == 0 {
-                        chain.readable.push(e);
-                    } else {
-                        chain.writable.push(e);
-                    }
+                    list.push((r.u64()?, r.u32()?));
                 }
             }
             let request = r.bytes()?.to_vec();

@@ -105,15 +105,18 @@ pub struct Helpers {
     pub flags: usize,
 }
 
+/// A function to compile: `body` (as `gen` makes it) for `slot`, see `Native::submit`.
+struct Request {
+    generation: u64,
+    slot: u32,
+    body: Vec<u8>,
+    cached: Vec<Cached>,
+    bases: Bases,
+}
+
 /// A request to a CPU's compiler thread.
 enum Job {
-    Compile {
-        generation: u64,
-        slot: u32,
-        body: Vec<u8>,
-        cached: Vec<Cached>,
-        bases: Bases,
-    },
+    Compile(Request),
     /// Free the module and compile into a new one: nothing compiled before is reachable any more.
     Reset,
     /// Something was queued in `later`.
@@ -152,8 +155,6 @@ pub(crate) fn code_dump() -> Option<&'static std::sync::Mutex<(std::fs::File, st
     .as_ref()
 }
 
-/// ARMLESS_JIT_PERF_MAP: `/tmp/perf-<pid>.map`, which profilers (samply, perf) read to name the
-/// host code the JIT made, one line per compiled function (`Cpu::jit_take_compiled` writes them).
 /// Whether stores of the cached fields wait until something could see them (`Translator::flush`),
 /// so that one a later store replaces is never made. `ARMLESS_JIT_DEFER_STORES=0` makes each.
 fn defer_stores() -> bool {
@@ -161,6 +162,8 @@ fn defer_stores() -> bool {
     *ON.get_or_init(|| std::env::var("ARMLESS_JIT_DEFER_STORES").map_or(true, |v| v != "0"))
 }
 
+/// ARMLESS_JIT_PERF_MAP: `/tmp/perf-<pid>.map`, which profilers (samply, perf) read to name the
+/// host code the JIT made, one line per compiled function (`Cpu::jit_take_compiled` writes them).
 pub(crate) fn perf_map() -> Option<&'static std::fs::File> {
     static MAP: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
     MAP.get_or_init(|| {
@@ -188,7 +191,7 @@ struct Shared {
     failures: AtomicU64,
     compile_ns: AtomicU64,
     /// Jobs that wait for the compiler to have nothing else to do (`submit_later`).
-    later: Mutex<VecDeque<Job>>,
+    later: Mutex<VecDeque<Request>>,
 }
 
 /// One CPU's native JIT: a compiler thread of its own owns the generated code, so the CPU goes on
@@ -301,38 +304,24 @@ impl Native {
     /// Compile `body` (a `gen` function) for `slot`, remembering the `cached` fields' values; the
     /// result comes back through `take_done`.
     pub fn submit(&mut self, slot: u32, body: Vec<u8>, cached: Vec<Cached>, bases: Bases) -> bool {
-        let generation = self.generation;
+        let request = Request {
+            generation: self.generation,
+            slot,
+            body,
+            cached,
+            bases,
+        };
         if let Some((compiler, done_tx)) = self.here.as_mut() {
-            let (function, size) = compile_one(
-                compiler,
-                &self.shared,
-                self.locals,
-                &self.helpers,
-                &body,
-                &cached,
-                &bases,
-            );
-            let _ = done_tx.send(Done {
-                generation,
-                slot,
-                function,
-                size,
-                enter: compiler.enter,
-            });
+            let done = compile_one(compiler, &self.shared, self.locals, &self.helpers, &request);
+            let _ = done_tx.send(done);
             self.shared.pending.fetch_add(1, Ordering::Release);
             return true;
         }
         self.shared.in_flight.fetch_add(1, Ordering::Relaxed);
-        let sent = self.jobs.as_ref().is_some_and(|j| {
-            j.send(Job::Compile {
-                generation,
-                slot,
-                body,
-                cached,
-                bases,
-            })
-            .is_ok()
-        });
+        let sent = self
+            .jobs
+            .as_ref()
+            .is_some_and(|j| j.send(Job::Compile(request)).is_ok());
         if !sent {
             self.shared.in_flight.fetch_sub(1, Ordering::Relaxed);
         }
@@ -355,7 +344,7 @@ impl Native {
             return false;
         };
         self.shared.in_flight.fetch_add(1, Ordering::Relaxed);
-        self.shared.later.lock().unwrap().push_back(Job::Compile {
+        self.shared.later.lock().unwrap().push_back(Request {
             generation: self.generation,
             slot,
             body,
@@ -420,12 +409,12 @@ impl Native {
         self.shared.code_bytes.load(Ordering::Relaxed)
     }
 
-    /// Statistics: (functions compiled, nanoseconds spent compiling them).
     /// Compiles that failed, leaving their blocks to the interpreter.
     pub fn failures(&self) -> u64 {
         self.shared.failures.load(Ordering::Relaxed)
     }
 
+    /// Statistics: (functions compiled, nanoseconds spent compiling them).
     pub fn stats(&self) -> (u64, u64) {
         (
             self.shared.compiles.load(Ordering::Relaxed),
@@ -449,7 +438,7 @@ impl Drop for Native {
 fn spawn(
     locals: &'static [(u32, u8)],
     helpers: Helpers,
-    thread_shared: Arc<Shared>,
+    shared: Arc<Shared>,
     done_tx: Sender<Done>,
 ) -> Option<(Sender<Job>, std::thread::JoinHandle<()>)> {
     let (jobs, job_rx) = channel::<Job>();
@@ -457,89 +446,10 @@ fn spawn(
     let thread = std::thread::Builder::new()
         .name("armless-jit".into())
         .spawn(move || {
-            let Some(mut compiler) = Compiler::new() else {
-                let _ = ready_tx.send(false);
-                return;
-            };
-            let _ = ready_tx.send(true);
-            loop {
-                let job = match job_rx.try_recv() {
-                    Ok(job) => job,
-                    Err(TryRecvError::Disconnected) => return,
-                    Err(TryRecvError::Empty) => {
-                        // (not held while waiting below: `submit_later` takes it)
-                        let next = thread_shared.later.lock().unwrap().pop_front();
-                        match next {
-                            Some(job) => job,
-                            None => {
-                                // Nothing queued: give back what compiling took, until the next job
-                                compiler.release_scratch();
-                                match job_rx.recv() {
-                                    Ok(job) => job,
-                                    Err(_) => return,
-                                }
-                            },
-                        }
-                    },
-                };
-                match job {
-                    Job::Wake => {},
-                    Job::Compile {
-                        generation,
-                        slot,
-                        body,
-                        cached,
-                        bases,
-                    } => {
-                        let (function, size) = compile_one(
-                            &mut compiler,
-                            &thread_shared,
-                            locals,
-                            &helpers,
-                            &body,
-                            &cached,
-                            &bases,
-                        );
-                        if done_tx
-                            .send(Done {
-                                generation,
-                                slot,
-                                function,
-                                size,
-                                enter: compiler.enter,
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                        thread_shared.pending.fetch_add(1, Ordering::Release);
-                        thread_shared.in_flight.fetch_sub(1, Ordering::Release);
-                    },
-                    Job::Reset => {
-                        // What waits for later is for the old module: answer it, uncompiled
-                        for job in std::mem::take(&mut *thread_shared.later.lock().unwrap()) {
-                            if let Job::Compile {
-                                generation, slot, ..
-                            } = job
-                            {
-                                let _ = done_tx.send(Done {
-                                    generation,
-                                    slot,
-                                    function: 0,
-                                    size: 0,
-                                    enter: 0,
-                                });
-                                thread_shared.pending.fetch_add(1, Ordering::Release);
-                                thread_shared.in_flight.fetch_sub(1, Ordering::Release);
-                            }
-                        }
-                        let Some(fresh) = Compiler::new() else {
-                            return;
-                        };
-                        compiler = fresh;
-                        thread_shared.code_bytes.store(0, Ordering::Relaxed);
-                    },
-                }
+            let compiler = Compiler::new();
+            let _ = ready_tx.send(compiler.is_some());
+            if let Some(compiler) = compiler {
+                compile_jobs(compiler, &shared, locals, &helpers, &job_rx, &done_tx);
             }
         })
         .ok()?;
@@ -550,20 +460,82 @@ fn spawn(
     Some((jobs, thread))
 }
 
-/// Compile one function, counting it: its address, or 0 if it could not be compiled, and the size
-/// of its code.
+/// What a compiler thread does: the jobs of `jobs`, and those that wait for `later` when there are
+/// none, until the queue is closed.
+fn compile_jobs(
+    mut compiler: Compiler,
+    shared: &Shared,
+    locals: &'static [(u32, u8)],
+    helpers: &Helpers,
+    jobs: &Receiver<Job>,
+    done_tx: &Sender<Done>,
+) {
+    // False if nobody takes the results any more
+    let answer = |done: Done| {
+        let sent = done_tx.send(done).is_ok();
+        shared.pending.fetch_add(1, Ordering::Release);
+        shared.in_flight.fetch_sub(1, Ordering::Release);
+        sent
+    };
+    loop {
+        let job = match jobs.try_recv() {
+            Ok(job) => job,
+            Err(TryRecvError::Disconnected) => return,
+            Err(TryRecvError::Empty) => {
+                // (not held while waiting below: `submit_later` takes it)
+                let next = shared.later.lock().unwrap().pop_front();
+                match next {
+                    Some(request) => Job::Compile(request),
+                    None => {
+                        // Nothing queued: give back what compiling took, until the next job
+                        compiler.release_scratch();
+                        match jobs.recv() {
+                            Ok(job) => job,
+                            Err(_) => return,
+                        }
+                    },
+                }
+            },
+        };
+        match job {
+            Job::Wake => {},
+            Job::Compile(request) => {
+                if !answer(compile_one(&mut compiler, shared, locals, helpers, &request)) {
+                    return;
+                }
+            },
+            Job::Reset => {
+                // What waits for later is for the old module: answer it, uncompiled
+                for request in std::mem::take(&mut *shared.later.lock().unwrap()) {
+                    answer(Done {
+                        generation: request.generation,
+                        slot: request.slot,
+                        function: 0,
+                        size: 0,
+                        enter: 0,
+                    });
+                }
+                let Some(fresh) = Compiler::new() else {
+                    return;
+                };
+                compiler = fresh;
+                shared.code_bytes.store(0, Ordering::Relaxed);
+            },
+        }
+    }
+}
+
+/// Compile one function, counting it.
 fn compile_one(
     compiler: &mut Compiler,
     shared: &Shared,
     locals: &'static [(u32, u8)],
     helpers: &Helpers,
-    body: &[u8],
-    cached: &[Cached],
-    bases: &Bases,
-) -> (usize, usize) {
+    request: &Request,
+) -> Done {
     let started = std::time::Instant::now();
     let (function, size) = compiler
-        .compile(body, locals, helpers, cached, bases)
+        .compile(&request.body, locals, helpers, &request.cached, &request.bases)
         .map_or((0, 0), |(f, size)| (f as usize, size));
     shared.compiles.fetch_add(1, Ordering::Relaxed);
     if function == 0 {
@@ -575,7 +547,13 @@ fn compile_one(
     shared
         .code_bytes
         .store(compiler.code_bytes, Ordering::Relaxed);
-    (function, size)
+    Done {
+        generation: request.generation,
+        slot: request.slot,
+        function,
+        size,
+        enter: compiler.enter,
+    }
 }
 
 /// The compiler thread's state: the module the generated code lives in.
@@ -970,6 +948,14 @@ impl<'a, 'b> Translator<'a, 'b> {
         (cached && self.consts.get(&dynamic) == Some(&0)).then_some((offset, byte))
     }
 
+    /// The region (`Bases`) `offset` is in: the start of it and the parameter that holds it.
+    fn region(&self, offset: u64) -> Option<(u64, Value)> {
+        self.bases
+            .iter()
+            .find(|&&(start, len, _)| offset.wrapping_sub(start) < len)
+            .map(|&(start, _, base)| (start, base))
+    }
+
     /// Record that control reaches the end of frame `depth` from here.
     fn reaches(&mut self, depth: usize) -> Option<()> {
         let i = self.frames.len().checked_sub(depth + 1)?;
@@ -988,9 +974,13 @@ impl<'a, 'b> Translator<'a, 'b> {
         self.stack.push(v);
     }
 
-    /// The arguments a branch to `frame` passes: its result, from the top of the stack.
+    fn frame(&self, depth: usize) -> Option<&Frame> {
+        self.frames.iter().nth_back(depth)
+    }
+
+    /// The arguments a branch to frame `depth` passes: its result, from the top of the stack.
     fn branch_args(&self, depth: usize) -> Option<Vec<BlockArg>> {
-        let f = self.frames.get(self.frames.len().checked_sub(depth + 1)?)?;
+        let f = self.frame(depth)?;
         if matches!(f.kind, Kind::Loop) || f.result.is_none() {
             return Some(Vec::new());
         }
@@ -998,11 +988,7 @@ impl<'a, 'b> Translator<'a, 'b> {
     }
 
     fn target(&self, depth: usize) -> Option<Block> {
-        Some(
-            self.frames
-                .get(self.frames.len().checked_sub(depth + 1)?)?
-                .target,
-        )
+        Some(self.frame(depth)?.target)
     }
 
     fn run(mut self, body: &[u8]) -> Option<()> {
@@ -1035,6 +1021,17 @@ impl<'a, 'b> Translator<'a, 'b> {
         Some(())
     }
 
+    /// The end of an arm of a frame: on to `end`, with the frame's result if it has one.
+    fn jump_to_end(&mut self, end: Block, result: Option<Type>) -> Option<()> {
+        self.flush();
+        let args: Vec<BlockArg> = match result {
+            Some(_) => vec![BlockArg::Value(self.pop()?)],
+            None => Vec::new(),
+        };
+        self.b.ins().jump(end, &args);
+        Some(())
+    }
+
     fn else_(&mut self) -> Option<()> {
         let f = self.frames.last_mut()?;
         let Kind::If {
@@ -1048,12 +1045,7 @@ impl<'a, 'b> Translator<'a, 'b> {
         *saw_else = true;
         let before = f.before.clone().unwrap_or_default();
         if !self.unreachable {
-            self.flush();
-            let args: Vec<BlockArg> = match result {
-                Some(_) => vec![BlockArg::Value(self.pop()?)],
-                None => Vec::new(),
-            };
-            self.b.ins().jump(end, &args);
+            self.jump_to_end(end, result)?;
             self.reaches(0)?;
         }
         self.stack.truncate(height);
@@ -1066,12 +1058,7 @@ impl<'a, 'b> Translator<'a, 'b> {
     fn end(&mut self) -> Option<()> {
         let mut f = self.frames.pop()?;
         if !self.unreachable {
-            self.flush();
-            let args: Vec<BlockArg> = match f.result {
-                Some(_) => vec![BlockArg::Value(self.pop()?)],
-                None => Vec::new(),
-            };
-            self.b.ins().jump(f.end, &args);
+            self.jump_to_end(f.end, f.result)?;
             f.incoming.push(std::mem::take(&mut self.known));
         }
         if let Kind::If {
@@ -1214,8 +1201,8 @@ impl<'a, 'b> Translator<'a, 'b> {
 
     /// The host address of the field at `offset` (a constant address).
     fn field_address(&mut self, offset: u64) -> Value {
-        match self.bases.iter().find(|&&(start, len, _)| offset.wrapping_sub(start) < len) {
-            Some(&(start, _, base)) => self.b.ins().iadd_imm_u(base, (offset - start) as i64),
+        match self.region(offset) {
+            Some((start, base)) => self.b.ins().iadd_imm_u(base, (offset - start) as i64),
             None => self.b.ins().iconst(I64, offset as i64),
         }
     }
@@ -1268,11 +1255,7 @@ impl<'a, 'b> Translator<'a, 'b> {
         let dynamic = self.pop()?;
         // In one of the regions: its parameter plus the offset into it (the same address), which
         // a load or store takes as its immediate
-        if let Some(&(start, _, base)) = self
-            .bases
-            .iter()
-            .find(|&&(start, len, _)| offset.wrapping_sub(start) < len)
-        {
+        if let Some((start, base)) = self.region(offset) {
             let at = if self.consts.get(&dynamic) == Some(&0) {
                 base
             } else {
@@ -1324,6 +1307,14 @@ impl<'a, 'b> Translator<'a, 'b> {
         Some(())
     }
 
+    /// Forget the fields that a store of `width` bytes at `offset` overwrites, in part or in whole.
+    fn forget(&mut self, offset: u64, width: u64) {
+        self.known.retain(|&(addr, byte), _| {
+            let len = if byte { 1 } else { 8 };
+            addr + len <= offset || offset + width <= addr
+        });
+    }
+
     fn store(&mut self, op: u8, r: &mut Reader) -> Option<()> {
         r.leb_u()?;
         let offset = r.leb_u()?;
@@ -1344,10 +1335,7 @@ impl<'a, 'b> Translator<'a, 'b> {
             // Replaces a deferred store to the field (which nothing saw); made later
             self.deferred.retain(|&(d, _)| d != k);
             self.pop()?;
-            self.known.retain(|&(addr, byte), _| {
-                let len = if byte { 1 } else { 8 };
-                addr + len <= offset || offset + width <= addr
-            });
+            self.forget(offset, width);
             let known = if k.1 { self.b.ins().band_imm_u(v, 0xff) } else { v };
             self.known.insert(k, known);
             self.deferred.push((k, v));
@@ -1355,11 +1343,7 @@ impl<'a, 'b> Translator<'a, 'b> {
         }
         self.flush_for(dynamic, offset, width);
         if self.consts.get(&dynamic) == Some(&0) {
-            // Forget the fields this store overwrites, in part or in whole.
-            self.known.retain(|&(addr, byte), _| {
-                let len = if byte { 1 } else { 8 };
-                addr + len <= offset || offset + width <= addr
-            });
+            self.forget(offset, width);
         }
         let p = self.address(offset)?;
         let flags = MemFlagsData::new().with_notrap();
@@ -1379,29 +1363,24 @@ impl<'a, 'b> Translator<'a, 'b> {
     }
 
     fn compare(&mut self, cc: IntCC) -> Option<()> {
-        let y = self.pop()?;
-        let x = self.pop()?;
-        let c = self.b.ins().icmp(cc, x, y);
-        let v = self.b.ins().uextend(I32, c);
-        self.push(v);
-        Some(())
+        self.binary(|b, x, y| {
+            let c = b.ins().icmp(cc, x, y);
+            b.ins().uextend(I32, c)
+        })
     }
 
     fn fcompare(&mut self, cc: FloatCC) -> Option<()> {
-        let y = self.pop()?;
-        let x = self.pop()?;
-        let c = self.b.ins().fcmp(cc, x, y);
-        let v = self.b.ins().uextend(I32, c);
-        self.push(v);
-        Some(())
+        self.binary(|b, x, y| {
+            let c = b.ins().fcmp(cc, x, y);
+            b.ins().uextend(I32, c)
+        })
     }
 
     fn eqz(&mut self) -> Option<()> {
-        let x = self.pop()?;
-        let c = self.b.ins().icmp_imm_u(IntCC::Equal, x, 0);
-        let v = self.b.ins().uextend(I32, c);
-        self.push(v);
-        Some(())
+        self.unary(|b, x| {
+            let c = b.ins().icmp_imm_u(IntCC::Equal, x, 0);
+            b.ins().uextend(I32, c)
+        })
     }
 
     fn binary(

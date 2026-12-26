@@ -546,8 +546,8 @@ fn the_instruction_words_reach_their_functions() {
         seed ^= seed << 17;
         seed
     };
-    for r in 0..32 {
-        c.vreg[r] = (next() as u128) << 64 | next() as u128;
+    for v in &mut c.vreg {
+        *v = (next() as u128) << 64 | next() as u128;
     }
     const RN: u32 = 5 << 5;
     const RM: u32 = 6 << 16;

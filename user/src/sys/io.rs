@@ -9,6 +9,7 @@ use crate::files::{
 use crate::host::{self, Instant};
 use crate::{Process, Ret};
 
+use super::nr;
 
 impl Process {
     pub(crate) fn nonblock(&self, fd: i32) -> bool {
@@ -52,11 +53,7 @@ impl Process {
                 let start = at.unwrap_or(pos).min(data.len() as u64) as usize;
                 let out = data[start..start.saturating_add(max).min(data.len())].to_vec();
                 if at.is_none() {
-                    if let Some(Desc {
-                        kind: Kind::Mem { pos, .. },
-                        ..
-                    }) = self.files.get_mut(fd)
-                    {
+                    if let Some(pos) = self.files.pos_mut(fd) {
                         *pos += out.len() as u64;
                     }
                 }
@@ -68,11 +65,7 @@ impl Process {
                     Some(Got::Ok(mut b)) => {
                         self.overlay_file_pages(ino, off, &mut b);
                         if at.is_none() {
-                            if let Some(Desc {
-                                kind: Kind::File { pos, .. },
-                                ..
-                            }) = self.files.get_mut(fd)
-                            {
+                            if let Some(pos) = self.files.pos_mut(fd) {
                                 *pos += b.len() as u64;
                             }
                         }
@@ -90,13 +83,8 @@ impl Process {
                 if pipe.buf.is_empty() {
                     return if pipe.writers == 0 {
                         Ok(Vec::new())
-                    } else if nonblock {
-                        Err(Ret::Val(-EAGAIN))
                     } else {
-                        Err(Ret::Retry {
-                            deadline: None,
-                            on_timeout: 0,
-                        })
+                        Err(Ret::wait_unless(nonblock))
                     };
                 }
                 let n = pipe.buf.len().min(max);
@@ -117,14 +105,7 @@ impl Process {
                     return Err(Ret::Val(-EINVAL));
                 }
                 if count == 0 {
-                    return Err(if nonblock {
-                        Ret::Val(-EAGAIN)
-                    } else {
-                        Ret::Retry {
-                            deadline: None,
-                            on_timeout: 0,
-                        }
-                    });
+                    return Err(Ret::wait_unless(nonblock));
                 }
                 if let Some(Desc {
                     kind: Kind::Event { count },
@@ -230,11 +211,7 @@ impl Process {
                     Some(Got::Ok((n, off))) => {
                         self.update_file_pages(ino, off, &data[..n.min(data.len())]);
                         if at.is_none() {
-                            if let Some(Desc {
-                                kind: Kind::File { pos, .. },
-                                ..
-                            }) = self.files.get_mut(fd)
-                            {
+                            if let Some(pos) = self.files.pos_mut(fd) {
                                 *pos = off + n as u64;
                             }
                         }
@@ -251,14 +228,7 @@ impl Process {
                 };
                 let room = PIPE_BUF_MAX.saturating_sub(pipe.buf.len());
                 if room == 0 {
-                    return Err(if nonblock {
-                        Ret::Val(-EAGAIN)
-                    } else {
-                        Ret::Retry {
-                            deadline: None,
-                            on_timeout: 0,
-                        }
-                    });
+                    return Err(Ret::wait_unless(nonblock));
                 }
                 let n = room.min(data.len());
                 pipe.buf.extend(&data[..n]);
@@ -403,81 +373,40 @@ impl Process {
         Ok(iov)
     }
 
-    /// read
-    pub(super) fn sys_read(&mut self, a: &[u64; 6]) -> Ret {
+    /// read, and pread64 (`at` its offset)
+    pub(super) fn sys_read(&mut self, a: &[u64; 6], at: Option<u64>) -> Ret {
         let v = Ret::Val;
         let fd0 = a[0] as i32;
-        match self.read_fd(fd0, self.rw_count(a[2]), None) {
+        match self.read_fd(fd0, self.rw_count(a[2]), at) {
             Ok(b) => v(if self.write(a[1], &b) { b.len() as i64 } else { -EFAULT }),
             Err(r) => r,
         }
     }
 
-    /// pread64
-    pub(super) fn sys_pread64(&mut self, a: &[u64; 6]) -> Ret {
-        let v = Ret::Val;
-        let fd0 = a[0] as i32;
-        match self.read_fd(fd0, self.rw_count(a[2]), Some(a[3])) {
-            Ok(b) => v(if self.write(a[1], &b) { b.len() as i64 } else { -EFAULT }),
-            Err(r) => r,
-        }
-    }
-
-    /// readv, preadv, preadv2 (whose offset -1 is the current position). Postgres 18 reads
-    /// and writes with them.
-    pub(super) fn sys_readv(&mut self, nr: u64, a: &[u64; 6]) -> Ret {
-        let v = Ret::Val;
-        let fd0 = a[0] as i32;
-        let at = match nr {
-            69 => Some(a[3]),
-            286 => (a[3] != u64::MAX).then_some(a[3]),
-            _ => None,
-        };
-        let iov = match self.iovecs(a[1], a[2]) {
-            Ok(iov) => iov,
-            Err(e) => return v(e),
-        };
-        self.rw_iov(fd0, false, &iov, at, if nr == 286 { a[5] } else { 0 })
-    }
-
-    /// write
-    pub(super) fn sys_write(&mut self, a: &[u64; 6]) -> Ret {
+    /// write, and pwrite64 (`at` its offset)
+    pub(super) fn sys_write(&mut self, a: &[u64; 6], at: Option<u64>) -> Ret {
         let v = Ret::Val;
         let fd0 = a[0] as i32;
         match self.bytes_at(a[1], self.write_count(fd0, a[2])) {
             None => v(-EFAULT),
             Some(b) => self
-                .write_fd(fd0, &b, None)
+                .write_fd(fd0, &b, at)
                 .map_or_else(|r| r, |n| v(n as i64)),
         }
     }
 
-    /// pwrite64
-    pub(super) fn sys_pwrite64(&mut self, a: &[u64; 6]) -> Ret {
-        let v = Ret::Val;
-        let fd0 = a[0] as i32;
-        match self.bytes_at(a[1], self.write_count(fd0, a[2])) {
-            None => v(-EFAULT),
-            Some(b) => self
-                .write_fd(fd0, &b, Some(a[3]))
-                .map_or_else(|r| r, |n| v(n as i64)),
+    /// readv, preadv and preadv2, and (`write`) writev, pwritev and pwritev2. An offset of -1 is the
+    /// current position for the last of each. Postgres 18 reads and writes with them.
+    pub(super) fn sys_rwv(&mut self, nr: u64, write: bool, a: &[u64; 6]) -> Ret {
+        let (at, flags) = match nr {
+            nr::PREADV | nr::PWRITEV => (Some(a[3]), 0),
+            nr::PREADV2 | nr::PWRITEV2 => ((a[3] != u64::MAX).then_some(a[3]), a[5]),
+            _ => (None, 0),
+        };
+        match self.iovecs(a[1], a[2]) {
+            Ok(iov) => self.rw_iov(a[0] as i32, write, &iov, at, flags),
+            Err(e) => Ret::Val(e),
         }
-    }
-
-    /// writev, pwritev, pwritev2 (as preadv2)
-    pub(super) fn sys_writev(&mut self, nr: u64, a: &[u64; 6]) -> Ret {
-        let v = Ret::Val;
-        let fd0 = a[0] as i32;
-        let at = match nr {
-            70 => Some(a[3]),
-            287 => (a[3] != u64::MAX).then_some(a[3]),
-            _ => None,
-        };
-        let iov = match self.iovecs(a[1], a[2]) {
-            Ok(iov) => iov,
-            Err(e) => return v(e),
-        };
-        self.rw_iov(fd0, true, &iov, at, if nr == 287 { a[5] } else { 0 })
     }
 
     /// sendfile(out, in, offset*, count). What is read and not written goes back: the input's
@@ -523,11 +452,7 @@ impl Process {
                 }
             },
             None if unwritten > 0 => {
-                if let Some(Desc {
-                    kind: Kind::File { pos, .. } | Kind::Mem { pos, .. },
-                    ..
-                }) = self.files.get_mut(fd1)
-                {
+                if let Some(pos) = self.files.pos_mut(fd1) {
                     *pos = pos.saturating_sub(unwritten);
                 }
             },
@@ -557,21 +482,13 @@ impl Process {
                 if new < 0 {
                     return v(-EINVAL);
                 }
-                if let Some(Desc {
-                    kind: Kind::File { pos, .. },
-                    ..
-                }) = self.files.get_mut(fd0)
-                {
+                if let Some(pos) = self.files.pos_mut(fd0) {
                     *pos = new as u64;
                 }
                 v(new)
             },
             Kind::Dir { .. } | Kind::VDir { .. } | Kind::Mem { .. } if whence == 0 && off >= 0 => {
-                if let Some(Desc {
-                    kind: Kind::Dir { pos, .. } | Kind::VDir { pos, .. } | Kind::Mem { pos, .. },
-                    ..
-                }) = self.files.get_mut(fd0)
-                {
+                if let Some(pos) = self.files.pos_mut(fd0) {
                     *pos = off as u64;
                 }
                 v(off)

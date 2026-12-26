@@ -32,25 +32,12 @@ IDX_GID = 5
 IDX_TARGET = 6
 IDX_FILENAME = 6
 
-# keep in sync with HASH_LENGTH in copy-to-sha256.py
-HASH_LENGTH = 10
-
 S_IFLNK = 0xA000
 S_IFREG = 0x8000
 S_IFDIR = 0x4000
 
-def hash_file(filename) -> str:
-    with open(filename, "rb", buffering=0) as f:
-        return hash_fileobj(f)
-
-def hash_fileobj(f) -> str:
-    h = hashlib.sha256()
-    for b in iter(lambda: f.read(128*1024), b""):
-        h.update(b)
-    return h.hexdigest()
-
 def blob_name(file_hash, use_compression, filename_to_hash):
-    filename = file_hash[0:HASH_LENGTH] + (".bin.zst" if use_compression else ".bin")
+    filename = cdc.blob_filename(file_hash, use_compression)
     existing = filename_to_hash.get(filename)
     assert existing is None or existing == file_hash, "Collision in short hash (%s and %s)" % (existing, file_hash)
     filename_to_hash[filename] = file_hash
@@ -59,7 +46,7 @@ def blob_name(file_hash, use_compression, filename_to_hash):
 def file_target(f, size, args, filename_to_hash):
     """The blob of an open file, or its chunks' blobs and lengths."""
     if not cdc.split(args, size):
-        return blob_name(hash_fileobj(f), args.zstd, filename_to_hash)
+        return blob_name(cdc.hash_fileobj(f), args.zstd, filename_to_hash)
     return [[blob_name(hashlib.sha256(c).hexdigest(), args.zstd, filename_to_hash), len(c)]
             for c in cdc.chunks(f.read())]
 
@@ -102,17 +89,6 @@ def main():
         (root, total_size) = handle_tar(logger, tar, args)
     else:
         (root, total_size) = handle_dir(logger, path, args.exclude, args)
-
-    if False:
-        # normalize the order of children, useful to debug differences between
-        # the tar and filesystem reader
-        def sort_children(children):
-            for c in children:
-                if isinstance(c[IDX_TARGET], list):
-                    sort_children(c[IDX_TARGET])
-            children.sort()
-
-        sort_children(root)
 
     result = {
         "fsroot": root,

@@ -1,0 +1,761 @@
+//! Loads and stores: through the fast TLB inline, else by the helpers, and the instructions made of them.
+
+use super::*;
+
+impl Gen<'_> {
+    /// Load `size` bytes at VA into the stack as i64 (zero-extended).
+    fn load(&mut self, size: u32) {
+        let l = *self.l;
+        self.tlb_probe(l.read, size);
+        self.c.if_hint(I64, true);
+        {
+            let mem = self.data_addr(l.read);
+            match size {
+                1 => self.c.i64_load8_u(mem),
+                2 => self.c.i64_load16_u(mem),
+                4 => self.c.i64_load32_u(mem),
+                _ => self.c.i64_load(mem),
+            }
+        }
+        self.c.else_();
+        {
+            self.c.get(VA);
+            self.c.i32c(size as i32);
+            self.c.call(H_READ);
+            self.check_pending();
+        }
+        self.c.end();
+    }
+
+    /// Store the i64 in local DATA (low `size` bytes) at VA.
+    pub(super) fn store(&mut self, size: u32) {
+        let l = *self.l;
+        self.tlb_probe_unarmed(l.write, size);
+        self.c.if_hint(EMPTY, true);
+        {
+            let mem = self.data_addr(l.write);
+            self.c.get(DATA);
+            match size {
+                1 => self.c.i64_store8(mem),
+                2 => self.c.i64_store16(mem),
+                4 => self.c.i64_store32(mem),
+                _ => self.c.i64_store(mem),
+            }
+        }
+        self.c.else_();
+        {
+            self.c.get(VA);
+            self.c.i32c(size as i32);
+            self.c.get(DATA);
+            self.c.call(H_WRITE);
+            self.check_pending();
+        }
+        self.c.end();
+    }
+
+    /// Load the two registers of `size` bytes each at VA into locals `a` and `b`: with one look at the
+    /// fast table where both are on a page of it, else each on the slow path. May change VA.
+    fn load_two(&mut self, size: u32, a: u32, b: u32) {
+        let l = *self.l;
+        self.tlb_probe(l.read, 2 * size);
+        self.c.if_hint(EMPTY, true);
+        {
+            let mem = self.data_addr(l.read);
+            self.c.set(IDX);
+            for (i, to) in [a, b].into_iter().enumerate() {
+                self.c.get(IDX);
+                let at = mem + (i as u32 * size) as u64;
+                if size == 4 {
+                    self.c.i64_load32_u(at);
+                } else {
+                    self.c.i64_load(at);
+                }
+                self.c.set(to);
+            }
+        }
+        self.c.else_();
+        for (i, to) in [a, b].into_iter().enumerate() {
+            if i != 0 {
+                self.va_add(size as i64);
+            }
+            self.c.get(VA);
+            self.c.i32c(size as i32);
+            self.c.call(H_READ);
+            self.c.set(to);
+            self.check_pending();
+        }
+        self.c.end();
+    }
+
+    /// Store the low `size` bytes of locals `a` and `b` at VA, one after the other, as `load_two` loads.
+    fn store_two(&mut self, size: u32, a: u32, b: u32) {
+        let l = *self.l;
+        self.tlb_probe_unarmed(l.write, 2 * size);
+        self.c.if_hint(EMPTY, true);
+        {
+            let mem = self.data_addr(l.write);
+            self.c.set(IDX);
+            for (i, from) in [a, b].into_iter().enumerate() {
+                self.c.get(IDX);
+                self.c.get(from);
+                let at = mem + (i as u32 * size) as u64;
+                if size == 4 {
+                    self.c.i64_store32(at);
+                } else {
+                    self.c.i64_store(at);
+                }
+            }
+        }
+        self.c.else_();
+        for (i, from) in [a, b].into_iter().enumerate() {
+            if i != 0 {
+                self.va_add(size as i64);
+            }
+            self.c.get(VA);
+            self.c.i32c(size as i32);
+            self.c.get(from);
+            self.c.call(H_WRITE);
+            self.check_pending();
+        }
+        self.c.end();
+    }
+
+    /// VA += n (the next element or register of a multiple-register access).
+    pub(super) fn va_add(&mut self, n: i64) {
+        self.c.get(VA);
+        self.c.i64c(n);
+        self.c.i64_add();
+        self.c.set(VA);
+    }
+
+    /// Push whether the fast table serves the access: (tag[idx] == VA >> 12) && ((VA & 0xfff) + size <= 0x1000),
+    /// as the one comparison tag[idx] == (VA + size - 1) >> 12, which a branch takes at once (two conditions and
+    /// their `and` made 0/1 values first). The access's last byte is in VA's page then, and in the next one
+    /// (VA >> 12) + 1 when it crosses, which no tag at idx is: a slot holds pages whose low bits are its index,
+    /// and those of the next page are the next index. Sets IDX.
+    fn tlb_probe(&mut self, table: FastTable, size: u32) {
+        self.tlb_compare(table, size);
+        self.tlb_hit(size);
+        self.below_4g(table);
+    }
+
+    /// With RAM above 4 GiB: and the hit pushed with whether the entry at IDX is a page below
+    /// 4 GiB, the ones this code addresses itself (the others' entries hold their bank in the low
+    /// bits, `ram::fast_base`). Machines without such RAM compile none of this.
+    fn below_4g(&mut self, table: FastTable) {
+        if self.l.banks == 0 {
+            return;
+        }
+        self.c.get(IDX);
+        self.c.i32_load(table.base);
+        self.c.i32c(0xfff);
+        self.c.i32_and();
+        self.c.i32_eqz();
+        self.c.i32_and();
+    }
+
+    /// `tlb_probe` for a plain store: also false while an exclusive monitor is armed (the store must clear it,
+    /// on the slow path), as the flag's byte at bit 56 of the page compared: no tag is that large.
+    fn tlb_probe_unarmed(&mut self, table: FastTable, size: u32) {
+        let l = *self.l;
+        self.tlb_compare(table, size);
+        // With one CPU the monitor may stay armed over its own plain stores: whatever makes another thread run
+        // clears it, and a store-exclusive compares what is there with what the load-exclusive saw.
+        if !self.compact() || l.smp != 0 {
+            self.c.i32c(0);
+            self.c.i32_load8_u(l.excl_armed);
+            self.c.i64_extend_i32_u();
+            self.c.i64c(56);
+            self.c.i64_shl();
+            self.c.i64_or();
+        }
+        self.tlb_hit(size);
+        self.below_4g(table);
+    }
+
+    /// Push whether what `tlb_compare` pushed is a hit.
+    fn tlb_hit(&mut self, size: u32) {
+        if self.compact() {
+            self.c.i64c(0x1000 - size as i64);
+            self.c.i64_le_u();
+        } else {
+            self.c.i64_eq();
+        }
+    }
+
+    /// Push tag[idx] (sets IDX, idx = (VA >> 12) & fast_mask) and the page of the access's last byte.
+    fn tlb_compare(&mut self, table: FastTable, size: u32) {
+        self.c.get(VA);
+        self.c.i64c(12);
+        self.c.i64_shr_u();
+        self.c.i32_wrap_i64();
+        self.c.i32c(self.l.fast_mask as i32);
+        self.c.i32_and();
+        self.c.i32c(std::mem::size_of::<crate::cpu::FastPage>().trailing_zeros() as i32);
+        self.c.i32_shl();
+        self.c.tee(IDX);
+        self.c.i64_load(table.tag);
+        self.c.get(VA);
+        if self.compact() {
+            // The offset in the page, or more than that on another
+            self.c.i64_xor();
+            return;
+        }
+        if size > 1 {
+            self.c.i64c(size as i64 - 1);
+            self.c.i64_add();
+        }
+        if crate::cpu::page_tag(1) == 1 {
+            self.c.i64c(12);
+            self.c.i64_shr_u();
+        } else {
+            self.c.i64c(!0xfff);
+            self.c.i64_and();
+        }
+    }
+
+    /// Whether to emit what V8 makes the fewest machine instructions of. (With RAM above 4 GiB the entries have
+    /// to be looked at more closely.) Two thirds of what the processor can do goes into running the code of a
+    /// Postgres query, not into waiting, and a guest load or store was 16 instructions of about 15 a guest
+    /// instruction; so it is 11.
+    fn compact(&self) -> bool {
+        self.options.compact && self.l.banks == 0
+    }
+
+    /// Push the i32 address of the access at VA, whose entry in `table` is at IDX, for a load or store with the
+    /// offset returned.
+    fn data_addr(&mut self, table: FastTable) -> u64 {
+        if !self.compact() {
+            self.host_addr(table);
+            return self.l.mem;
+        }
+        self.c.get(IDX);
+        self.c.i32_load(table.add);
+        self.c.get(VA);
+        self.c.i32_wrap_i64();
+        self.c.i32_add();
+        0
+    }
+
+    /// Push the i32 host offset (page base + VA & 0xfff), relative to `mem`.
+    fn host_addr(&mut self, table: FastTable) {
+        self.c.get(IDX);
+        self.c.i32_load(table.base);
+        self.c.get(VA);
+        self.c.i32_wrap_i64();
+        self.c.i32c(0xfff);
+        self.c.i32_and();
+        self.c.i32_add();
+    }
+
+    // ---------------------------------------------- exclusives and acquire/release
+
+    /// Push the zero-extended `size`-byte value at host offset ST (relative to mem).
+    fn load_at_st(&mut self, size: u32) {
+        let l = *self.l;
+        self.c.get(ST);
+        match size {
+            1 => self.c.i64_load8_u(l.mem),
+            2 => self.c.i64_load16_u(l.mem),
+            4 => self.c.i64_load32_u(l.mem),
+            _ => self.c.i64_load(l.mem),
+        }
+    }
+
+    /// Store the value pushed by `f` (low `size` bytes) at host offset ST.
+    fn store_at_st(&mut self, size: u32, f: impl FnOnce(&mut Self)) {
+        let l = *self.l;
+        self.c.get(ST);
+        f(self);
+        match size {
+            1 => self.c.i64_store8(l.mem),
+            2 => self.c.i64_store16(l.mem),
+            4 => self.c.i64_store32(l.mem),
+            _ => self.c.i64_store(l.mem),
+        }
+    }
+
+    /// LDXR/LDAXR/STXR/STLXR (single register) and LDAR/STLR. The fast TLB
+    /// path is inline; anything else (a miss, a page-crossing access) runs the
+    /// interpreter for the instruction, so faults and corner cases match it.
+    fn ldst_exclusive(&mut self, insn: u32) -> bool {
+        let size = 1u32 << field(insn, 30, 2);
+        let o2 = bit(insn, 23);
+        let load = bit(insn, 22);
+        let o1 = bit(insn, 21);
+        let rs = field(insn, 16, 5);
+        let o0 = bit(insn, 15);
+        let rt2 = field(insn, 10, 5);
+        let rn = field(insn, 5, 5);
+        let rt = insn & 31;
+        if o1 || rt2 != 31 {
+            return false; // pairs, CAS, UNDEFINED encodings
+        }
+        if !o2 && self.l.smp != 0 {
+            return false; // several CPUs: compare-and-swap in the interpreter
+        }
+        if o2 && (rs != 31 || !o0) {
+            return false;
+        }
+        if !o2 && load && rs != 31 {
+            return false;
+        }
+        if !o2 && !load && (rs == rt || (rs == rn && rn != 31)) {
+            return false; // CONSTRAINED UNPREDICTABLE: leave to the interpreter
+        }
+        let l = *self.l;
+        self.xs(rn);
+        self.c.set(VA);
+        // Unaligned to its size: the interpreter, which raises the Alignment fault
+        if size > 1 {
+            self.c.get(VA);
+            self.c.i64c(size as i64 - 1);
+            self.c.i64_and();
+            self.c.i64_eqz();
+            self.c.if_(EMPTY);
+        }
+        if o2 {
+            // LDAR/STLR: ordinary accesses on one core; with several, fenced as the interpreter
+            // does (wasm has only the full fence)
+            let smp = l.smp != 0;
+            if load {
+                if smp {
+                    self.c.atomic_fence();
+                }
+                self.load(size);
+                self.c.set(T0);
+                if smp {
+                    self.c.atomic_fence();
+                }
+                self.wr(rt, |g| g.c.get(T0));
+            } else {
+                self.xr(rt);
+                self.c.set(DATA);
+                if smp {
+                    self.c.atomic_fence();
+                }
+                self.store(size);
+            }
+        } else if load {
+            self.tlb_probe(l.read, size);
+            self.c.if_(EMPTY);
+            self.host_addr(l.read);
+            self.c.set(ST);
+            self.load_at_st(size);
+            self.c.set(T0);
+            self.wr(rt, |g| g.c.get(T0));
+            self.c.i32c(0);
+            self.c.get(ST);
+            self.c.i64_extend_i32_u();
+            self.c.i64_store(l.excl_addr);
+            self.c.i32c(0);
+            self.c.get(T0);
+            self.c.i64_store(l.excl_value);
+            self.c.i32c(0);
+            self.c.i32c(1);
+            self.c.i32_store8(l.excl_armed);
+            self.c.else_();
+            self.interp(insn);
+            self.c.end();
+        } else {
+            self.tlb_probe(l.write, size);
+            self.c.if_(EMPTY);
+            self.host_addr(l.write);
+            self.c.set(ST);
+            // ok = armed && same 64-byte granule && memory holds what the load-exclusive saw
+            self.c.i32c(0);
+            self.c.i32_load8_u(l.excl_armed);
+            self.c.i32c(0);
+            self.c.i64_load(l.excl_addr);
+            self.c.get(ST);
+            self.c.i64_extend_i32_u();
+            self.c.i64_xor();
+            self.c.i64c(!0x3f);
+            self.c.i64_and();
+            self.c.i64_eqz();
+            self.c.i32_and();
+            self.load_at_st(size);
+            self.c.i32c(0);
+            self.c.i64_load(l.excl_value);
+            self.c.i64_eq();
+            self.c.i32_and();
+            self.c.if_(EMPTY);
+            self.store_at_st(size, |g| g.xr(rt));
+            self.wr(rs, |g| g.c.i64c(0));
+            self.c.else_();
+            self.wr(rs, |g| g.c.i64c(1));
+            self.c.end();
+            self.c.i32c(0);
+            self.c.i32c(0);
+            self.c.i32_store8(l.excl_armed);
+            self.c.else_();
+            self.interp(insn);
+            self.c.end();
+        }
+        if size > 1 {
+            self.c.else_();
+            self.interp(insn);
+            self.c.end();
+        }
+        true
+    }
+
+    // -------------------------------------------------------- instructions
+
+    pub(super) fn ldst(&mut self, insn: u32) -> bool {
+        if insn & 0x3b00_0000 == 0x1800_0000 {
+            return self.ldr_literal(insn);
+        }
+        if bit(insn, 26) {
+            return self.fp_guarded(insn, |g| {
+                if insn & 0x3800_0000 == 0x2800_0000 {
+                    g.fp_ldst_pair(insn)
+                } else if insn & 0x3800_0000 == 0x3800_0000 {
+                    g.fp_ldst_reg(insn)
+                } else {
+                    false
+                }
+            });
+        }
+        if insn & 0x3f00_0000 == 0x0800_0000 {
+            return self.ldst_exclusive(insn);
+        }
+        if insn & 0x3800_0000 == 0x2800_0000 {
+            return self.ldst_pair(insn);
+        }
+        if insn & 0x3800_0000 == 0x3800_0000 {
+            return self.ldst_reg(insn);
+        }
+        false
+    }
+
+    /// LDR (literal): a load from this instruction's address plus imm19 * 4: Wt, Xt, LDRSW, and
+    /// St, Dt, Qt; PRFM (literal) is a hint.
+    fn ldr_literal(&mut self, insn: u32) -> bool {
+        let opc = field(insn, 30, 2);
+        let simd = bit(insn, 26);
+        let rt = insn & 31;
+        let at = |g: &mut Self| {
+            let off = g.off + crate::bits::sext(field(insn, 5, 19) as u64, 19) * 4;
+            g.pc_at(off);
+            g.c.set(VA);
+        };
+        if simd {
+            let size = match opc {
+                0 => 4,
+                1 => 8,
+                2 => 16,
+                _ => return false,
+            };
+            return self.fp_guarded(insn, |g| {
+                at(g);
+                g.fp_load_vt(size, T2, T3);
+                g.fp_set_vt(rt, size, T2, T3);
+                true
+            });
+        }
+        if opc == 3 {
+            return true; // PRFM
+        }
+        at(self);
+        self.load(if opc == 1 { 8 } else { 4 });
+        if opc == 2 {
+            self.c.i64_extend32_s(); // LDRSW
+        }
+        self.c.set(T0);
+        self.wr(rt, |g| g.c.get(T0));
+        true
+    }
+
+    fn ldst_pair(&mut self, insn: u32) -> bool {
+        let opc = field(insn, 30, 2);
+        let mode = field(insn, 23, 2);
+        let load = bit(insn, 22);
+        let (size, signed) = match (opc, load) {
+            (0, _) => (4u32, false),
+            (2, _) => (8, false),
+            (1, true) if mode != 0 => (4, true),
+            _ => return false,
+        };
+        let rt2 = field(insn, 10, 5);
+        let rn = field(insn, 5, 5);
+        let rt = insn & 31;
+        let imm = sext(field(insn, 15, 7) as u64, 7) * size as i64;
+        // base in T1, address in VA
+        self.xs(rn);
+        self.c.set(T1);
+        self.c.get(T1);
+        if mode != 1 {
+            self.c.i64c(imm);
+            self.c.i64_add();
+        }
+        self.c.set(VA);
+        if load {
+            self.load_two(size, T2, T3);
+            let ext = |g: &mut Self, l: u32| {
+                g.c.get(l);
+                if signed {
+                    g.c.i64_extend32_s();
+                }
+            };
+            self.wr(rt, |g| ext(g, T2));
+            self.wr(rt2, |g| ext(g, T3));
+        } else {
+            self.xr(rt);
+            self.c.set(DATA);
+            self.xr(rt2);
+            self.c.set(T2);
+            self.store_two(size, DATA, T2);
+        }
+        if mode == 1 || mode == 3 {
+            self.ws(rn, |g| {
+                g.c.get(T1);
+                g.c.i64c(imm);
+                g.c.i64_add();
+            });
+        }
+        true
+    }
+
+    fn ldst_reg(&mut self, insn: u32) -> bool {
+        let size_log = field(insn, 30, 2);
+        let opc = field(insn, 22, 2);
+        let rt = insn & 31;
+        let size = 1u32 << size_log;
+        let Some(wb) = self.ldst_reg_addr(insn, size_log) else {
+            return false;
+        };
+        match opc {
+            0 => {
+                self.xr(rt);
+                self.c.set(DATA);
+                self.store(size);
+            },
+            1 => {
+                self.load(size);
+                self.c.set(T2);
+                self.wr(rt, |g| g.c.get(T2));
+            },
+            2 if size_log == 3 => {
+                // PRFM: no writeback forms reach here (interpreted as UNDEFINED)
+                if wb.is_some() {
+                    return false;
+                }
+            },
+            2 | 3 => {
+                if opc == 3 && size_log >= 2 {
+                    return false;
+                }
+                self.load(size);
+                match size {
+                    1 => self.c.i64_extend8_s(),
+                    2 => self.c.i64_extend16_s(),
+                    _ => self.c.i64_extend32_s(),
+                }
+                if opc == 3 {
+                    self.trunc32(false);
+                }
+                self.c.set(T2);
+                self.wr(rt, |g| g.c.get(T2));
+            },
+            _ => return false,
+        }
+        self.ldst_writeback(insn, wb);
+        true
+    }
+
+    /// The base register's writeback after a single-register load or store, if any.
+    fn ldst_writeback(&mut self, insn: u32, wb: Option<(bool, i64)>) {
+        if let Some((post, imm)) = wb {
+            self.ws(field(insn, 5, 5), |g| {
+                g.c.get(VA);
+                if post {
+                    g.c.i64c(imm);
+                    g.c.i64_add();
+                }
+            });
+        }
+    }
+
+    /// The address of a single-register load or store into VA (unsigned offset, unscaled,
+    /// pre- and post-index, register offset), with offsets scaled by `size_log`. Returns the
+    /// writeback it needs, `Some(None)` for none, or None for a form left to the interpreter.
+    fn ldst_reg_addr(&mut self, insn: u32, size_log: u32) -> Option<Option<(bool, i64)>> {
+        let rn = field(insn, 5, 5);
+        let mut wb: Option<(bool, i64)> = None; // (post-index, imm)
+        if bit(insn, 24) {
+            let imm = (field(insn, 10, 12) as i64) << size_log;
+            self.xs(rn);
+            if imm != 0 {
+                self.c.i64c(imm);
+                self.c.i64_add();
+            }
+            self.c.set(VA);
+        } else if !bit(insn, 21) {
+            let imm = sext(field(insn, 12, 9) as u64, 9);
+            match field(insn, 10, 2) {
+                0 => {
+                    self.xs(rn);
+                    self.c.i64c(imm);
+                    self.c.i64_add();
+                    self.c.set(VA);
+                },
+                1 => {
+                    self.xs(rn);
+                    self.c.set(VA);
+                    wb = Some((true, imm));
+                },
+                3 => {
+                    self.xs(rn);
+                    self.c.i64c(imm);
+                    self.c.i64_add();
+                    self.c.set(VA);
+                    wb = Some((false, imm));
+                },
+                _ => return None, // unprivileged
+            }
+        } else if field(insn, 10, 2) == 2 {
+            let rm = field(insn, 16, 5);
+            let option = field(insn, 13, 3);
+            if option & 2 == 0 {
+                return None;
+            }
+            let shift = if bit(insn, 12) { size_log } else { 0 };
+            self.xs(rn);
+            self.xr(rm);
+            match option {
+                2 => self.trunc32(false),
+                6 => self.c.i64_extend32_s(),
+                _ => {},
+            }
+            if shift != 0 {
+                self.c.i64c(shift as i64);
+                self.c.i64_shl();
+            }
+            self.c.i64_add();
+            self.c.set(VA);
+        } else {
+            return None;
+        }
+        Some(wb)
+    }
+
+    /// Load `size` bytes (1 to 16) at VA into Vt, zeroing the rest of it. A 16-byte access is two
+    /// 8-byte ones; Vt is written only once both have been read.
+    fn fp_load_vt(&mut self, size: u32, lo: u32, hi: u32) {
+        if size == 16 {
+            self.c.get(VA);
+            self.c.set(PAGE);
+            self.load_two(8, lo, hi);
+            self.c.get(PAGE);
+            self.c.set(VA);
+        } else {
+            self.load(size);
+            self.c.set(lo);
+        }
+    }
+
+    /// Write a loaded value (locals lo, hi) into Vt.
+    fn fp_set_vt(&mut self, rt: u32, size: u32, lo: u32, hi: u32) {
+        self.vst(rt, 0, |g| g.c.get(lo));
+        self.vst(rt, 1, |g| {
+            if size == 16 {
+                g.c.get(hi);
+            } else {
+                g.c.i64c(0);
+            }
+        });
+    }
+
+    /// Store `size` bytes (1 to 16) of Vt at VA (VA is left as it was).
+    fn fp_store_vt(&mut self, rt: u32, size: u32) {
+        self.vld(rt, 0);
+        self.c.set(DATA);
+        if size == 16 {
+            self.vld(rt, 1);
+            self.c.set(T2);
+            self.c.get(VA);
+            self.c.set(PAGE);
+            self.store_two(8, DATA, T2);
+            self.c.get(PAGE);
+            self.c.set(VA);
+        } else {
+            self.store(size);
+        }
+    }
+
+    /// LDR / STR (immediate, unscaled, pre/post-index, register offset) of B, H, S, D and Q
+    /// registers: bits moved between memory and a SIMD&FP register.
+    fn fp_ldst_reg(&mut self, insn: u32) -> bool {
+        let size_bits = field(insn, 30, 2);
+        let opc = field(insn, 22, 2);
+        let rt = insn & 31;
+        // opc bit 1 with size 0 is the 128-bit (Q) form; with any other size, unallocated
+        let (size_log, load) = match (size_bits, opc) {
+            (s, 0) => (s, false),
+            (s, 1) => (s, true),
+            (0, 2) => (4, false),
+            (0, 3) => (4, true),
+            _ => return false,
+        };
+        let size = 1u32 << size_log;
+        let Some(wb) = self.ldst_reg_addr(insn, size_log) else {
+            return false;
+        };
+        if load {
+            self.fp_load_vt(size, T2, T3);
+            self.fp_set_vt(rt, size, T2, T3);
+        } else {
+            self.fp_store_vt(rt, size);
+        }
+        self.ldst_writeback(insn, wb);
+        true
+    }
+
+    /// LDP / STP / LDNP / STNP of S, D and Q registers.
+    fn fp_ldst_pair(&mut self, insn: u32) -> bool {
+        let size: u32 = match field(insn, 30, 2) {
+            0 => 4,
+            1 => 8,
+            2 => 16,
+            _ => return false,
+        };
+        let mode = field(insn, 23, 2);
+        let load = bit(insn, 22);
+        let rt2 = field(insn, 10, 5);
+        let rn = field(insn, 5, 5);
+        let rt = insn & 31;
+        if load && rt == rt2 {
+            return false; // CONSTRAINED UNPREDICTABLE: as the interpreter does
+        }
+        let imm = sext(field(insn, 15, 7) as u64, 7) * size as i64;
+        // base in T1, address in VA
+        self.xs(rn);
+        self.c.set(T1);
+        self.c.get(T1);
+        if mode != 1 {
+            self.c.i64c(imm);
+            self.c.i64_add();
+        }
+        self.c.set(VA);
+        if load {
+            self.fp_load_vt(size, T2, T3);
+            self.va_add(size as i64);
+            self.fp_load_vt(size, T4, T0);
+            self.fp_set_vt(rt, size, T2, T3);
+            self.fp_set_vt(rt2, size, T4, T0);
+        } else {
+            self.fp_store_vt(rt, size);
+            self.va_add(size as i64);
+            self.fp_store_vt(rt2, size);
+        }
+        if mode == 1 || mode == 3 {
+            self.ws(rn, |g| {
+                g.c.get(T1);
+                g.c.i64c(imm);
+                g.c.i64_add();
+            });
+        }
+        true
+    }
+}

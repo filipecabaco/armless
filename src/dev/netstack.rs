@@ -278,6 +278,10 @@ impl Stack {
         self.ipv4(src, GUEST_IP, PROTO_TCP, &t);
     }
 
+    fn send_syn(&mut self, id: u32, isn: u32) {
+        self.segment(id, SYN, isn, &[], &[2, 4, (MSS >> 8) as u8, MSS as u8]);
+    }
+
     fn segment(&mut self, id: u32, flags: u8, seq: u32, payload: &[u8], options: &[u8]) {
         let Some(c) = self.conns.get(&id) else { return };
         let (ip, sport, dport, ack) = (c.remote_ip, c.remote_port, c.guest_port, c.rcv_nxt);
@@ -417,7 +421,7 @@ impl Stack {
         c.snd_una = isn;
         c.snd_nxt = isn.wrapping_add(1);
         c.last_progress = self.now;
-        self.segment(id, SYN, isn, &[], &[2, 4, (MSS >> 8) as u8, MSS as u8]);
+        self.send_syn(id, isn);
     }
 
     /// Refuse a connection the guest opened (TcpClosed follows, like for every TcpOpen).
@@ -471,8 +475,7 @@ impl Stack {
 
     /// Open a connection from the router to the guest's `port`.
     pub fn connect(&mut self, port: u16) -> u32 {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.new_id();
         let rport = router_port(id);
         let isn = self.next_isn();
         self.conns.insert(
@@ -481,11 +484,10 @@ impl Stack {
         );
         let c = self.conns.get_mut(&id).unwrap();
         c.snd_nxt = isn.wrapping_add(1);
-        self.segment(id, SYN, isn, &[], &[2, 4, (MSS >> 8) as u8, MSS as u8]);
+        self.send_syn(id, isn);
         id
     }
 
-    /// Bytes the host gave a connection that the guest has not acknowledged.
     /// The host consumed `n` bytes of `id`'s data (wrote them out, or dropped them): with flow
     /// control, that much more room in the window, and a window update for the guest once there
     /// is room for a segment again (it waits for one, or probes).
@@ -499,6 +501,7 @@ impl Stack {
         }
     }
 
+    /// Bytes the host gave a connection that the guest has not acknowledged.
     pub fn buffered(&self, id: u32) -> usize {
         if self.is_local(id) {
             return self.local_buffered(id);
@@ -510,6 +513,12 @@ impl Stack {
     #[cfg(test)]
     fn remote_port(&self, id: u32) -> Option<u16> {
         self.conns.get(&id).map(|c| c.remote_port)
+    }
+
+    fn new_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
     }
 
     fn next_isn(&mut self) -> u32 {
@@ -576,13 +585,9 @@ impl Stack {
                 continue;
             }
             match c.state {
-                State::SynReceived => {
+                State::SynReceived | State::SynSent => {
                     let isn = c.snd_una;
-                    self.segment(id, SYN, isn, &[], &[2, 4, (MSS >> 8) as u8, MSS as u8]);
-                },
-                State::SynSent => {
-                    let isn = c.snd_una;
-                    self.segment(id, SYN, isn, &[], &[2, 4, (MSS >> 8) as u8, MSS as u8]);
+                    self.send_syn(id, isn);
                 },
                 State::Established => {
                     if c.in_flight() == 0 {
@@ -819,6 +824,55 @@ impl Stack {
         Some(r)
     }
 
+    /// A segment of no connection we know: one the guest opens, or one to reset.
+    fn tcp_unknown(&mut self, dst: [u8; 4], t: &[u8], out: &Outbox) {
+        let sport = be16(t, 0);
+        let dport = be16(t, 2);
+        let seq = be32(t, 4);
+        let ack = be32(t, 8);
+        let off = tcp_header(t);
+        let flags = t[13];
+        if flags & RST != 0 {
+            return;
+        }
+        let opens = flags & (SYN | ACK) == SYN;
+        if !opens || self.conns.len() >= MAX_CONNS {
+            // No room for it, or not a connection we know (e.g. from before a restore): reset it.
+            let (rseq, rack, rflags) = if flags & ACK != 0 {
+                (ack, 0, RST)
+            } else {
+                let len = (t.len() - off) as u32 + (flags & (SYN | FIN) != 0) as u32;
+                (0, seq.wrapping_add(len), RST | ACK)
+            };
+            self.tcp_raw(dst, dport, sport, rseq, rack, rflags, OUR_WINDOW, &[], &[]);
+            return;
+        }
+        let id = self.new_id();
+        let mut c = self.new_conn(id, sport, dst, dport, State::SynReceived, 0);
+        c.rcv_nxt = seq.wrapping_add(1);
+        c.guest_window = be16(t, 14) as u32;
+        c.mss = segment_size(&t[20..off]);
+        let host = self.host_of(dst);
+        let proxy = dport == PROXY_PORT && host == PROXY_HOST;
+        if proxy || dport == 80 || (dport == 443 && self.tls.is_some()) {
+            // The web relay answers this one itself (the proxy's CONNECT first, for it)
+            c.web = Some(Box::new(if proxy {
+                Web::proxy(id, self.tls.is_some())
+            } else {
+                Web::new(id, dport == 443, host)
+            }));
+            self.conns.insert(id, c);
+            self.accept(id);
+            return;
+        }
+        self.conns.insert(id, c);
+        out.push(Event::TcpOpen {
+            id,
+            host,
+            port: dport,
+        });
+    }
+
     fn tcp_in(&mut self, dst: [u8; 4], t: &[u8], out: &Outbox) {
         if t.len() < 20 {
             return;
@@ -827,7 +881,7 @@ impl Stack {
         let dport = be16(t, 2);
         let seq = be32(t, 4);
         let ack = be32(t, 8);
-        let off = ((t[12] >> 4) as usize * 4).clamp(20, t.len());
+        let off = tcp_header(t);
         let flags = t[13];
         let window = be16(t, 14) as u32;
         let payload = &t[off..];
@@ -839,50 +893,7 @@ impl Stack {
             .map(|c| c.id);
 
         let Some(id) = id else {
-            if flags & RST != 0 {
-                return;
-            }
-            if flags & SYN != 0 && flags & ACK == 0 && self.conns.len() >= MAX_CONNS {
-                let len = payload.len() as u32 + 1;
-                self.tcp_raw(dst, dport, sport, 0, seq.wrapping_add(len), RST | ACK, OUR_WINDOW, &[], &[]);
-                return;
-            }
-            if flags & SYN != 0 && flags & ACK == 0 {
-                let id = self.next_id;
-                self.next_id = self.next_id.wrapping_add(1).max(1);
-                let mut c = self.new_conn(id, sport, dst, dport, State::SynReceived, 0);
-                c.rcv_nxt = seq.wrapping_add(1);
-                c.guest_window = window;
-                c.mss = segment_size(&t[20..off]);
-                let host = self.host_of(dst);
-                if dport == 80 || (dport == 443 && self.tls.is_some()) || (dport == PROXY_PORT && host == PROXY_HOST) {
-                    // The web relay answers this one itself (the proxy's CONNECT first, for it)
-                    c.web = Some(Box::new(if dport == PROXY_PORT && host == PROXY_HOST {
-                        Web::proxy(id, self.tls.is_some())
-                    } else {
-                        Web::new(id, dport == 443, host)
-                    }));
-                    self.conns.insert(id, c);
-                    self.accept(id);
-                    return;
-                }
-                self.conns.insert(id, c);
-                out.push(Event::TcpOpen {
-                    id,
-                    host,
-                    port: dport,
-                });
-                return;
-            }
-            // Not a connection we know (e.g. from before a restore): reset it.
-            let (rseq, rack, rflags) = if flags & ACK != 0 {
-                (ack, 0, RST)
-            } else {
-                let len = payload.len() as u32 + (flags & (SYN | FIN) != 0) as u32;
-                (0, seq.wrapping_add(len), RST | ACK)
-            };
-            self.tcp_raw(dst, dport, sport, rseq, rack, rflags, OUR_WINDOW, &[], &[]);
-            return;
+            return self.tcp_unknown(dst, t, out);
         };
 
         if flags & RST != 0 {
@@ -898,7 +909,7 @@ impl Stack {
                     // The guest retransmitted its SYN.
                     if c.accepted {
                         let isn = c.snd_una;
-                        self.segment(id, SYN, isn, &[], &[2, 4, (MSS >> 8) as u8, MSS as u8]);
+                        self.send_syn(id, isn);
                     }
                     return;
                 }
@@ -1046,6 +1057,11 @@ impl Stack {
 /// new one from the same port would collide with one of them.
 fn router_port(id: u32) -> u16 {
     40000 + (id % 21000) as u16
+}
+
+/// The length of a segment's header, options included.
+fn tcp_header(t: &[u8]) -> usize {
+    ((t[12] >> 4) as usize * 4).clamp(20, t.len())
 }
 
 /// The most to put in a segment for a guest whose SYN carried `opts`.

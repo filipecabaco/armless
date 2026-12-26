@@ -1,4 +1,5 @@
-"""Content-defined chunking for large files (shared by fs2json.py and copy-to-sha256.py).
+"""Blob names, and content-defined chunking for large files (shared by fs2json.py and
+copy-to-sha256.py).
 
 A gear hash (FastCDC-style, with normalized chunking) picks cut points from the
 contents, so an insertion early in a file only changes the chunks around it and
@@ -51,6 +52,19 @@ def chunks(data):
         end = cut(data, start)
         yield view[start:end]
         start = end
+
+
+def hash_fileobj(f):
+    """SHA-256 of an open file, in hex."""
+    h = hashlib.sha256()
+    for b in iter(lambda: f.read(128 * 1024), b""):
+        h.update(b)
+    return h.hexdigest()
+
+
+def blob_filename(file_hash, zstd):
+    """The name of the blob whose contents have this hash (compressed or not)."""
+    return file_hash[:10] + (".bin.zst" if zstd else ".bin")
 
 
 def add_args(parser):

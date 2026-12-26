@@ -207,13 +207,13 @@ impl<H: Host> Cpu<H> {
         me.power.store(r.u32()?, Ordering::SeqCst);
         me.entry.store(r.u64()?, Ordering::SeqCst);
         me.context.store(r.u64()?, Ordering::SeqCst);
-        for i in 0..31 {
-            self.x[i] = r.u64()?;
+        for x in &mut self.x[..31] {
+            *x = r.u64()?;
         }
-        for i in 0..32 {
+        for v in &mut self.vreg {
             let lo = r.u64()? as u128;
             let hi = r.u64()? as u128;
-            self.vreg[i] = lo | hi << 64;
+            *v = lo | hi << 64;
         }
         self.pc = r.u64()?;
         self.sp_el0 = r.u64()?;
