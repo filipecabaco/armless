@@ -137,6 +137,7 @@ vm.on("stop", ({ reason, code }) => console.log(reason, code)); // "exit", 0
 | `mac` | the NIC's MAC address, `"aa:bb:cc:dd:ee:ff"` |
 | `jit`, `jit_threshold` | the wasm JIT on or off (default on) and how often a block runs before it is compiled (default 2048) |
 | `jit_link` | whether compiled pages go on in one another by WebAssembly tail calls, instead of returning to the run loop: by default where the browser has them (Chrome 112, Firefox 121, Safari 18.2), except Safari 27.0 to 27.2, which could crash on them |
+| `jit_merge` | whether a page's compiled code is kept in one module, compiled again when more of it gets hot, instead of in up to four (default on). Off, a page compiles less often and its code runs slower: Postgres queries by about a fifth |
 | `jit_profile` | with `initial_state` and one CPU: a JIT profile (URL or bytes) of an earlier run of the same snapshot, from `vm.jit_profile()` or natively from `Runner::jit_profile`. Its code compiles in the background once the machine runs, instead of when it gets hot; a page that holds other code now is skipped |
 | `extenders` | extenders (URLs or bytes), from `vm.extender(name)` or natively from `--learn`: what earlier runs of a program (a kernel, a language's runtime) got compiled, known by what its code pages hold. Unlike a `jit_profile`, one works in any machine that runs the same build of the program, with or without a snapshot and on any number of CPUs, and several go together. One that can't be loaded is only a warning |
 | `autostart` | run as soon as it is set up (default true); otherwise call `run()` |
@@ -316,7 +317,9 @@ depend on it too) links no Cranelift).
   runs by default, 2048 in the browser, `ARMLESS_JIT_THRESHOLD`) are compiled a page at a
   time: to WebAssembly in the browser, to host code with Cranelift natively, on a compiler
   thread per CPU. Compiled pages go on in one another by tail calls (`ARMLESS_JIT_LINK=0`
-  turns that off natively).
+  turns that off natively). In the browser a page's code stays in one module; natively a page
+  may have up to four for a while, unless `ARMLESS_JIT_MERGE=1`, which makes long runs faster
+  and short ones slower.
   Compiled code covers the integer instructions, SIMD&FP loads and stores, the common
   integer NEON operations, scalar floating point (inline when FPCR is as Linux runs it and
   the numbers are ordinary), and in-page indirect branches. Vector floating point runs lane

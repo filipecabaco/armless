@@ -43,7 +43,7 @@ const KNOWN_ENTRIES: usize = if cfg!(target_arch = "wasm32") { 160 } else { 8 };
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 const CHAIN_BUDGET: u64 = 0x400;
 /// Extra modules a page gets (see `PageInfo::extra`) before its own module is compiled again with
-/// all their entries, so that they chain to one another again.
+/// all their entries, so that they chain to one another again. None with `Jit::merge`.
 const CONSOLIDATE: usize = 3;
 const LOOKUP_BITS: u32 = 14;
 const LOOKUP: usize = 1 << LOOKUP_BITS;
@@ -186,6 +186,12 @@ pub struct Jit {
     pub threshold: u32,
     /// `gen::Options::regs`: in the browser. (The native JIT compiles that code too, for its tests.)
     pub(crate) regs: bool,
+    /// Compile a page again with every entry it has as soon as one gets hot, rather than let it be in
+    /// several modules (`PageInfo::extra`) for a while. Going from one module to another looks the target up
+    /// and forgets the registers in locals: in Postgres, half of all such jumps stayed on their page. The page
+    /// compiles more often, which costs Cranelift more than it does a browser: natively only if asked for,
+    /// ARMLESS_JIT_MERGE=1.
+    pub merge: bool,
     /// Compiles are a profile's (`jit_prewarm`), so they wait for the ones code needs now.
     prewarming: bool,
     /// Whether each slot's module has run since it was compiled: a profile keeps only the pages
@@ -318,6 +324,7 @@ impl Jit {
                 .unwrap_or(if cfg!(target_arch = "wasm32") { 2048 } else { 1024 })
                 .max(1),
             regs: cfg!(target_arch = "wasm32"),
+            merge: cfg!(target_arch = "wasm32") || std::env::var("ARMLESS_JIT_MERGE").is_ok_and(|v| v == "1"),
             prewarming: false,
             slot_used: vec![false; SLOTS as usize],
             slot_later: vec![false; SLOTS as usize],
@@ -393,6 +400,11 @@ impl Jit {
         self.flush_all();
         self.jc_clear();
         self.jc = if on { vec![[u64::MAX, 0]; 4 * gen::JC_ENTRIES] } else { Vec::new() };
+    }
+
+    /// How many modules the pages' compiled code is in.
+    pub fn modules(&self) -> u64 {
+        self.pages.values().map(|i| i.slot.is_some() as u64 + i.extra.len() as u64).sum()
     }
 
     /// Forget the jump caches: a translation or a module changed.
@@ -807,8 +819,9 @@ impl<H: Host> Cpu<H> {
         }
         // A page with a module (or one on the way) gets another for this entry and the warm ones
         // no module has; else the page's module is (re)compiled with them all, and with the
-        // entries of its extra modules once there are a few of those.
-        let consolidate = additive && !busy && info.extra.len() >= CONSOLIDATE;
+        // entries of its extra modules once there are a few of those, or any (`merge`).
+        let most = if self.jit.merge { 0 } else { CONSOLIDATE };
+        let consolidate = additive && !busy && info.extra.len() >= most;
         let extra = additive && (info.slot.is_some() || busy) && !consolidate;
         let mut entries: Vec<u16> = if extra { Vec::new() } else { info.entries.clone() };
         if consolidate {

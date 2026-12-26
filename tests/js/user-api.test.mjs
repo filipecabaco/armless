@@ -718,8 +718,29 @@ test("compiled pages go on in one another, unless jit_link is off", async () => 
   assert.ok(entries.undefined * 20 < entries.false, `entries into compiled code: ${JSON.stringify(entries)}`);
 });
 
-/** Runs /bin/calls to its end: its machine, stopped */
-async function run_calls(options) {
+test("a page's compiled code is kept in one module, unless jit_merge is off", async () => {
+  const p = new Prog();
+  // add x0, x0, #1; ret
+  for (const at of [0x100, 0x200, 0x300]) p.put(at, new Uint8Array(new Uint32Array([0x91000400, 0xd65f03c0]).buffer));
+  p.li(0, 0);
+  for (const at of [0x100, 0x200, 0x300]) {
+    p.arg(1, D(at));
+    p.li(11, 3_000_000);
+    p.code.push(0xd63f0020, 0xf100056b, 0x54ffffc1); // blr x1; subs x11, x11, #1; b.ne back 2
+  }
+  const files = filesystem({ calls: p.exit_x0().elf() }), modules = {};
+  for (const jit_merge of [undefined, true, false]) {
+    const vm = await run_calls({ jit_merge, jit_threshold: 64, filesystem: files }, 9_000_000);
+    modules[jit_merge] = vm.exports.armless_jit_stat(8);
+    vm.destroy();
+  }
+  assert.equal(modules.undefined, 2, JSON.stringify(modules)); // the program's page and its data's
+  assert.equal(modules.true, 2, JSON.stringify(modules));
+  assert.ok(modules.false > 2, JSON.stringify(modules));
+});
+
+/** Runs /bin/calls to its end, with exit code `code`: its machine, stopped */
+async function run_calls(options, code = 15_000_000) {
   const vm = new Armless({
     wasm, memory_mb: 64, autostart: false, jit_threshold: 4096, filesystem: filesystem({ calls: calls_prog() }),
     user: { argv: ["/bin/calls"] }, ...options,
@@ -727,7 +748,7 @@ async function run_calls(options) {
   await vm.ready;
   const stopped = new Promise((r) => vm.on("stop", r));
   vm.run();
-  assert.equal((await stopped).code, 15_000_000);
+  assert.equal((await stopped).code, code);
   return vm;
 }
 

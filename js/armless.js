@@ -261,6 +261,7 @@
       jit_imports.armless_jit_fp3 = exports.armless_jit_fp3;
       jit_imports.armless_jit_flags = exports.armless_jit_flags;
       exports.armless_jit_link(msg.jit_link ? 1 : 0);
+      exports.armless_jit_merge(msg.jit_merge ? 1 : 0);
       exports.armless_jit_config(msg.jit ? 1 : 0, msg.jit_threshold | 0);
       const mem32 = new Int32Array(memory.buffer);
       const wake = exports.armless_smp_wake_addr(index) >>> 2;
@@ -668,6 +669,7 @@
       if (o.mac) mac = this._copy_in(Uint8Array.from(o.mac.split(":").map((x) => parseInt(x, 16))));
       if (e.armless_create(o.memory_mb, this.cpus, flags, mac) !== 0) throw new Error("armless: " + this._error());
       e.armless_jit_link(o.jit && jit_links(o.jit_link) ? 1 : 0);
+      e.armless_jit_merge(o.jit_merge === false ? 0 : 1);
       e.armless_jit_config(o.jit ? 1 : 0, o.jit_threshold | 0);
       if (o.debug) {
         // Off by default: samples of the memory, every few seconds and where it moves (see memory_report)
@@ -1390,6 +1392,7 @@
           time_origin: performance.timeOrigin, table_size: TABLE_SIZE,
           jit: this.options.jit, jit_threshold: this.options.jit_threshold | 0, budget: BUDGET,
           jit_link: this.options.jit && jit_links(this.options.jit_link),
+          jit_merge: this.options.jit_merge !== false,
           banks: this._banks || null,
         });
       }
