@@ -104,10 +104,11 @@ fn align(n: usize) -> usize {
     (n + 3) & !3
 }
 
-/// What the kernel answers to the requests in `req` (one or more netlink messages) from port
-/// `pid`: the bytes of one datagram.
+/// The bytes of replies past which the rest of a send's requests go unanswered (`answer`)
 const REPLY_MAX: usize = 64 << 10;
 
+/// What the kernel answers to the requests in `req` (one or more netlink messages) from port
+/// `pid`: the bytes of one datagram.
 pub(crate) fn answer(req: &[u8], pid: u32, network: bool, guest: [u8; 4], router: [u8; 4]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut at = 0;

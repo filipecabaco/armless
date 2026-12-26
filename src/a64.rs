@@ -138,13 +138,7 @@ impl<H: Host> Cpu<H> {
     /// ADR / ADRP
     #[inline(always)]
     pub(crate) fn adr(&mut self, insn: u32) -> Res<()> {
-        self.adr_at(insn, self.pc);
-        Ok(())
-    }
-
-    /// ADR / ADRP of the instruction at `pc`.
-    #[inline(always)]
-    pub(crate) fn adr_at(&mut self, insn: u32, pc: u64) {
+        let pc = self.pc;
         let rd = insn & 31;
         let immlo = field(insn, 29, 2) as u64;
         let immhi = field(insn, 5, 19) as u64;
@@ -155,6 +149,7 @@ impl<H: Host> Cpu<H> {
             pc.wrapping_add(imm as u64)
         };
         self.wr(rd, v);
+        Ok(())
     }
 
     /// ADD/ADDS/SUB/SUBS (immediate)
@@ -163,18 +158,12 @@ impl<H: Host> Cpu<H> {
         let sf = bit(insn, 31);
         let rd = insn & 31;
         let rn = field(insn, 5, 5);
-        let sub = bit(insn, 30);
-        let set = bit(insn, 29);
         let mut imm = field(insn, 10, 12) as u64;
         if bit(insn, 22) {
             imm <<= 12;
         }
-        let x = self.xs(rn);
-        let (r, n, z, c, v) =
-            if sub { add_with_carry(x, !imm, true, sf) } else { add_with_carry(x, imm, false, sf) };
-        let r = trunc(r, sf);
-        if set {
-            self.set_flags(n, z, c, v);
+        let r = self.addsub(insn, self.xs(rn), imm, sf);
+        if bit(insn, 29) {
             self.wr(rd, r);
         } else {
             self.ws(rd, r);
@@ -346,82 +335,48 @@ impl<H: Host> Cpu<H> {
     /// B / BL
     #[inline(always)]
     pub(crate) fn b_bl(&mut self, insn: u32) -> Res<()> {
-        self.next_pc = self.b_bl_at(insn, self.pc);
+        if bit(insn, 31) {
+            self.x[30] = self.pc.wrapping_add(4);
+        }
+        self.branch_by(sext((insn & 0x3ff_ffff) as u64, 26) << 2);
         Ok(())
     }
 
-    /// B / BL of the instruction at `pc`: where it goes.
+    /// The instruction branches to `off` bytes from itself.
     #[inline(always)]
-    pub(crate) fn b_bl_at(&mut self, insn: u32, pc: u64) -> u64 {
-        let off = sext((insn & 0x3ff_ffff) as u64, 26) << 2;
-        if bit(insn, 31) {
-            self.x[30] = pc.wrapping_add(4);
-        }
-        pc.wrapping_add(off as u64)
+    fn branch_by(&mut self, off: i64) {
+        self.next_pc = self.pc.wrapping_add(off as u64);
     }
 
     /// CBZ / CBNZ
     #[inline(always)]
     pub(crate) fn cbz_cbnz(&mut self, insn: u32) -> Res<()> {
-        if let Some(target) = self.cbz_cbnz_at(insn, self.pc) {
-            self.next_pc = target;
-        }
-        Ok(())
-    }
-
-    /// CBZ / CBNZ of the instruction at `pc`: where it goes if it is taken.
-    #[inline(always)]
-    pub(crate) fn cbz_cbnz_at(&self, insn: u32, pc: u64) -> Option<u64> {
         let sf = bit(insn, 31);
         let t = trunc(self.xr(insn & 31), sf);
         if (t == 0) != bit(insn, 24) {
-            let off = sext(field(insn, 5, 19) as u64, 19) << 2;
-            Some(pc.wrapping_add(off as u64))
-        } else {
-            None
+            self.branch_by(sext(field(insn, 5, 19) as u64, 19) << 2);
         }
+        Ok(())
     }
 
     /// TBZ / TBNZ
     #[inline(always)]
     pub(crate) fn tbz_tbnz(&mut self, insn: u32) -> Res<()> {
-        if let Some(target) = self.tbz_tbnz_at(insn, self.pc) {
-            self.next_pc = target;
-        }
-        Ok(())
-    }
-
-    /// TBZ / TBNZ of the instruction at `pc`: where it goes if it is taken.
-    #[inline(always)]
-    pub(crate) fn tbz_tbnz_at(&self, insn: u32, pc: u64) -> Option<u64> {
         let b = (field(insn, 31, 1) << 5) | field(insn, 19, 5);
         let set = (self.xr(insn & 31) >> b) & 1 != 0;
         if set == bit(insn, 24) {
-            let off = sext(field(insn, 5, 14) as u64, 14) << 2;
-            Some(pc.wrapping_add(off as u64))
-        } else {
-            None
+            self.branch_by(sext(field(insn, 5, 14) as u64, 14) << 2);
         }
+        Ok(())
     }
 
     /// B.cond
     #[inline(always)]
     pub(crate) fn b_cond(&mut self, insn: u32) -> Res<()> {
-        if let Some(target) = self.b_cond_at(insn, self.pc) {
-            self.next_pc = target;
+        if self.cond_holds(insn & 0xf) {
+            self.branch_by(sext(field(insn, 5, 19) as u64, 19) << 2);
         }
         Ok(())
-    }
-
-    /// B.cond of the instruction at `pc`: where it goes if it is taken.
-    #[inline(always)]
-    pub(crate) fn b_cond_at(&self, insn: u32, pc: u64) -> Option<u64> {
-        if self.cond_holds(insn & 0xf) {
-            let off = sext(field(insn, 5, 19) as u64, 19) << 2;
-            Some(pc.wrapping_add(off as u64))
-        } else {
-            None
-        }
     }
 
     fn exception_gen(&mut self, insn: u32) -> Res<()> {
@@ -740,7 +695,7 @@ impl<H: Host> Cpu<H> {
                 },
                 sr::IC_IALLU | sr::IC_IALLUIS if self.machine.ncpus > 1 => {
                     self.jit.flush_all();
-                    self.machine.invalidate_code(smp_code_all(), self.index);
+                    self.machine.invalidate_code(crate::smp::CODE_ALL, self.index);
                     self.set_irq_dirty();
                 },
                 _ => {}, // other IC/DC maintenance: caches are coherent
@@ -1679,31 +1634,11 @@ impl<H: Host> Cpu<H> {
         let o0 = bit(insn, 15);
         let ra = field(insn, 10, 5);
         let (n, m, acc) = (self.xr(rn), self.xr(rm), self.xr(ra));
+        let accumulate = |p: u64| if o0 { acc.wrapping_sub(p) } else { acc.wrapping_add(p) };
         let r = match (op31, sf) {
-            (0, _) => {
-                let p = n.wrapping_mul(m);
-                if o0 {
-                    acc.wrapping_sub(p)
-                } else {
-                    acc.wrapping_add(p)
-                }
-            },
-            (1, true) => {
-                let p = (n as i32 as i64).wrapping_mul(m as i32 as i64) as u64;
-                if o0 {
-                    acc.wrapping_sub(p)
-                } else {
-                    acc.wrapping_add(p)
-                }
-            },
-            (5, true) => {
-                let p = (n as u32 as u64).wrapping_mul(m as u32 as u64);
-                if o0 {
-                    acc.wrapping_sub(p)
-                } else {
-                    acc.wrapping_add(p)
-                }
-            },
+            (0, _) => accumulate(n.wrapping_mul(m)),
+            (1, true) => accumulate((n as i32 as i64).wrapping_mul(m as i32 as i64) as u64),
+            (5, true) => accumulate((n as u32 as u64).wrapping_mul(m as u32 as u64)),
             (2, true) if !o0 => ((n as i64 as i128 * m as i64 as i128) >> 64) as u64,
             (6, true) if !o0 => ((n as u128 * m as u128) >> 64) as u64,
             _ => return Err(Event::undefined()),
@@ -1711,10 +1646,6 @@ impl<H: Host> Cpu<H> {
         self.wr(rd, trunc(r, sf));
         Ok(())
     }
-}
-
-fn smp_code_all() -> u32 {
-    crate::smp::CODE_ALL
 }
 
 #[cfg(test)]

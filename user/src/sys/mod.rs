@@ -40,12 +40,12 @@ impl Process {
         let fd0 = a[0] as i32;
         match nr {
             // ---------------------------------------------------- reading and writing
-            nr::READ => self.sys_read(&a),
-            nr::PREAD64 => self.sys_pread64(&a),
-            nr::READV | nr::PREADV | nr::PREADV2 => self.sys_readv(nr, &a),
-            nr::WRITE => self.sys_write(&a),
-            nr::PWRITE64 => self.sys_pwrite64(&a),
-            nr::WRITEV | nr::PWRITEV | nr::PWRITEV2 => self.sys_writev(nr, &a),
+            nr::READ => self.sys_read(&a, None),
+            nr::PREAD64 => self.sys_read(&a, Some(a[3])),
+            nr::READV | nr::PREADV | nr::PREADV2 => self.sys_rwv(nr, false, &a),
+            nr::WRITE => self.sys_write(&a, None),
+            nr::PWRITE64 => self.sys_write(&a, Some(a[3])),
+            nr::WRITEV | nr::PWRITEV | nr::PWRITEV2 => self.sys_rwv(nr, true, &a),
             nr::SENDFILE => self.sys_sendfile(&a),
             nr::LSEEK => self.sys_lseek(&a),
             nr::CLOSE => v(if self.close_fd(fd0) { 0 } else { -EBADF }),

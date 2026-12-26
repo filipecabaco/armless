@@ -69,8 +69,7 @@ impl Stack {
     /// A connection to `ip`:`port` from the process: `TcpOpen` goes to the host, which answers
     /// `tcp_accept` or `tcp_refuse`. The id is the connection's from now on.
     pub fn local_open(&mut self, ip: [u8; 4], port: u16, out: &Outbox) -> u32 {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.new_id();
         self.locals.conns.insert(
             id,
             Local {
@@ -175,8 +174,7 @@ impl Stack {
     /// The host connects to the process's TCP `port`: `TcpConnected` at once, or `TcpClosed` when
     /// nobody listens.
     pub fn connect_local(&mut self, port: u16, out: &Outbox) -> u32 {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.new_id();
         if self.locals.listening.contains(&port) {
             self.locals.conns.insert(id, Local::default());
             self.locals.pending.entry(port).or_default().push_back(id);

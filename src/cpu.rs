@@ -2,10 +2,12 @@
 //!
 //! The instruction semantics live in `a64.rs`, address translation in `mmu.rs`.
 
+use std::mem::offset_of;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::board::{self, Host};
+use crate::jit::gen::FastTable;
 use crate::mmu::Tlb;
 use crate::smp::{self, Machine};
 
@@ -493,23 +495,21 @@ impl FastTlb {
         });
     }
 
-    pub(crate) fn read_tag_ptr(&self) -> *const u8 {
-        self.pages.as_ptr() as *const u8
-    }
-    pub(crate) fn read_base_ptr(&self) -> *const u8 {
-        self.read_tag_ptr().wrapping_add(std::mem::offset_of!(FastPage, read_base))
-    }
-    pub(crate) fn read_add_ptr(&self) -> *const u8 {
-        self.read_tag_ptr().wrapping_add(std::mem::offset_of!(FastPage, read_add))
-    }
-    pub(crate) fn write_add_ptr(&self) -> *const u8 {
-        self.read_tag_ptr().wrapping_add(std::mem::offset_of!(FastPage, write_add))
-    }
-    pub(crate) fn write_tag_ptr(&self) -> *const u8 {
-        self.read_tag_ptr().wrapping_add(std::mem::offset_of!(FastPage, write_tag))
-    }
-    pub(crate) fn write_base_ptr(&self) -> *const u8 {
-        self.read_tag_ptr().wrapping_add(std::mem::offset_of!(FastPage, write_base))
+    /// Where compiled code finds what loads need, and what stores need.
+    pub(crate) fn tables(&self) -> [FastTable; 2] {
+        let at = |offset: usize| (self.pages.as_ptr() as usize + offset) as u64;
+        [
+            FastTable {
+                tag: at(offset_of!(FastPage, read_tag)),
+                base: at(offset_of!(FastPage, read_base)),
+                add: at(offset_of!(FastPage, read_add)),
+            },
+            FastTable {
+                tag: at(offset_of!(FastPage, write_tag)),
+                base: at(offset_of!(FastPage, write_base)),
+                add: at(offset_of!(FastPage, write_add)),
+            },
+        ]
     }
 
     /// The table compiled code reads, as (start, bytes). It is allocated once and never moves.
@@ -542,6 +542,14 @@ impl<H: Host> Cpu<H> {
             Some(self.excl_addr)
         } else {
             None
+        }
+    }
+
+    /// A store to physical address `pa` disarms the exclusive monitor if it is on the same 64 bytes.
+    #[inline(always)]
+    fn clear_excl_at(&mut self, pa: u64) {
+        if self.excl().is_some_and(|e| e & !0x3f == pa & !0x3f) {
+            self.set_excl(None);
         }
     }
 
@@ -937,11 +945,7 @@ impl<H: Host> Cpu<H> {
         self.set_irq_dirty();
     }
 
-    pub(crate) fn sync_host_irqs_pub(&mut self) {
-        self.sync_host_irqs();
-    }
-
-    fn sync_host_irqs(&mut self) {
+    pub(crate) fn sync_host_irqs(&mut self) {
         let index = self.index;
         let mut mask = 0;
         {
@@ -1133,21 +1137,27 @@ impl<H: Host> Cpu<H> {
         }
         let ring = m.tlb_ring.lock();
         let gen = m.tlb_gen.load(Ordering::SeqCst);
-        if gen - seen > smp::TLB_RING as u64 {
-            self.tlb_flush();
-        } else {
-            for n in seen..gen {
-                match ring[n as usize % smp::TLB_RING] {
-                    smp::TLB_ALL => {
-                        self.tlb_flush();
-                        break;
-                    },
-                    page => self.tlb_flush_page(page),
-                }
-            }
-        }
+        self.replay_tlb_ring(&ring, seen, gen);
         drop(ring);
         m.cpus[self.index].tlb_seen.store(gen, Ordering::SeqCst);
+    }
+
+    /// Make the invalidations broadcast from number `seen` up to `gen`: all of them if the ring
+    /// no longer holds the first.
+    fn replay_tlb_ring(&mut self, ring: &[u64; smp::TLB_RING], seen: u64, gen: u64) {
+        if gen - seen > smp::TLB_RING as u64 {
+            self.tlb_flush();
+            return;
+        }
+        for n in seen..gen {
+            match ring[n as usize % smp::TLB_RING] {
+                smp::TLB_ALL => {
+                    self.tlb_flush();
+                    break;
+                },
+                page => self.tlb_flush_page(page),
+            }
+        }
     }
 
     /// A TLBI ... IS: invalidate here and on every other CPU. The other CPUs
@@ -1170,16 +1180,7 @@ impl<H: Host> Cpu<H> {
             // Apply what other CPUs broadcast since we last looked, under the
             // lock, so recording ours as seen skips nothing.
             let seen = m.cpus[self.index].tlb_seen.load(Ordering::Relaxed);
-            if n - seen > smp::TLB_RING as u64 {
-                self.tlb_flush();
-            } else {
-                for k in seen..n {
-                    match ring[k as usize % smp::TLB_RING] {
-                        smp::TLB_ALL => self.tlb_flush(),
-                        p => self.tlb_flush_page(p),
-                    }
-                }
-            }
+            self.replay_tlb_ring(&ring, seen, n);
             ring[n as usize % smp::TLB_RING] = page;
             m.tlb_gen.store(n + 1, Ordering::SeqCst);
             n + 1
@@ -1190,7 +1191,7 @@ impl<H: Host> Cpu<H> {
     }
 
     /// What user mode (no guest kernel) needs of the TLBs of a machine of several CPUs: drop the
-    /// translations of `page` (a VA >> 12), or all of them (None), here and on every other CPU,
+    /// translations of `pages` (each a VA >> 12), or `all` of them, here and on every other CPU,
     /// and wait until every CPU that runs guest code has (`tlbi_broadcast`, `tlb_sync`).
     pub fn tlb_shootdown(&mut self, pages: &[u64], all: bool) {
         if all {
@@ -1313,10 +1314,7 @@ impl<H: Host> Cpu<H> {
             match self.fetch_decoded_slow(start) {
                 Ok(p) => ops = p,
                 Err(x) => {
-                    self.insn_count = self.insn_count.wrapping_add(1);
-                    let result = self.step_event(start, x);
-                    self.jit_entry = self.pc != start.wrapping_add(4);
-                    return (result, 1);
+                    return self.end_step(Err(x), 1, start);
                 },
             }
             if ops.is_null() {
@@ -1326,6 +1324,13 @@ impl<H: Host> Cpu<H> {
         // SAFETY: `ops` is the ops of the current page of the cache, the one `start` is in, and `idx` is an
         // index in it.
         let (result, n, last) = unsafe { self.run_ops(ops, start & !0xfff, idx, max) };
+        self.end_step(result, n, last)
+    }
+
+    /// The end of a run of `n` instructions, the last of them at `last`: `result` is where it goes on, or the
+    /// event that ended it.
+    #[inline(always)]
+    fn end_step(&mut self, result: Res<u64>, n: u64, last: u64) -> (Res<u64>, u64) {
         self.insn_count = self.insn_count.wrapping_add(n);
         let result = match result {
             Ok(next) => {
@@ -1374,16 +1379,7 @@ impl<H: Host> Cpu<H> {
             },
             Err(x) => Err(x),
         };
-        self.insn_count = self.insn_count.wrapping_add(1);
-        let result = match result {
-            Ok(next) => {
-                self.pc = next;
-                Ok(next)
-            },
-            Err(ev) => self.step_event(pc, ev),
-        };
-        self.jit_entry = self.pc != pc.wrapping_add(4);
-        (result, 1)
+        self.end_step(result, 1, pc)
     }
 
     /// What `step` does with the event that ended the instruction at `pc`: take the exception, or say
@@ -1465,12 +1461,8 @@ impl<H: Host> Cpu<H> {
         Ok(ops)
     }
 
-    pub(crate) fn fetch_slow_pub(&mut self, pc: u64) -> Res<u32> {
-        self.fetch_slow(pc)
-    }
-
     #[inline(never)]
-    fn fetch_slow(&mut self, pc: u64) -> Res<u32> {
+    pub(crate) fn fetch_slow(&mut self, pc: u64) -> Res<u32> {
         if pc & 3 != 0 {
             return Err(Event::Sync {
                 ec: ec::PC_ALIGN,
@@ -1737,9 +1729,7 @@ impl<H: Host> Cpu<H> {
         };
         if old == expected {
             self.code_written(pa, 16);
-            if self.excl().is_some_and(|e| e & !0x3f == pa & !0x3f) {
-                self.set_excl(None);
-            }
+            self.clear_excl_at(pa);
         }
         old
     }
@@ -1778,9 +1768,7 @@ impl<H: Host> Cpu<H> {
                 old = self.ram_load_atomic(pa, size);
             }
             self.code_written(pa, size);
-            if self.excl().is_some_and(|e| e & !0x3f == pa & !0x3f) {
-                self.set_excl(None);
-            }
+            self.clear_excl_at(pa);
             return Ok(old);
         }
         // One CPU, or not RAM: an ordinary read and write.
@@ -1799,30 +1787,42 @@ impl<H: Host> Cpu<H> {
     /// The Data Abort for an unaligned access that must be aligned (exclusives, acquire and
     /// release): DFSC 0x21, and WnR for a write.
     pub(crate) fn alignment_fault_as(&self, va: u64, write: bool) -> Event {
+        self.data_abort(va, 0x21, write)
+    }
+
+    /// The Data Abort for an access to `va` from this EL: `dfsc` says why, WnR that it was a write.
+    pub(crate) fn data_abort(&self, va: u64, dfsc: u32, write: bool) -> Event {
         Event::Sync {
             ec: if self.el == 0 { ec::DABT_LOW } else { ec::DABT_CUR },
-            iss: 0x21 | (write as u32) << 6,
+            iss: dfsc | (write as u32) << 6,
             far: Some(va),
             ret_next: false,
         }
     }
 
     /// Virtual read of `size` bytes with the current (or EL0, if `unpriv`) permissions.
-    #[allow(unsafe_code)]
     #[inline(always)]
     pub fn read(&mut self, va: u64, size: u32, unpriv: bool) -> Res<u64> {
-        let off = va & 0xfff;
-        if !unpriv && off + size as u64 <= 0x1000 {
-            let f = &self.fast[self.el as usize];
-            let i = f.index(va >> 12);
-            if f.pages[i].read_tag == page_tag(va >> 12) {
-                // SAFETY: a read hit, with `off + size <= 0x1000` checked above.
-                return Ok(unsafe {
-                    self.ram_load_in_page(crate::ram::fast_page(f.pages[i].read_base) + off, size)
-                });
+        if !unpriv {
+            if let Some(v) = self.read_hit(va, size) {
+                return Ok(v);
             }
         }
         self.read_slow(va, size, unpriv)
+    }
+
+    /// Where in RAM the `len` bytes at `va` are, if they are in one page and the fast tables hold it for reads.
+    #[inline(always)]
+    fn read_hit_at(&self, va: u64, len: u64) -> Option<u64> {
+        let off = va & 0xfff;
+        if off + len <= 0x1000 {
+            let f = &self.fast[self.el as usize];
+            let i = f.index(va >> 12);
+            if f.pages[i].read_tag == page_tag(va >> 12) {
+                return Some(crate::ram::fast_page(f.pages[i].read_base) + off);
+            }
+        }
+        None
     }
 
     /// `read` if the fast tables serve it (not unprivileged, in one page, the page in them): the value. Else
@@ -1830,40 +1830,23 @@ impl<H: Host> Cpu<H> {
     #[allow(unsafe_code)]
     #[inline(always)]
     pub(crate) fn read_hit(&self, va: u64, size: u32) -> Option<u64> {
-        let off = va & 0xfff;
-        if off + size as u64 <= 0x1000 {
-            let f = &self.fast[self.el as usize];
-            let i = f.index(va >> 12);
-            if f.pages[i].read_tag == page_tag(va >> 12) {
-                // SAFETY: a read hit, with `off + size <= 0x1000` checked above.
-                return Some(unsafe {
-                    self.ram_load_in_page(crate::ram::fast_page(f.pages[i].read_base) + off, size)
-                });
-            }
-        }
-        None
+        let a = self.read_hit_at(va, size as u64)?;
+        // SAFETY: a read hit of `size` bytes.
+        Some(unsafe { self.ram_load_in_page(a, size) })
     }
 
     /// Two reads of `size` bytes, at `va` and right after it, if the fast tables serve both with one page.
     #[allow(unsafe_code)]
     #[inline(always)]
     pub(crate) fn read_pair_hit(&self, va: u64, size: u32) -> Option<(u64, u64)> {
-        let off = va & 0xfff;
-        if off + 2 * size as u64 <= 0x1000 {
-            let f = &self.fast[self.el as usize];
-            let i = f.index(va >> 12);
-            if f.pages[i].read_tag == page_tag(va >> 12) {
-                let a = crate::ram::fast_page(f.pages[i].read_base) + off;
-                // SAFETY: a read hit, with `off + 2 * size <= 0x1000` checked above.
-                return Some(unsafe {
-                    (
-                        self.ram_load_in_page(a, size),
-                        self.ram_load_in_page(a + size as u64, size),
-                    )
-                });
-            }
-        }
-        None
+        let a = self.read_hit_at(va, 2 * size as u64)?;
+        // SAFETY: a read hit of `2 * size` bytes.
+        Some(unsafe {
+            (
+                self.ram_load_in_page(a, size),
+                self.ram_load_in_page(a + size as u64, size),
+            )
+        })
     }
 
     #[inline(never)]
@@ -1887,21 +1870,27 @@ impl<H: Host> Cpu<H> {
         Ok(v)
     }
 
-    #[allow(unsafe_code)]
     #[inline(always)]
     pub fn write(&mut self, va: u64, size: u32, value: u64, unpriv: bool) -> Res<()> {
+        if !unpriv && self.write_hit(va, size, value) {
+            return Ok(());
+        }
+        self.write_slow(va, size, value, unpriv)
+    }
+
+    /// Where in RAM the `len` bytes at `va` are, if they are in one page, the fast tables hold it for writes and
+    /// no exclusive monitor is armed.
+    #[inline(always)]
+    fn write_hit_at(&self, va: u64, len: u64) -> Option<u64> {
         let off = va & 0xfff;
-        if !unpriv && off + size as u64 <= 0x1000 && self.excl_armed == 0 {
+        if off + len <= 0x1000 && self.excl_armed == 0 {
             let f = &self.fast[self.el as usize];
             let i = f.index(va >> 12);
             if f.pages[i].write_tag == page_tag(va >> 12) {
-                let a = crate::ram::fast_page(f.pages[i].write_base) + off;
-                // SAFETY: a write hit, with `off + size <= 0x1000` checked above.
-                unsafe { self.ram_store_in_page(a, size, value) };
-                return Ok(());
+                return Some(crate::ram::fast_page(f.pages[i].write_base) + off);
             }
         }
-        self.write_slow(va, size, value, unpriv)
+        None
     }
 
     /// `write` if the fast tables serve it (not unprivileged, in one page, the page in them, no exclusive monitor
@@ -1909,18 +1898,12 @@ impl<H: Host> Cpu<H> {
     #[allow(unsafe_code)]
     #[inline(always)]
     pub(crate) fn write_hit(&mut self, va: u64, size: u32, value: u64) -> bool {
-        let off = va & 0xfff;
-        if off + size as u64 <= 0x1000 && self.excl_armed == 0 {
-            let f = &self.fast[self.el as usize];
-            let i = f.index(va >> 12);
-            if f.pages[i].write_tag == page_tag(va >> 12) {
-                let a = crate::ram::fast_page(f.pages[i].write_base) + off;
-                // SAFETY: a write hit, with `off + size <= 0x1000` checked above.
-                unsafe { self.ram_store_in_page(a, size, value) };
-                return true;
-            }
-        }
-        false
+        let Some(a) = self.write_hit_at(va, size as u64) else {
+            return false;
+        };
+        // SAFETY: a write hit of `size` bytes.
+        unsafe { self.ram_store_in_page(a, size, value) };
+        true
     }
 
     /// Two writes of `size` bytes, at `va` and right after it, if the fast tables serve both with one page: true
@@ -1928,21 +1911,15 @@ impl<H: Host> Cpu<H> {
     #[allow(unsafe_code)]
     #[inline(always)]
     pub(crate) fn write_pair_hit(&mut self, va: u64, size: u32, first: u64, second: u64) -> bool {
-        let off = va & 0xfff;
-        if off + 2 * size as u64 <= 0x1000 && self.excl_armed == 0 {
-            let f = &self.fast[self.el as usize];
-            let i = f.index(va >> 12);
-            if f.pages[i].write_tag == page_tag(va >> 12) {
-                let a = crate::ram::fast_page(f.pages[i].write_base) + off;
-                // SAFETY: a write hit, with `off + 2 * size <= 0x1000` checked above.
-                unsafe {
-                    self.ram_store_in_page(a, size, first);
-                    self.ram_store_in_page(a + size as u64, size, second);
-                }
-                return true;
-            }
+        let Some(a) = self.write_hit_at(va, 2 * size as u64) else {
+            return false;
+        };
+        // SAFETY: a write hit of `2 * size` bytes.
+        unsafe {
+            self.ram_store_in_page(a, size, first);
+            self.ram_store_in_page(a + size as u64, size, second);
         }
-        false
+        true
     }
 
     #[inline(never)]
@@ -1959,11 +1936,7 @@ impl<H: Host> Cpu<H> {
                 self.mem.mark_written();
                 self.fast[self.el as usize].fill_write(va >> 12, page);
             }
-            if let Some(e) = self.excl() {
-                if e & !0x3f == pa & !0x3f {
-                    self.set_excl(None);
-                }
-            }
+            self.clear_excl_at(pa);
             return if self.phys_write(pa, size, value) {
                 Ok(())
             } else {
@@ -1981,12 +1954,7 @@ impl<H: Host> Cpu<H> {
     }
 
     fn external_abort(&self, va: u64, write: bool) -> Event {
-        Event::Sync {
-            ec: if self.el == 0 { ec::DABT_LOW } else { ec::DABT_CUR },
-            iss: 0x10 | ((write as u32) << 6),
-            far: Some(va),
-            ret_next: false,
-        }
+        self.data_abort(va, 0x10, write)
     }
 
     // ------------------------------------------------------------------ PSCI

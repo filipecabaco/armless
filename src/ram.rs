@@ -131,15 +131,22 @@ impl Ram {
         if len == 0 {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "RAM of 0 bytes"));
         }
-        // SAFETY: a new anonymous mapping at an address the kernel picks; nothing else owns that
-        // range, and `drop` unmaps it once.
+        Self::map(len, libc::MAP_ANON | libc::MAP_NORESERVE, -1)
+    }
+
+    /// RAM on a private mapping made with `flags`, of `fd` from its start if there is one (not -1),
+    /// which is RAM's span long.
+    #[cfg(unix)]
+    fn map(len: u64, flags: libc::c_int, fd: libc::c_int) -> std::io::Result<Ram> {
+        // SAFETY: a new mapping at an address the kernel picks; nothing else owns that range, and
+        // `drop` unmaps it once.
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
                 Self::span(len),
                 libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE,
-                -1,
+                libc::MAP_PRIVATE | flags,
+                fd,
                 0,
             )
         };
@@ -175,23 +182,7 @@ impl Ram {
                 format!("the RAM image is {size} bytes, RAM {len}"),
             ));
         }
-        // SAFETY: a new mapping, at an address the kernel picks, of the whole file (it is RAM's
-        // span long); nothing else owns that range, and `drop` unmaps it once.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                Self::span(len),
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(std::io::Error::last_os_error());
-        }
-        let mut ram = Ram::at(ptr.cast(), len);
-        ram.mapped = true;
+        let mut ram = Self::map(len, 0, file.as_raw_fd())?;
         ram.image = true;
         ram.fresh = Arc::new(AtomicBool::new(false));
         Ok(ram)

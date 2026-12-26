@@ -180,14 +180,14 @@ impl Egress {
                 ));
             }
         }
-        reach(host, &addrs)
+        reach(host, &addrs, TIMEOUT)
     }
 
     /// The proxy itself: wherever the environment says it is (often loopback or a private
     /// address), with the same connect timeout as everything else.
     fn proxy(&self, p: &Proxy) -> io::Result<TcpStream> {
         let addrs: Vec<_> = (p.host.as_str(), p.port).to_socket_addrs()?.collect();
-        reach(&p.host, &addrs)
+        reach(&p.host, &addrs, TIMEOUT)
     }
 
     /// A TCP stream to host:port: direct, or tunnelled through the proxy with CONNECT.
@@ -237,11 +237,11 @@ impl Egress {
     }
 }
 
-/// Connect to the first of `addrs` that answers within TIMEOUT.
-fn reach(host: &str, addrs: &[SocketAddr]) -> io::Result<TcpStream> {
+/// Connect to the first of `addrs` that answers within `timeout`.
+pub(super) fn reach(host: &str, addrs: &[SocketAddr], timeout: Duration) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::NotFound, format!("{host}: no address"));
     for a in addrs {
-        match TcpStream::connect_timeout(a, TIMEOUT) {
+        match TcpStream::connect_timeout(a, timeout) {
             Ok(s) => {
                 let _ = s.set_nodelay(true);
                 return Ok(s);
@@ -470,6 +470,23 @@ impl Target {
             format!("{host}:{}", self.port)
         }
     }
+
+    /// `url`'s parts, or the error a request to it fails with.
+    fn of(url: &str) -> io::Result<Target> {
+        Target::parse(url)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("bad URL {url}")))
+    }
+
+    /// The stream for a request over `tcp`: with TLS on it, if the URL asks for that.
+    fn secured(&self, tcp: TcpStream) -> io::Result<Conn> {
+        if !self.secure {
+            return Ok(Conn::Plain(tcp));
+        }
+        let name = rustls::pki_types::ServerName::try_from(self.host.clone())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        let conn = rustls::ClientConnection::new(tls_config(), name).map_err(io::Error::other)?;
+        Ok(Conn::Tls(Box::new(rustls::StreamOwned::new(conn, tcp))))
+    }
 }
 
 impl Egress {
@@ -487,16 +504,8 @@ impl Egress {
                     format!("http://{}{}", t.authority(), t.path),
                 ));
             }
-            return Ok((Conn::Plain(self.connect(&t.host, t.port)?), t.path.clone()));
         }
-        let tcp = self.connect(&t.host, t.port)?;
-        let name = rustls::pki_types::ServerName::try_from(t.host.clone())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        let conn = rustls::ClientConnection::new(tls_config(), name).map_err(io::Error::other)?;
-        Ok((
-            Conn::Tls(Box::new(rustls::StreamOwned::new(conn, tcp))),
-            t.path.clone(),
-        ))
+        Ok((t.secured(self.connect(&t.host, t.port)?)?, t.path.clone()))
     }
 
     fn proxy_auth(&self, t: &Target) -> Option<String> {
@@ -517,6 +526,11 @@ pub struct Response {
 
 /// A response's status, reason and headers.
 type Head = (u16, String, Vec<(String, String)>);
+
+/// The first of `headers` named `name`.
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers.iter().find(|(h, _)| h.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+}
 
 /// The longest line of a response head (or a chunk-size line) taken from a server or a proxy,
 /// the most header lines, and the most interim responses before the real one.
@@ -633,8 +647,7 @@ impl Egress {
         body: &[u8],
         opened: &dyn Fn(&TcpStream),
     ) -> io::Result<Response> {
-        let t = Target::parse(url)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("bad URL {url}")))?;
+        let t = Target::of(url)?;
         let (mut conn, target) = self.open(&t)?;
         opened(conn.tcp());
         let mut req = format!("{method} {target} HTTP/1.1\r\nHost: {}\r\n", t.authority());
@@ -660,16 +673,10 @@ impl Egress {
         conn.flush()?;
         let mut r = BufReader::with_capacity(64 * 1024, conn);
         let (status, reason, headers) = read_head(&mut r)?;
-        let get = |k: &str| {
-            headers
-                .iter()
-                .find(|(h, _)| h.eq_ignore_ascii_case(k))
-                .map(|(_, v)| v.clone())
-        };
         let no_body = method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304;
         let body: Box<dyn Read + Send> = if no_body {
             Box::new(io::empty())
-        } else if get("transfer-encoding")
+        } else if header(&headers, "transfer-encoding")
             .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
         {
             Box::new(Chunked {
@@ -677,7 +684,7 @@ impl Egress {
                 left: 0,
                 done: false,
             })
-        } else if let Some(n) = get("content-length").and_then(|v| v.parse::<u64>().ok()) {
+        } else if let Some(n) = header(&headers, "content-length").and_then(|v| v.parse::<u64>().ok()) {
             Box::new(r.take(n))
         } else {
             Box::new(r)
@@ -708,19 +715,11 @@ impl Egress {
         key: &str,
         opened: &dyn Fn(&TcpStream),
     ) -> io::Result<(String, BufReader<Conn>)> {
-        let t = Target::parse(url)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("bad URL {url}")))?;
+        let t = Target::of(url)?;
         // A WebSocket is a long-lived stream: always a tunnel (or direct), never a forwarding proxy
         let tcp = self.connect(&t.host, t.port)?;
         opened(&tcp);
-        let mut conn = if t.secure {
-            let name = rustls::pki_types::ServerName::try_from(t.host.clone())
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-            let c = rustls::ClientConnection::new(tls_config(), name).map_err(io::Error::other)?;
-            Conn::Tls(Box::new(rustls::StreamOwned::new(c, tcp)))
-        } else {
-            Conn::Plain(tcp)
-        };
+        let mut conn = t.secured(tcp)?;
         let mut req = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n",
             t.path,
@@ -744,20 +743,13 @@ impl Egress {
         }
         // A server that switched to WebSocket says so, and proves it read our key (RFC 6455
         // 4.1): anything else, such as a cache or a proxy answering 101, isn't one
-        let get = |name: &str| {
-            headers.iter().find(|(h, _)| h.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
-        };
         let expected = crate::dev::web::ws::accept_key(key);
-        if !get("upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"))
-            || get("sec-websocket-accept") != Some(expected.as_str())
+        if !header(&headers, "upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"))
+            || header(&headers, "sec-websocket-accept") != Some(expected.as_str())
         {
             return Err(io::Error::other("the server's answer is not a WebSocket handshake"));
         }
-        let protocol = headers
-            .iter()
-            .find(|(h, _)| h.eq_ignore_ascii_case("sec-websocket-protocol"))
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default();
+        let protocol = header(&headers, "sec-websocket-protocol").unwrap_or_default().to_string();
         Ok((protocol, r))
     }
 }

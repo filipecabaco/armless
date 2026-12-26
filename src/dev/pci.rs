@@ -137,11 +137,11 @@ impl Function {
         }
     }
 
-    fn bar_write(&mut self, io: &Io, off: u64, size: u32, value: u32) {
+    fn bar_write(&mut self, io: &Io, off: u64, value: u32) {
         match off {
             COMMON..=0x37 => {
                 let was_ok = self.transport.driver_ok();
-                if self.transport.common_write(io, off, size, value) {
+                if self.transport.common_write(io, off, value) {
                     self.device.reset();
                 } else if !was_ok && self.transport.driver_ok() {
                     self.device.activate(io, &mut self.transport);
@@ -211,10 +211,10 @@ impl Bus {
         }
     }
 
-    pub fn bar_write(&mut self, io: &Io, addr: u64, size: u32, value: u32) {
+    pub fn bar_write(&mut self, io: &Io, addr: u64, value: u32) {
         if let Some(f) = self.functions.iter_mut().find(|f| f.bar_contains(addr)) {
             let off = addr - f.bar0 as u64;
-            f.bar_write(io, off, size, value);
+            f.bar_write(io, off, value);
         }
     }
 

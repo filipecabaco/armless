@@ -24,7 +24,10 @@
 # Sites built by an older armless restore as they are (snapshots stay compatible); `snowglobe
 # build` makes them. See docs/profiling.md.
 
+Code.require_file("report.exs", __DIR__)
+
 defmodule Sites do
+  import Report, only: [table: 2]
   @root Path.expand("..", __DIR__)
   @dep ~s(patch."https://github.com/filipecabaco/armless".armless.path)
 
@@ -238,7 +241,7 @@ defmodule Sites do
         spread = 100 * (r["max_ms"] - r["min_ms"]) / max(r["job_ms"], 1) / 2
 
         [site, "#{r["job_ms"]}", "#{r["min_ms"]}-#{r["max_ms"]}"] ++
-          if(baseline, do: [delta(r["job_ms"], base, spread)], else: []) ++
+          if(baseline, do: [if(base, do: Report.delta(r["job_ms"], base, spread, 5.0), else: "-")], else: []) ++
           [
             "#{r["minsns"]}",
             "#{round(r["minsns"] / max(r["job_ms"], 1) * 1000)}",
@@ -268,19 +271,12 @@ defmodule Sites do
       |> Enum.take(15)
 
     if total != [] do
-      names = Bench.Disasm.names(Enum.map(total, &elem(&1, 0)))
+      insns = Enum.map(total, &elem(&1, 0))
+      names = Report.disassemble(insns, ["llvm-objdump", "objdump"]) || Enum.map(insns, &("0x" <> Integer.to_string(&1, 16)))
       IO.puts("\nhanded to the interpreter by compiled code, over all sites:")
       rows = Enum.zip_with(total, names, fn {_, m, sites}, name -> ["#{Float.round(m, 2)}M", name, sites] end)
       table(["count", "instruction (an example)", "sites"], rows)
     end
-  end
-
-  defp delta(_, nil, _), do: "-"
-
-  defp delta(now, base, spread) do
-    pct = 100 * (now - base) / max(base, 1)
-    mark = if abs(pct) <= max(spread, 5.0), do: " ~", else: if(pct < 0, do: " faster", else: " slower")
-    "#{if pct >= 0, do: "+", else: ""}#{Float.round(pct, 1)}%#{mark}"
   end
 
   defp load(out, name) do
@@ -289,56 +285,9 @@ defmodule Sites do
     path |> File.read!() |> JSON.decode!()
   end
 
-  defp table(header, rows) do
-    widths =
-      Enum.reduce([header | rows], List.duplicate(0, length(header)), fn row, w ->
-        Enum.zip_with(row, w, &max(String.length(&1), &2))
-      end)
-
-    line = fn row ->
-      row
-      |> Enum.zip(widths)
-      |> Enum.with_index()
-      |> Enum.map_join("  ", fn {{cell, w}, i} ->
-        if i == 0 or i == length(row) - 1, do: String.pad_trailing(cell, w), else: String.pad_leading(cell, w)
-      end)
-      |> String.trim_trailing()
-    end
-
-    IO.puts(line.(header))
-    IO.puts(Enum.map_join(widths, "  ", &String.duplicate("-", &1)))
-    Enum.each(rows, &IO.puts(line.(&1)))
-  end
-
   def die(msg) do
     IO.puts(:stderr, "sites: #{msg}")
     System.halt(1)
-  end
-end
-
-# Encodings to names: assembled as .inst by clang, disassembled by llvm-objdump (or objdump)
-defmodule Bench.Disasm do
-  def names(insns) do
-    dir = Path.join(System.tmp_dir!(), "armless-sites-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(dir)
-
-    try do
-      src = Path.join(dir, "i.S")
-      obj = Path.join(dir, "i.o")
-      File.write!(src, Enum.map_join(insns, "", &"  .inst #{&1}\n"))
-      unknown = Enum.map(insns, &("0x" <> Integer.to_string(&1, 16)))
-
-      with {_, 0} <- System.cmd("clang", ["--target=aarch64-none-elf", "-c", src, "-o", obj], stderr_to_stdout: true),
-           objdump when objdump != nil <- Enum.find(["llvm-objdump", "objdump"], &System.find_executable/1),
-           {text, 0} <- System.cmd(objdump, ["-d", "--no-show-raw-insn", obj], stderr_to_stdout: true) do
-        lines = Regex.scan(~r/^\s+[0-9a-f]+:\s+(.+)$/m, text, capture: :all_but_first) |> Enum.map(&(&1 |> hd() |> String.trim()))
-        if length(lines) == length(insns), do: lines, else: unknown
-      else
-        _ -> unknown
-      end
-    after
-      File.rm_rf(dir)
-    end
   end
 end
 

@@ -149,18 +149,8 @@ fn link(l: &Tunnel) -> std::io::Result<TcpStream> {
         }
     }
     let (host, port) = l.tcp_address().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "a link's url: tcp:// or unix://"))?;
-    let host = host.as_str();
-    let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "no address");
-    for a in (host, port).to_socket_addrs()? {
-        match TcpStream::connect_timeout(&a, Duration::from_secs(10)) {
-            Ok(s) => {
-                let _ = s.set_nodelay(true);
-                return Ok(s);
-            },
-            Err(e) => last = e,
-        }
-    }
-    Err(last)
+    let addrs: Vec<_> = (host.as_str(), port).to_socket_addrs()?.collect();
+    egress::reach(&host, &addrs, Duration::from_secs(10))
 }
 
 enum Msg {
@@ -389,6 +379,89 @@ impl Drop for NativeHost {
     }
 }
 
+/// What the threads working for connections share.
+#[derive(Clone)]
+struct Host {
+    board: Arc<Board>,
+    conns: Shared,
+    egress: Arc<Egress>,
+    tx: Sender<Msg>,
+}
+
+impl Host {
+    /// Run `f` on a thread of its own, counted by `worker` (which `f` may keep for longer), and
+    /// look at the events again once it is done.
+    fn work(&self, worker: Arc<()>, f: impl FnOnce(&Host, Arc<()>) + Send + 'static) {
+        let h = self.clone();
+        std::thread::spawn(move || {
+            f(&h, worker);
+            let _ = h.tx.send(Msg::Wake);
+        });
+    }
+
+    /// The guest opens a TCP connection to `host`:`port`: over a link, a tunnel or the network.
+    fn tcp_open(
+        &self,
+        options: &HostOptions,
+        links: &Mutex<Links>,
+        worker: Arc<()>,
+        id: u32,
+        host: String,
+        port: u16,
+    ) {
+        let closed = watch(&self.conns, id);
+        // A link: a direct connection to its address (a Unix socket or a TCP one), the host's
+        // own choice
+        let (found, dialer) = {
+            let links = links.lock().unwrap();
+            let found = links
+                .list
+                .iter()
+                .find(|t| t.matches(&host, port))
+                .filter(|t| t.unix_path().is_some() || t.tcp_address().is_some())
+                .cloned();
+            (found, links.dialer.clone())
+        };
+        if let Some(l) = found {
+            return self.work(worker, move |h, worker| {
+                let s = dialer.and_then(|d| d(&l)).unwrap_or_else(|| link(&l));
+                h.connected(&closed, id, s, worker);
+            });
+        }
+        let target = options.tunnels.iter().find(|t| t.matches(&host, port));
+        let address = target.and_then(|t| t.tcp_address());
+        if let Some(t) = target.filter(|_| address.is_none()) {
+            let (ttx, trx) = channel();
+            self.conns.lock().unwrap().tunnels.insert(id, ttx);
+            let url = t.url.clone();
+            return self.work(worker, move |h, _worker| tunnel(h, &closed, id, &url, trx));
+        }
+        // A tcp:// tunnel: a connection to its address in place of the guest's
+        let (host, port) = address.unwrap_or((host, port));
+        self.work(worker, move |h, worker| {
+            let s = h.egress.connect(&host, port);
+            h.connected(&closed, id, s, worker);
+        });
+    }
+
+    /// The host side of a connection the guest opened is there, or can't be had.
+    fn connected(
+        &self,
+        closed: &Arc<AtomicBool>,
+        id: u32,
+        s: std::io::Result<TcpStream>,
+        worker: Arc<()>,
+    ) {
+        match s {
+            Ok(s) => {
+                self.board.tcp_accept(id);
+                attach(self, closed, id, s, worker);
+            },
+            Err(_) => self.board.tcp_refuse(id),
+        }
+    }
+}
+
 fn event_loop(
     board: Arc<Board>,
     options: HostOptions,
@@ -398,7 +471,12 @@ fn event_loop(
     links: Arc<Mutex<Links>>,
     conns: Shared,
 ) {
-    let egress = Arc::new(options.egress.clone());
+    let host = Host {
+        board: board.clone(),
+        conns: conns.clone(),
+        egress: Arc::new(options.egress.clone()),
+        tx,
+    };
     // Host sockets waiting for their guest connection to come up.
     let mut forwarding: HashMap<u32, TcpStream> = HashMap::new();
     let start = Instant::now();
@@ -426,6 +504,19 @@ fn event_loop(
         }
         for e in board.events() {
             observer(&e);
+            if let Event::HttpRequest { id, .. } | Event::WsOpen { id, .. } = &e {
+                let refusal = if !options.network {
+                    Some("this machine has no network")
+                } else if full(&live) {
+                    Some("too many requests still under way")
+                } else {
+                    None
+                };
+                if let Some(why) = refusal {
+                    board.http_fail(*id, why);
+                    continue;
+                }
+            }
             match e {
                 Event::Blob(name) => {
                     let safe = !name.contains('/') && !name.contains("..");
@@ -453,45 +544,17 @@ fn event_loop(
                     headers,
                     body,
                 } => {
-                    if !options.network {
-                        board.http_fail(id, "this machine has no network");
-                        continue;
-                    }
-                    if full(&live) {
-                        board.http_fail(id, "too many requests still under way");
-                        continue;
-                    }
                     let closed = watch(&conns, id);
-                    let (board, conns, egress, tx) =
-                        (board.clone(), conns.clone(), egress.clone(), tx.clone());
-                    let worker = live.clone();
-                    std::thread::spawn(move || {
-                        let _worker = worker;
-                        http(
-                            &board, &conns, &closed, &egress, id, &method, &url, &headers, &body,
-                        );
-                        let _ = tx.send(Msg::Wake);
+                    host.work(live.clone(), move |h, _worker| {
+                        http(h, &closed, id, &method, &url, &headers, &body)
                     });
                 },
                 Event::WsOpen { id, url, protocols } => {
-                    if !options.network {
-                        board.http_fail(id, "this machine has no network");
-                        continue;
-                    }
-                    if full(&live) {
-                        board.http_fail(id, "too many requests still under way");
-                        continue;
-                    }
                     let (wtx, wrx) = channel();
                     conns.lock().unwrap().websockets.insert(id, wtx);
                     let closed = watch(&conns, id);
-                    let (board, conns, egress, tx) =
-                        (board.clone(), conns.clone(), egress.clone(), tx.clone());
-                    let worker = live.clone();
-                    std::thread::spawn(move || {
-                        let _worker = worker;
-                        websocket(&board, &conns, &closed, &egress, id, &url, &protocols, wrx);
-                        let _ = tx.send(Msg::Wake);
+                    host.work(live.clone(), move |h, _worker| {
+                        websocket(h, &closed, id, &url, &protocols, wrx)
                     });
                 },
                 Event::WsMessage { id, text, data } => {
@@ -511,76 +574,17 @@ fn event_loop(
                         let _ = w.send(WsOut::Close(code));
                     }
                 },
-                Event::TcpOpen { id, host, port } => {
+                Event::TcpOpen { id, host: name, port } => {
                     if !options.network || full(&live) {
                         board.tcp_refuse(id);
-                        continue;
+                    } else {
+                        host.tcp_open(&options, &links, live.clone(), id, name, port);
                     }
-                    let worker = live.clone();
-                    let closed = watch(&conns, id);
-                    // A link: a direct connection to its address (a Unix socket or a TCP
-                    // one), the host's own choice
-                    let (found, dialer) = {
-                        let links = links.lock().unwrap();
-                        let found = links
-                            .list
-                            .iter()
-                            .find(|t| t.matches(&host, port))
-                            .filter(|t| t.unix_path().is_some() || t.tcp_address().is_some())
-                            .cloned();
-                        (found, links.dialer.clone())
-                    };
-                    if let Some(l) = found {
-                        let (board, conns, tx) = (board.clone(), conns.clone(), tx.clone());
-                        std::thread::spawn(move || {
-                            match dialer.and_then(|d| d(&l)).unwrap_or_else(|| link(&l)) {
-                                Ok(s) => {
-                                    board.tcp_accept(id);
-                                    attach(&board, &conns, &closed, id, s, worker);
-                                },
-                                Err(_) => board.tcp_refuse(id),
-                            }
-                            let _ = tx.send(Msg::Wake);
-                        });
-                        continue;
-                    }
-                    let target = options.tunnels.iter().find(|t| t.matches(&host, port));
-
-                    // A tcp:// tunnel: a connection to its address in place of the guest's
-                    let (host, port) = match target.and_then(|t| t.tcp_address()) {
-                        Some((h, p)) => (h, p),
-                        None => (host, port),
-                    };
-                    if let Some(t) = target.filter(|t| t.tcp_address().is_none()) {
-                        let (ttx, trx) = channel();
-                        conns.lock().unwrap().tunnels.insert(id, ttx);
-                        let url = t.url.clone();
-                        let (board, conns, egress, tx) =
-                            (board.clone(), conns.clone(), egress.clone(), tx.clone());
-                        std::thread::spawn(move || {
-                            let _worker = worker;
-                            tunnel(&board, &conns, &closed, &egress, id, &url, trx);
-                            let _ = tx.send(Msg::Wake);
-                        });
-                        continue;
-                    }
-                    let (board, conns, egress, tx) =
-                        (board.clone(), conns.clone(), egress.clone(), tx.clone());
-                    std::thread::spawn(move || {
-                        match egress.connect(&host, port) {
-                            Ok(s) => {
-                                board.tcp_accept(id);
-                                attach(&board, &conns, &closed, id, s, worker);
-                            },
-                            Err(_) => board.tcp_refuse(id),
-                        }
-                        let _ = tx.send(Msg::Wake);
-                    });
                 },
                 Event::TcpConnected { id } => {
                     if let Some(s) = forwarding.remove(&id) {
                         let closed = watch(&conns, id);
-                        attach(&board, &conns, &closed, id, s, live.clone());
+                        attach(&host, &closed, id, s, live.clone());
                     }
                 },
                 Event::TcpData { id, data } => {
@@ -649,18 +653,16 @@ fn backpressure(board: &Board, closed: &AtomicBool, id: u32) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn http(
-    board: &Board,
-    conns: &Shared,
+    h: &Host,
     closed: &AtomicBool,
-    egress: &Egress,
     id: u32,
     method: &str,
     url: &str,
     headers: &[(String, String)],
     body: &[u8],
 ) {
+    let Host { board, conns, egress, .. } = h;
     let opened = |s: &TcpStream| hold(conns, closed, id, s);
     match egress.request_on(method, url, headers, body, &opened) {
         Ok(mut r) => {
@@ -694,22 +696,52 @@ fn http(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn websocket(
-    board: &Board,
-    conns: &Shared,
+/// Open a WebSocket to `url` for connection `id`: the subprotocol the server chose, the stream,
+/// ready to be polled, and what already came of its frames.
+fn open_websocket(
+    h: &Host,
     closed: &AtomicBool,
-    egress: &Egress,
+    id: u32,
+    url: &str,
+    protocols: &[String],
+) -> std::io::Result<(String, egress::Conn, Vec<u8>)> {
+    let key = crate::dev::web::base64_encode(&random_bytes(16));
+    let opened = |s: &TcpStream| hold(&h.conns, closed, id, s);
+    let answer = h.egress.websocket_on(url, protocols, &key, &opened);
+    release(&h.conns, id);
+    let (protocol, reader) = answer?;
+    let buf = reader.buffer().to_vec();
+    let conn = reader.into_inner();
+    let _ = conn.tcp().set_read_timeout(Some(Duration::from_millis(20)));
+    let _ = conn.tcp().set_write_timeout(Some(WRITE_WAIT));
+    Ok((protocol, conn, buf))
+}
+
+/// Add what a server has sent by now to `buf`: false once its stream has ended.
+fn poll(conn: &mut egress::Conn, chunk: &mut [u8], buf: &mut Vec<u8>) -> std::io::Result<bool> {
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    let _ = conn.flush();
+    match conn.read(chunk) {
+        Ok(0) => Ok(false),
+        Ok(n) => {
+            buf.extend_from_slice(&chunk[..n]);
+            Ok(true)
+        },
+        Err(e) if matches!(e.kind(), TimedOut | WouldBlock) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+fn websocket(
+    h: &Host,
+    closed: &AtomicBool,
     id: u32,
     url: &str,
     protocols: &[String],
     out: Receiver<WsOut>,
 ) {
-    let key = crate::dev::web::base64_encode(&random_bytes(16));
-    let opened = |s: &TcpStream| hold(conns, closed, id, s);
-    let answer = egress.websocket_on(url, protocols, &key, &opened);
-    release(conns, id);
-    let (protocol, reader) = match answer {
+    let Host { board, conns, .. } = h;
+    let (protocol, mut conn, mut buf) = match open_websocket(h, closed, id, url, protocols) {
         Ok(x) => x,
         Err(e) => {
             conns.lock().unwrap().websockets.remove(&id);
@@ -719,10 +751,6 @@ fn websocket(
     };
     board.ws_accept(id, &protocol);
     // One thread owns the stream (TLS can't be split): poll it, and send what is queued
-    let mut buf = reader.buffer().to_vec();
-    let mut conn = reader.into_inner();
-    let _ = conn.tcp().set_read_timeout(Some(Duration::from_millis(20)));
-    let _ = conn.tcp().set_write_timeout(Some(WRITE_WAIT));
     let mut messages = ws::Messages::default();
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
@@ -749,22 +777,9 @@ fn websocket(
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
             }
         }
-        let _ = conn.flush();
-        match conn.read(&mut chunk) {
-            Ok(0) => {
-                board.ws_close(id, 1006);
-                return;
-            },
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {},
-            Err(_) => {
-                board.ws_close(id, 1006);
-                return;
-            },
+        if !matches!(poll(&mut conn, &mut chunk, &mut buf), Ok(true)) {
+            board.ws_close(id, 1006);
+            return;
         }
         // Whole frames from the server, none past ws::MAX_MESSAGE (alone or put together)
         loop {
@@ -803,33 +818,15 @@ fn websocket(
 
 /// A guest TCP connection carried over a WebSocket to `url`. The guest's SYN waits until the
 /// WebSocket is open, so a tunnel that can't be reached is refused like a direct connection.
-fn tunnel(
-    board: &Board,
-    conns: &Shared,
-    closed: &AtomicBool,
-    egress: &Egress,
-    id: u32,
-    url: &str,
-    out: Receiver<Option<Vec<u8>>>,
-) {
-    let key = crate::dev::web::base64_encode(&random_bytes(16));
-    let opened = |s: &TcpStream| hold(conns, closed, id, s);
-    let answer = egress.websocket_on(url, &[], &key, &opened);
-    release(conns, id);
-    let reader = match answer {
-        Ok((_, r)) => r,
-        Err(_) => {
-            conns.lock().unwrap().tunnels.remove(&id);
-            board.tcp_refuse(id);
-            return;
-        },
+fn tunnel(h: &Host, closed: &AtomicBool, id: u32, url: &str, out: Receiver<Option<Vec<u8>>>) {
+    let Host { board, conns, .. } = h;
+    let Ok((_, mut conn, mut buf)) = open_websocket(h, closed, id, url, &[]) else {
+        conns.lock().unwrap().tunnels.remove(&id);
+        board.tcp_refuse(id);
+        return;
     };
     board.tcp_accept(id);
     // As in websocket(): one thread owns the stream, polling it and sending what is queued
-    let mut buf = reader.buffer().to_vec();
-    let mut conn = reader.into_inner();
-    let _ = conn.tcp().set_read_timeout(Some(Duration::from_millis(20)));
-    let _ = conn.tcp().set_write_timeout(Some(WRITE_WAIT));
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
         // What the guest wrote goes out before the close that may follow it
@@ -861,18 +858,12 @@ fn tunnel(
             let _ = say(&mut conn, ws::CLOSE, &ws::close_payload(1000), closed);
             return;
         }
-        let _ = conn.flush();
-        match conn.read(&mut chunk) {
-            Ok(0) => {
+        match poll(&mut conn, &mut chunk, &mut buf) {
+            Ok(true) => {},
+            Ok(false) => {
                 board.tcp_close(id);
                 return;
             },
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {},
             Err(_) => {
                 abort(board, conns, id);
                 return;
@@ -922,23 +913,13 @@ fn client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Pump a socket and a guest connection into each other.
-fn attach(
-    board: &Arc<Board>,
-    conns: &Shared,
-    closed: &Arc<AtomicBool>,
-    id: u32,
-    stream: TcpStream,
-    worker: Arc<()>,
-) {
+fn attach(h: &Host, closed: &Arc<AtomicBool>, id: u32, stream: TcpStream, worker: Arc<()>) {
+    let Host { board, conns, .. } = h;
     let _ = stream.set_nodelay(true);
     // For the writer (see `write_while_open`)
     let _ = stream.set_write_timeout(Some(WRITE_WAIT));
     let (wtx, wrx) = channel::<Option<Vec<u8>>>();
-    let Ok(mut writer) = stream.try_clone() else {
-        abort(board, conns, id);
-        return;
-    };
-    let Ok(mut reader) = stream.try_clone() else {
+    let (Ok(mut writer), Ok(mut reader)) = (stream.try_clone(), stream.try_clone()) else {
         abort(board, conns, id);
         return;
     };

@@ -122,8 +122,6 @@ pub(crate) struct Watch {
     pub epoch: u64,
 }
 
-/// An open file description: what it is of, its status flags (O_NONBLOCK, O_APPEND, the access
-/// mode), and how many descriptors refer to it.
 /// An epoll instance's watches, keyed as Linux keys them: by the descriptor number given to
 /// epoll_ctl and the description it referred to then. A watch lasts as long as the description
 /// (a `dup` keeps it after the number is closed), and a number reused is another watch.
@@ -135,6 +133,8 @@ pub(crate) const UNKNOWN_DESC: u32 = u32::MAX;
 /// The longest path the kernel gives back (PATH_MAX, less its NUL)
 const PATH_LEN_MAX: usize = 4095;
 
+/// An open file description: what it is of, its status flags (O_NONBLOCK, O_APPEND, the access
+/// mode), and how many descriptors refer to it.
 #[derive(Clone)]
 pub(crate) struct Desc {
     pub kind: Kind,
@@ -274,6 +274,17 @@ impl Files {
     pub fn get_mut(&mut self, fd: i32) -> Option<&mut Desc> {
         let d = self.fds.get(&fd)?.0;
         self.descs.get_mut(&d)
+    }
+
+    /// The position of what `fd` is open on, if it has one (a file, a directory, a file made here)
+    pub fn pos_mut(&mut self, fd: i32) -> Option<&mut u64> {
+        match &mut self.get_mut(fd)?.kind {
+            Kind::File { pos, .. }
+            | Kind::Dir { pos, .. }
+            | Kind::VDir { pos, .. }
+            | Kind::Mem { pos, .. } => Some(pos),
+            _ => None,
+        }
     }
 
     pub fn desc_of(&self, fd: i32) -> Option<u32> {
@@ -536,9 +547,6 @@ impl Files {
         Ok(f)
     }
 
-    /// Checks a restored state's counts against the descriptor `tables` of its processes: each
-    /// description counts at least the descriptors that refer to it, each pipe at least the ends
-    /// it has, and none is near overflowing when counted once more.
     /// Gives the watches with no description (`UNKNOWN_DESC`) the one their number has in
     /// a table of `tables` that has their epoll instance too; those with none are dropped.
     pub fn resolve_watches<'a>(
@@ -568,6 +576,9 @@ impl Files {
         }
     }
 
+    /// Checks a restored state's counts against the descriptor `tables` of its processes: each
+    /// description counts at least the descriptors that refer to it, each pipe at least the ends
+    /// it has, and none is near overflowing when counted once more.
     pub fn check_refs<'a>(
         &self,
         tables: impl Iterator<Item = &'a BTreeMap<i32, (u32, bool)>>,
@@ -606,7 +617,28 @@ impl Files {
     }
 }
 
-/// Where a path starts: the root, or a directory (the cwd, or a directory descriptor's).
+/// The names in `path`, the last first
+fn components_rev(path: &[u8]) -> Vec<Vec<u8>> {
+    path.split(|&b| b == b'/')
+        .filter(|c| !c.is_empty())
+        .rev()
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+/// The absolute path of `names` (`/` for none)
+fn join<'a>(names: impl Iterator<Item = &'a Vec<u8>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for name in names {
+        out.push(b'/');
+        out.extend_from_slice(name);
+    }
+    if out.is_empty() {
+        out.push(b'/');
+    }
+    out
+}
+
 /// Resolves `path` from `start`, following symlinks (the last component's only with
 /// `follow_last`), as namei does. Returns the inode, or an errno.
 pub(crate) fn resolve(fs: &Fs, start: Ino, path: &[u8], follow_last: bool) -> Result<Ino, i64> {
@@ -618,12 +650,7 @@ pub(crate) fn resolve(fs: &Fs, start: Ino, path: &[u8], follow_last: bool) -> Re
     }
     let mut cur = if path[0] == b'/' { ROOT } else { start };
     // Components still to walk, last first, so a symlink's target goes on top
-    let mut todo: Vec<Vec<u8>> = path
-        .split(|&b| b == b'/')
-        .filter(|c| !c.is_empty())
-        .rev()
-        .map(<[u8]>::to_vec)
-        .collect();
+    let mut todo = components_rev(path);
     let trailing_slash = path.ends_with(b"/");
     let mut links = 0;
     while let Some(name) = todo.pop() {
@@ -650,13 +677,7 @@ pub(crate) fn resolve(fs: &Fs, start: Ino, path: &[u8], follow_last: bool) -> Re
             if target.first() == Some(&b'/') {
                 cur = ROOT;
             }
-            todo.extend(
-                target
-                    .split(|&b| b == b'/')
-                    .filter(|c| !c.is_empty())
-                    .rev()
-                    .map(<[u8]>::to_vec),
-            );
+            todo.extend(components_rev(target));
             continue;
         }
         if !is_last && !inode.is_dir() {
@@ -677,23 +698,16 @@ pub(crate) fn canonical(fs: &Fs, start: Ino, path: &[u8]) -> Result<Vec<u8>, i64
     if path.is_empty() {
         return Err(-ENOENT);
     }
-    let split = |p: &[u8]| -> Vec<Vec<u8>> {
-        p.split(|&b| b == b'/')
-            .filter(|c| !c.is_empty())
-            .rev()
-            .map(<[u8]>::to_vec)
-            .collect()
-    };
     // The names walked so far, with their inodes; a relative path starts at `start`'s
     let mut walked: Vec<(Vec<u8>, Ino)> = Vec::new();
     if path[0] != b'/' {
         let mut at = ROOT;
-        for name in split(&path_of(fs, start)?).into_iter().rev() {
+        for name in components_rev(&path_of(fs, start)?).into_iter().rev() {
             at = fs.lookup(at, &name).map_err(|_| -ENOENT)?;
             walked.push((name, at));
         }
     }
-    let mut todo = split(path);
+    let mut todo = components_rev(path);
     let mut links = 0;
     while let Some(name) = todo.pop() {
         let cur = walked.last().map_or(ROOT, |w| w.1);
@@ -718,20 +732,12 @@ pub(crate) fn canonical(fs: &Fs, start: Ino, path: &[u8]) -> Result<Vec<u8>, i64
             if target.first() == Some(&b'/') {
                 walked.clear();
             }
-            todo.extend(split(target));
+            todo.extend(components_rev(target));
             continue;
         }
         walked.push((name, next));
     }
-    let mut out = Vec::new();
-    for (name, _) in &walked {
-        out.push(b'/');
-        out.extend_from_slice(name);
-    }
-    if out.is_empty() {
-        out.push(b'/');
-    }
-    Ok(out)
+    Ok(join(walked.iter().map(|w| &w.0)))
 }
 
 /// The directory `path`'s last component would be in, and that name (for creating, removing and
@@ -835,15 +841,7 @@ pub(crate) fn path_of(fs: &Fs, mut ino: Ino) -> Result<Vec<u8>, i64> {
         parts.push(name);
         ino = parent;
     }
-    let mut out = Vec::new();
-    for p in parts.iter().rev() {
-        out.push(b'/');
-        out.extend_from_slice(p);
-    }
-    if out.is_empty() {
-        out.push(b'/');
-    }
-    Ok(out)
+    Ok(join(parts.iter().rev()))
 }
 
 pub(crate) struct Stat {

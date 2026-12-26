@@ -306,16 +306,19 @@ fn sign_of<F: Float>(e: F) -> i32 {
     }
 }
 
-/// Overflowed result in a directed rounding mode: infinity or the largest finite.
-fn overflow_result<F: Float>(negative: bool, mode: Round) -> F {
-    let max = F::from_bits64(F::INF - 1);
-    let to_inf = match mode {
+/// Whether a result too large for its format rounds to infinity rather than to the largest finite.
+fn overflows_to_inf(negative: bool, mode: Round) -> bool {
+    match mode {
         Round::Nearest | Round::TiesAway => true,
         Round::PlusInf => !negative,
         Round::MinusInf => negative,
         Round::Zero => false,
-    };
-    let mag = if to_inf { F::from_bits64(F::INF) } else { max };
+    }
+}
+
+/// Overflowed result in a directed rounding mode: infinity or the largest finite.
+fn overflow_result<F: Float>(negative: bool, mode: Round) -> F {
+    let mag = F::from_bits64(if overflows_to_inf(negative, mode) { F::INF } else { F::INF - 1 });
     if negative {
         F::from_bits64(mag.bits() | F::SIGN)
     } else {
@@ -328,13 +331,8 @@ fn overflow_result<F: Float>(negative: bool, mode: Round) -> F {
 /// finite number, inexact but no overflow. `reaches_2emax1` says whether it gets there.
 fn overflowed<F: Float>(st: &mut Fpst, negative: bool, reaches_2emax1: impl FnOnce() -> bool) -> F {
     let mode = st.rmode();
-    let toward_zero = match mode {
-        Round::Nearest | Round::TiesAway => false,
-        Round::PlusInf => negative,
-        Round::MinusInf => !negative,
-        Round::Zero => true,
-    };
-    st.flag(if toward_zero && !reaches_2emax1() { IXC } else { OFC | IXC });
+    let overflows = overflows_to_inf(negative, mode) || reaches_2emax1();
+    st.flag(if overflows { OFC | IXC } else { IXC });
     overflow_result(negative, mode)
 }
 
@@ -922,6 +920,17 @@ pub fn maxmin_num<F: Float>(st: &mut Fpst, a: F, b: F, max: bool) -> F {
     maxmin(st, a, b, max)
 }
 
+/// `x` rounded to an integral value.
+fn round_to<F: Float>(x: F, mode: Round) -> F {
+    match mode {
+        Round::Nearest => x.round_even(),
+        Round::PlusInf => x.ceil(),
+        Round::MinusInf => x.floor(),
+        Round::Zero => x.trunc(),
+        Round::TiesAway => x.round_away(),
+    }
+}
+
 /// FRINT*: round to an integral value in floating point.
 pub fn round_int<F: Float>(st: &mut Fpst, a: F, mode: Round, exact: bool) -> F {
     let a = flush_in(st, a);
@@ -931,13 +940,7 @@ pub fn round_int<F: Float>(st: &mut Fpst, a: F, mode: Round, exact: bool) -> F {
     if a.is_inf() || a.is_zero() {
         return a;
     }
-    let r = match mode {
-        Round::Nearest => a.round_even(),
-        Round::PlusInf => a.ceil(),
-        Round::MinusInf => a.floor(),
-        Round::Zero => a.trunc(),
-        Round::TiesAway => a.round_away(),
-    };
+    let r = round_to(a, mode);
     if exact && r != a {
         st.flag(IXC);
     }
@@ -966,13 +969,7 @@ pub fn to_int<F: Float>(
     }
     // Scale by 2^fbits exactly in f64 (fbits <= 64; f32 values are exact in f64).
     let v = a.to_f64() * (2f64).powi(fbits as i32);
-    let r = match mode {
-        Round::Nearest => v.round_ties_even(),
-        Round::PlusInf => v.ceil(),
-        Round::MinusInf => v.floor(),
-        Round::Zero => v.trunc(),
-        Round::TiesAway => v.round(),
-    };
+    let r = round_to(v, mode);
     let (lo, hi) = if unsigned {
         (0f64, (2f64).powi(bits as i32))
     } else {
@@ -995,15 +992,7 @@ pub fn to_int<F: Float>(
     if r != v {
         st.flag(IXC);
     }
-    if unsigned {
-        if bits == 64 {
-            r as u64
-        } else {
-            (r as u64) & crate::bits::ones(bits)
-        }
-    } else {
-        (r as i64 as u64) & crate::bits::ones(bits)
-    }
+    (if unsigned { r as u64 } else { r as i64 as u64 }) & crate::bits::ones(bits)
 }
 
 /// Integer (signed or unsigned, `fbits` fractional bits) to float.
@@ -1093,14 +1082,7 @@ pub fn f64_to_f32(st: &mut Fpst, a: f64) -> f32 {
     if r.is_infinite() {
         return overflowed(st, a < 0.0, || a.abs() >= 2f64.powi(128));
     }
-    let err = a - r as f64;
-    let s = if err == 0.0 {
-        0
-    } else if err > 0.0 {
-        1
-    } else {
-        -1
-    };
+    let s = cmp_exact_f64(a - r as f64);
     // Tininess before rounding
     if s != 0 && a.abs() < f32::MIN_POSITIVE as f64 {
         st.flag(UFC);
@@ -1269,26 +1251,16 @@ pub fn f64_to_f16(st: &mut Fpst, a: f64, ahp: bool) -> u16 {
     }
     if exp_field > max_exp {
         st.flag(OFC | IXC);
-        let to_inf = match st.rmode() {
-            Round::Nearest | Round::TiesAway => true,
-            Round::PlusInf => !neg,
-            Round::MinusInf => neg,
-            Round::Zero => false,
-        };
-        exp_field = if to_inf { 31 } else { 30 };
-        mant = if to_inf { 0 } else { 0x3ff };
+        (exp_field, mant) = if overflows_to_inf(neg, st.rmode()) { (31, 0) } else { (30, 0x3ff) };
     }
-    if st.fz() && exp_field == 0 && !ahp {
-        // FZ does not apply to half precision outputs in ARMv8.0 (FZ16 does);
-        // keep the denormal.
-    }
+    // FZ does not apply to half precision outputs in ARMv8.0 (FZ16 does): a denormal is kept.
     sign | ((exp_field as u16) << 10) | mant as u16
 }
 
 // ------------------------------------------------- reciprocal estimates
 
 /// FRECPE estimate for a 9-bit input (UnsignedRecipEstimate / RecipEstimate).
-fn recip_estimate(a: u64) -> u64 {
+pub(crate) fn recip_estimate(a: u64) -> u64 {
     // a in [256, 511] representing 0.5 <= x < 1.0
     let a = a * 2 + 1;
     let b = (1u64 << 19) / a;
@@ -1391,8 +1363,8 @@ pub fn rsqrt_est<F: Float>(st: &mut Fpst, x: F) -> F {
     F::from_bits64(((result_exp as u64) << F::MANT) | rfrac)
 }
 
-/// RecipSqrtEstimate as in the Arm ARM (integer form).
-fn rsqrt_estimate_exact(a: u64) -> u64 {
+/// RecipSqrtEstimate as in the Arm ARM (integer form), of a 9-bit input (128..511).
+pub(crate) fn rsqrt_estimate_exact(a: u64) -> u64 {
     // Units of 1/512 below 0.5, of 1/256 (bottom bit dropped) above.
     let a = if a < 256 { a * 2 + 1 } else { (((a >> 1) << 1) + 1) * 2 };
     let mut b = 512u64;

@@ -292,16 +292,7 @@ impl<H: Host> Cpu<H> {
             v.set(Reg::X(r), self.x[r as usize]);
         }
         v.set(Reg::Pc, self.pc);
-        let nzcv = (self.n as u64) << 31
-            | (self.z as u64) << 30
-            | (self.c as u64) << 29
-            | (self.v as u64) << 28;
-        let mode = match (self.el, self.spsel) {
-            (0, _) => 0b0000,
-            (_, false) => 0b0100,
-            (_, true) => 0b0101,
-        };
-        v.set(Reg::Cpsr, nzcv | self.daif as u64 | mode);
+        v.set(Reg::Cpsr, self.pstate());
         v.set(Reg::Fpcr, self.sys.fpcr);
         v.set(Reg::Fpsr, self.sys.fpsr);
         v.set(Reg::SpEl0, self.sp_el0);
@@ -324,10 +315,7 @@ impl<H: Host> Cpu<H> {
         }
         self.pc = v.get(Reg::Pc);
         let cpsr = v.get(Reg::Cpsr);
-        self.n = cpsr >> 31 & 1 != 0;
-        self.z = cpsr >> 30 & 1 != 0;
-        self.c = cpsr >> 29 & 1 != 0;
-        self.v = cpsr >> 28 & 1 != 0;
+        self.set_nzcv(cpsr);
         self.daif = cpsr as u32 & DAIF_ALL;
         self.el = (cpsr >> 2 & 3) as u8;
         self.spsel = cpsr & 1 != 0;
@@ -340,8 +328,8 @@ impl<H: Host> Cpu<H> {
         for &(key, field) in SYS {
             *field(&mut self.sys) = v.get(Reg::Sys(key));
         }
-        for i in 0..32 {
-            self.vreg[i] = v.vreg(i);
+        for (i, r) in self.vreg.iter_mut().enumerate() {
+            *r = v.vreg(i);
         }
         // What the interpreter and the JIT cached of the translation regime is stale
         self.tlb_flush();
@@ -369,12 +357,12 @@ impl<H: Host> Cpu<H> {
 
     /// An HVC or SMC: PSCI, with x0..x3 of the vCPU. None: back into the guest.
     pub(super) fn hw_psci(&mut self, v: &impl HwVcpu) -> Option<Exit> {
-        for r in 0..4 {
-            self.x[r] = v.get(Reg::X(r as u32));
+        for (r, x) in self.x[..4].iter_mut().enumerate() {
+            *x = v.get(Reg::X(r as u32));
         }
         let res = self.psci_call();
-        for r in 0..4 {
-            v.set(Reg::X(r as u32), self.x[r]);
+        for (r, &x) in self.x[..4].iter().enumerate() {
+            v.set(Reg::X(r as u32), x);
         }
         match res {
             Ok(()) => None,

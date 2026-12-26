@@ -95,6 +95,26 @@
   // Milliseconds to wait before each new try of a blob fetch that failed
   const BLOB_RETRIES = [500, 2000, 5000];
 
+  async function request(src) {
+    const response = await fetch(src);
+    if (!response.ok) throw new Error(`${src}: ${response.status} ${response.statusText}`);
+    return response;
+  }
+
+  /** A response's body, chunk by chunk. */
+  async function read_body(response, on_chunk, on_progress) {
+    const total = Number(response.headers.get("content-length")) || 0;
+    const reader = response.body.getReader();
+    let loaded = 0;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      loaded += value.length;
+      on_progress?.(loaded, total);
+      on_chunk(value);
+    }
+  }
+
   /** Bytes of a URL (or, in Node, a path), reporting progress. */
   async function load(src, on_progress) {
     if (src instanceof ArrayBuffer) return new Uint8Array(src);
@@ -105,24 +125,20 @@
       on_progress?.(data.length, data.length);
       return data;
     }
-    const response = await fetch(src);
-    if (!response.ok) throw new Error(`${src}: ${response.status} ${response.statusText}`);
-    const total = Number(response.headers.get("content-length")) || 0;
+    const response = await request(src);
     if (!response.body?.getReader || !on_progress) return new Uint8Array(await response.arrayBuffer());
-    const reader = response.body.getReader();
     const parts = [];
-    let loaded = 0;
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      parts.push(value);
-      loaded += value.length;
-      on_progress(loaded, total);
-    }
-    const out = new Uint8Array(loaded);
+    await read_body(response, (chunk) => parts.push(chunk), on_progress);
+    const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
     let at = 0;
     for (const p of parts) { out.set(p, at); at += p.length; }
     return out;
+  }
+
+  /** JSON given as an object, or the bytes of where it is. */
+  async function json_bytes(src) {
+    const object = typeof src === "object" && !(src instanceof ArrayBuffer) && !ArrayBuffer.isView(src);
+    return object ? utf8.encode(JSON.stringify(src)) : load(src);
   }
 
   /** Stream a URL's (or path's) chunks to `on_chunk`. */
@@ -132,24 +148,14 @@
       for (let i = 0; i < data.length; i += 1 << 20) on_chunk(data.subarray(i, i + (1 << 20)));
       return;
     }
-    const response = await fetch(src);
-    if (!response.ok) throw new Error(`${src}: ${response.status} ${response.statusText}`);
-    const total = Number(response.headers.get("content-length")) || 0;
+    const response = await request(src);
     if (!response.body?.getReader) {
       const data = new Uint8Array(await response.arrayBuffer());
       on_progress?.(data.length, data.length);
       on_chunk(data);
       return;
     }
-    const reader = response.body.getReader();
-    let loaded = 0;
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      loaded += value.length;
-      on_progress?.(loaded, total);
-      on_chunk(value);
-    }
+    await read_body(response, on_chunk, on_progress);
   }
 
   async function compile(src) {
@@ -183,7 +189,6 @@
         post({ t: "error", msg: `armless: CPU ${msg.index} crashed: ${err && err.stack || err}` });
         Atomics.add(ctrl, 3, 1);
         Atomics.notify(ctrl, 3);
-        post({ t: "exit" });
       };
       cpu(msg, ctrl, crashed).catch(crashed);
     });
@@ -199,7 +204,7 @@
       // Blocks compiled at once, to be marked ready once armless_run returns (not within it)
       const compiled = [];
       const table = new WebAssembly.Table({ element: "anyfunc", initial: msg.table_size });
-      const jit_functions = jit_table(table, msg.jit_refresh);
+      const jit_functions = jit_table(table, msg.jit.refresh);
       let exports = null;
       const jit_imports = { m: memory, t: table };
       const env = {
@@ -256,21 +261,9 @@
       exports.__stack_pointer.value = msg.stack_top;
       exports.__wasm_init_tls(msg.tls);
       exports.armless_smp_attach(index);
-      jit_imports.armless_jit_read = exports.armless_jit_read;
-      jit_imports.armless_jit_write = exports.armless_jit_write;
-      jit_imports.armless_jit_interp = exports.armless_jit_interp;
-      jit_imports.armless_jit_fp3 = exports.armless_jit_fp3;
-      jit_imports.armless_jit_flags = exports.armless_jit_flags;
-      if (!msg.jit_large_tables) exports.armless_jit_large_tables(0);
-      if (!msg.jit_hints) exports.armless_jit_hints(0);
-      if (!msg.jit_compact) exports.armless_jit_compact(0);
-      if (!msg.large_tlb) exports.armless_large_tlb(0);
-      exports.armless_jit_link(msg.jit_link);
-      exports.armless_jit_merge(msg.jit_merge ? 1 : 0);
-      exports.armless_jit_config(msg.jit ? 1 : 0, msg.jit_threshold | 0);
+      jit_setup(exports, jit_imports, msg.jit);
       const mem32 = new Int32Array(memory.buffer);
       const wake = exports.armless_smp_wake_addr(index) >>> 2;
-      post({ t: "ready" });
 
       let last_yield = now();
       for (;;) {
@@ -319,7 +312,6 @@
       }
       Atomics.add(ctrl, 3, 1);
       Atomics.notify(ctrl, 3);
-      post({ t: "exit" });
     }
   }
 
@@ -370,9 +362,42 @@
     };
   }
 
+  /** What the options say about compiling, for `jit_table` and `jit_setup`: the page's CPU and each worker's */
+  function jit_settings(o) {
+    return {
+      on: !!o.jit,
+      threshold: o.jit_threshold | 0,
+      link: o.jit ? jit_links(o.jit_link) : NO_LINKS,
+      refresh: jit_refreshes(o.jit_refresh),
+      merge: o.jit_merge !== false,
+      large_tables: o.jit_large_tables !== false,
+      hints: o.jit_hints !== false,
+      compact: o.jit_compact !== false,
+      large_tlb: o.large_tlb !== false,
+    };
+  }
+
+  /**
+   * Has a CPU compile as `settings` say, and gives the modules it compiles what they import from it.
+   * (Also in the workers' source: it uses nothing around it.)
+   */
+  function jit_setup(exports, imports, settings) {
+    for (const name of ["read", "write", "flags", "interp", "fp3"]) {
+      imports["armless_jit_" + name] = exports["armless_jit_" + name];
+    }
+    // (on unless turned off)
+    if (!settings.large_tables) exports.armless_jit_large_tables(0);
+    if (!settings.hints) exports.armless_jit_hints(0);
+    if (!settings.compact) exports.armless_jit_compact(0);
+    if (!settings.large_tlb) exports.armless_large_tlb(0);
+    exports.armless_jit_link(settings.link);
+    exports.armless_jit_merge(settings.merge ? 1 : 0);
+    exports.armless_jit_config(settings.on ? 1 : 0, settings.threshold);
+  }
+
   function worker_source() {
     return "var node_port = typeof self === 'undefined' ? require('worker_threads').parentPort : null;\n" +
-      jit_table.toString() + "\n(" + vcpu_worker.toString() + ")(node_port);\n";
+      jit_table.toString() + "\n" + jit_setup.toString() + "\n(" + vcpu_worker.toString() + ")(node_port);\n";
   }
 
   async function spawn_worker(on_message) {
@@ -607,6 +632,12 @@
     return tunnels.find((t) => t.port === port && (t.host == null || t.host === host));
   }
 
+  /** Ends what the page does for one of the guest's requests or WebSockets. */
+  function end_web(w) {
+    w.abort?.abort();
+    if (w.socket && w.socket.readyState <= 1) w.socket.close();
+  }
+
   function read_str(dv, bytes, at) {
     const n = dv.getUint32(at, true);
     return [new TextDecoder().decode(bytes.subarray(at + 4, at + 4 + n)), at + 4 + n];
@@ -665,7 +696,8 @@
       this.module = await compile(src);
       if (this.destroyed) return this;
       this.table = new WebAssembly.Table({ element: "anyfunc", initial: TABLE_SIZE });
-      this._jit_functions = jit_table(this.table, jit_refreshes(o.jit_refresh));
+      const jit = jit_settings(o);
+      this._jit_functions = jit_table(this.table, jit.refresh);
       const env = {
         __indirect_function_table: this.table,
         microtick: () => performance.now(),
@@ -687,15 +719,6 @@
       if (e.__wasm_init_tls) {
         e.__wasm_init_tls(e.armless_alloc_aligned(e.__tls_size.value, e.__tls_align.value));
       }
-      this._jit_imports = {
-        m: this.memory,
-        t: this.table,
-        armless_jit_read: e.armless_jit_read,
-        armless_jit_write: e.armless_jit_write,
-        armless_jit_flags: e.armless_jit_flags,
-        armless_jit_interp: e.armless_jit_interp,
-        armless_jit_fp3: e.armless_jit_fp3,
-      };
 
       // RAM past 3 GiB goes on above 4 GiB, in memories of its own (4 GiB each)
       const banks = e.armless_banks_needed ? e.armless_banks_needed(o.memory_mb) : 0;
@@ -708,13 +731,8 @@
       if (o.mac) mac = this._copy_in(Uint8Array.from(o.mac.split(":").map((x) => parseInt(x, 16))));
       if (o.low_memory === false) e.armless_no_low_memory();
       if (e.armless_create(o.memory_mb, this.cpus, flags, mac) !== 0) throw new Error("armless: " + this._error());
-      if (o.jit_large_tables === false) e.armless_jit_large_tables(0);
-      if (o.jit_hints === false) e.armless_jit_hints(0);
-      if (o.jit_compact === false) e.armless_jit_compact(0);
-      if (o.large_tlb === false) e.armless_large_tlb(0);
-      e.armless_jit_link(o.jit ? jit_links(o.jit_link) : NO_LINKS);
-      e.armless_jit_merge(o.jit_merge === false ? 0 : 1);
-      e.armless_jit_config(o.jit ? 1 : 0, o.jit_threshold | 0);
+      this._jit_imports = { m: this.memory, t: this.table };
+      jit_setup(e, this._jit_imports, jit);
       if (o.debug) {
         // Off by default: samples of the memory, every few seconds and where it moves (see memory_report)
         this.debug = { samples: [] };
@@ -748,8 +766,7 @@
 
       if (o.filesystem) {
         const fsj = o.filesystem.json ?? o.filesystem.basefs;
-        const json = typeof fsj === "object" && !(fsj instanceof ArrayBuffer) && !ArrayBuffer.isView(fsj) && fsj.url === undefined ?
-          utf8.encode(JSON.stringify(fsj)) : await load(fsj?.url ?? fsj);
+        const json = await (fsj?.url === undefined ? json_bytes(fsj) : load(fsj.url));
         if (this.destroyed) return this;
         this._with_bytes(json, (p, n) => {
           if (e.armless_fs_load(p, n) !== 0) throw new Error("armless: filesystem: " + this._error());
@@ -778,9 +795,7 @@
         this._web_options = web_options(o.network);
         this._web = new Map();
         if (this._web_options.tls) {
-          const tls = this._web_options.tls;
-          const json = typeof tls === "object" && !(tls instanceof ArrayBuffer) && !ArrayBuffer.isView(tls) ?
-            utf8.encode(JSON.stringify(tls)) : await load(tls);
+          const json = await json_bytes(this._web_options.tls);
           if (this.destroyed) return this;
           this._with_bytes(json, (p, n) => {
             if (e.armless_tls(p, n) !== 0) throw new Error("armless: tls: " + this._error());
@@ -815,8 +830,7 @@
     memory_report({ scan = true } = {}) {
       const e = this.exports;
       if (!e.armless_mem_report) throw new Error("armless: this build has no memory report");
-      const n = e.armless_mem_report();
-      const r = JSON.parse(new TextDecoder().decode(new Uint8Array(this.memory.buffer, (e.armless_buf() >>> 0), n).slice()));
+      const r = JSON.parse(new TextDecoder().decode(this._read_buf(e.armless_mem_report())));
       // The memory may have grown since the report was made: its size now
       r.memory = this.memory.buffer.byteLength;
       if (scan) {
@@ -945,7 +959,7 @@
 
     async _boot(boot) {
       const e = this.exports;
-      const cmdline = boot.cmdline || "console=ttyS0";
+      const cmdline = utf8.encode(boot.cmdline || "console=ttyS0");
       if (boot.raw) {
         // A bare-metal binary at `addr` (tests)
         const bin = await load(boot.raw.url ?? boot.raw);
@@ -957,15 +971,15 @@
       if (boot.kernel) {
         const kernel = await load(boot.kernel.url ?? boot.kernel);
         const initrd = boot.initrd ? await load(boot.initrd.url ?? boot.initrd) : new Uint8Array(0);
-        const k = this._copy_in(kernel), rd = this._copy_in(initrd), c = this._copy_in(utf8.encode(cmdline));
-        const r = e.armless_boot_linux(k, kernel.length, rd, initrd.length, c, utf8.encode(cmdline).length);
-        e.armless_free(k, kernel.length); e.armless_free(rd, initrd.length); e.armless_free(c, utf8.encode(cmdline).length);
+        const k = this._copy_in(kernel), rd = this._copy_in(initrd), c = this._copy_in(cmdline);
+        const r = e.armless_boot_linux(k, kernel.length, rd, initrd.length, c, cmdline.length);
+        e.armless_free(k, kernel.length); e.armless_free(rd, initrd.length); e.armless_free(c, cmdline.length);
         if (r !== 0) throw new Error("armless: boot: " + this._error());
         return;
       }
       // The kernel and initrd under /boot in the filesystem
       for (;;) {
-        const r = this._with_bytes(utf8.encode(cmdline), (p, n) => e.armless_boot_from_fs(p, n));
+        const r = this._with_bytes(cmdline, (p, n) => e.armless_boot_from_fs(p, n));
         if (r === 0) return;
         if (r < 0) throw new Error("armless: boot: " + this._error());
         this._drain();
@@ -981,6 +995,34 @@
     // ------------------------------------------------------------ user mode
 
     /**
+     * Calls `start` with argv, env and cwd as the machine takes them, again each time the files it
+     * asked for have come. It returns -1 on failure, -2 while files are on their way, else (the
+     * result of this) what it started. `what` it is for begins the errors.
+     */
+    async _start_program(what, argv, env, cwd, start) {
+      // argv and env as lists of NUL-terminated items (one with a NUL in it would be two: execve
+      // can't pass one either)
+      const list = (items) => {
+        const s = items.map(String);
+        if (s.some((x) => x.includes("\0"))) throw new Error(`armless: ${what}: a NUL in an argument or variable`);
+        return utf8.encode(s.map((x) => x + "\0").join(""));
+      };
+      const parts = [list(argv), list(env || []), utf8.encode(cwd || "/")];
+      const ptrs = parts.map((b) => this._copy_in(b));
+      try {
+        for (;;) {
+          const r = Number(start(ptrs[0], parts[0].length, ptrs[1], parts[1].length, ptrs[2], parts[2].length));
+          if (r >= 0) return r;
+          if (r === -1) throw new Error(`armless: ${what}: ` + this._error());
+          this._drain();
+          await this._blobs_settled();
+        }
+      } finally {
+        ptrs.forEach((p, i) => this.exports.armless_free(p, parts[i].length));
+      }
+    }
+
+    /**
      * Start a program from the filesystem with no kernel: { argv, env, cwd, cols, rows, plain_std, hostname,
      * reap_orphans }. `plain_std` gives it the standard streams of a container without a terminal (stdin reads end of
      * file, stdout and stderr are no terminal); `hostname` is what uname says (default "armless").
@@ -990,19 +1032,10 @@
       const argv = typeof user.argv === "string" ? [user.argv] : user.argv || [];
       if (!argv.length) throw new Error("armless: user mode needs a program (user.argv)");
       if (user.reap_orphans && !e.armless_user_reap_orphans) throw new Error("armless: this build cannot reap orphans");
-      // argv and env as lists of NUL-terminated items (one with a NUL in it would be two: execve
-      // can't pass one either)
-      const list = (items) => {
-        const s = items.map(String);
-        if (s.some((x) => x.includes("\0"))) throw new Error("armless: user mode: a NUL in an argument or variable");
-        return utf8.encode(s.map((x) => x + "\0").join(""));
-      };
-      const parts = [list(argv), list(user.env || []), utf8.encode(user.cwd || "/")];
       const name = utf8.encode(user.hostname || "");
       if ((user.plain_std && !e.armless_user_plain_std) || (name.length && !e.armless_user_hostname)) {
         throw new Error("armless: this build has no exec options");
       }
-      const ptrs = parts.map((b) => this._copy_in(b));
       try {
         // The exec options stay set while its executable and loader are fetched
         if (user.plain_std) e.armless_user_plain_std(1);
@@ -1012,15 +1045,11 @@
           // read the memory after the call: it may have grown
           new Uint8Array(this.memory.buffer, at, name.length).set(name);
         }
-        for (;;) {
-          const r = e.armless_user_exec(ptrs[0], parts[0].length, ptrs[1], parts[1].length, ptrs[2], parts[2].length);
-          if (r === 0) break;
-          if (r < 0) throw new Error("armless: user mode: " + this._error());
-          this._drain();
-          await this._blobs_settled();
-        }
+        await this._start_program("user mode", argv, user.env, user.cwd, (...args) => {
+          const r = e.armless_user_exec(...args);
+          return r > 0 ? -2 : r; // 1: its files are on their way
+        });
       } finally {
-        ptrs.forEach((p, i) => e.armless_free(p, parts[i].length));
         // Back to the defaults however it ended (a fetch that failed leaves them set otherwise)
         if (e.armless_user_plain_std) e.armless_user_plain_std(0);
         if (e.armless_user_hostname) e.armless_user_hostname(0);
@@ -1116,7 +1145,7 @@
         const e = this.exports;
         const n = e.armless_user_save();
         if (n === 0) throw new Error("armless: " + this._error());
-        return new Uint8Array(this.memory.buffer, (e.armless_buf() >>> 0), n).slice();
+        return this._read_buf(n);
       });
     }
 
@@ -1146,26 +1175,7 @@
       if (!e.armless_user_spawn) throw new Error("armless: this build has no spawn");
       argv = typeof argv === "string" ? [argv] : argv || [];
       if (!argv.length) throw new Error("armless: spawn needs a program (argv)");
-      const list = (items) => {
-        const s = items.map(String);
-        if (s.some((x) => x.includes("\0"))) throw new Error("armless: spawn: a NUL in an argument or variable");
-        return utf8.encode(s.map((x) => x + "\0").join(""));
-      };
-      const parts = [list(argv), list(env), utf8.encode(cwd || "/")];
-      const ptrs = parts.map((b) => this._copy_in(b));
-      let pid;
-      try {
-        for (;;) {
-          const r = Number(e.armless_user_spawn(ptrs[0], parts[0].length, ptrs[1], parts[1].length, ptrs[2], parts[2].length));
-          if (r >= 0) { pid = r; break; }
-          if (r === -1) throw new Error("armless: spawn: " + this._error());
-          // -2: its files are on their way
-          this._drain();
-          await this._blobs_settled();
-        }
-      } finally {
-        ptrs.forEach((p, i) => e.armless_free(p, parts[i].length));
-      }
+      const pid = await this._start_program("spawn", argv, env, cwd, (...args) => e.armless_user_spawn(...args));
       this._poke();
       return this._job(pid);
     }
@@ -1193,11 +1203,6 @@
       let released = false;
       const state = { notified: false };
       (this._jobs ??= new Map()).set(pid, state);
-      const bytes = (call) => {
-        const e = vm.exports;
-        const n = e[call]();
-        return new Uint8Array(vm.memory.buffer, (e.armless_buf() >>> 0), n).slice();
-      };
       return {
         pid,
         write(data) {
@@ -1215,8 +1220,8 @@
         poll() {
           const e = vm.exports;
           if (released || e.armless_user_spawn_poll(big) < 0) throw new Error(`armless: spawn: process ${pid} is released or unknown`);
-          const stdout = bytes("armless_user_spawn_stdout");
-          const stderr = bytes("armless_user_spawn_stderr");
+          const stdout = vm._read_buf(e.armless_user_spawn_stdout());
+          const stderr = vm._read_buf(e.armless_user_spawn_stderr());
           state.notified = false;
           const code = e.armless_user_spawn_exit();
           // (A writer that was waiting on a full pipe goes on)
@@ -1303,12 +1308,7 @@
     _fail(err) {
       if (this.crashed || this.destroyed) return;
       this.crashed = true;
-      this.running = false;
-      this.stopped = true;
-      this._cancel();
-      clearInterval(this._interval);
-      clearInterval(this._debug_timer);
-      this._end_workers();
+      this._halt();
       const message = String(err && err.message || err);
       this.emit("error", err instanceof Error ? err : new Error(message));
       let pc;
@@ -1319,7 +1319,13 @@
       this.emit("stop", { reason: "fault", pc, message });
     }
 
-    _end_workers() {
+    /** Nothing runs any more, for good. */
+    _halt() {
+      this.running = false;
+      this.stopped = true;
+      this._cancel();
+      clearInterval(this._interval);
+      clearInterval(this._debug_timer);
       if (this._ctrl) {
         Atomics.store(this._ctrl, CTRL_QUIT, 1);
         Atomics.notify(this._ctrl, CTRL_PAUSE);
@@ -1436,15 +1442,7 @@
           module: this.module, memory: this.memory, index: i,
           stack_top: stack + STACK_SIZE, tls, ctrl: this._ctrl.buffer, stats: this._stats.buffer,
           time_origin: performance.timeOrigin, table_size: TABLE_SIZE,
-          jit: this.options.jit, jit_threshold: this.options.jit_threshold | 0, budget: BUDGET,
-          jit_link: this.options.jit ? jit_links(this.options.jit_link) : NO_LINKS,
-          jit_refresh: jit_refreshes(this.options.jit_refresh),
-          jit_merge: this.options.jit_merge !== false,
-          jit_large_tables: this.options.jit_large_tables !== false,
-          jit_hints: this.options.jit_hints !== false,
-          jit_compact: this.options.jit_compact !== false,
-          large_tlb: this.options.large_tlb !== false,
-          banks: this._banks || null,
+          jit: jit_settings(this.options), budget: BUDGET, banks: this._banks || null,
         });
       }
     }
@@ -1461,8 +1459,7 @@
         const pages = Math.ceil(Math.min(2 ** 32, high - k * 2 ** 32) / 65536);
         memories.push(new WebAssembly.Memory({ initial: pages, maximum: pages, shared }));
       }
-      const n = e.armless_bank_module(count, shared ? 1 : 0);
-      const bytes = new Uint8Array(this.memory.buffer, e.armless_buf() >>> 0, n).slice();
+      const bytes = this._read_buf(e.armless_bank_module(count, shared ? 1 : 0));
       let module;
       try {
         module = await WebAssembly.compile(bytes);
@@ -1548,8 +1545,7 @@
       } finally {
         this.exports.armless_free(np, n.length);
       }
-      this._drain();
-      this._poke();
+      this._settle();
     }
 
     has_blob(name) {
@@ -1580,18 +1576,13 @@
         if (this._partial) throw new Error("armless: snapshot: a restore failed, the machine is incomplete");
         const e = this.exports;
         // A machine built before the snapshot came in pieces: the one buffer
-        if (!e.armless_save_begin) {
-          const n = e.armless_save_state();
-          return [new Uint8Array(this.memory.buffer, (e.armless_buf() >>> 0), n).slice()];
-        }
+        if (!e.armless_save_begin) return [this._read_buf(e.armless_save_state())];
         this._debug_sample("save begins");
         if (e.armless_save_begin() !== 0) throw new Error("armless: snapshot: " + this._error());
         // No await until the last piece: nothing runs the machine in between
         const pieces = [];
         try {
-          for (let n; (n = e.armless_save_next()) !== 0;) {
-            pieces.push(new Uint8Array(this.memory.buffer, (e.armless_buf() >>> 0), n).slice());
-          }
+          for (let n; (n = e.armless_save_next()) !== 0;) pieces.push(this._read_buf(n));
         } catch (err) {
           e.armless_save_abort();
           throw err;
@@ -1655,18 +1646,9 @@
     destroy() {
       if (this.destroyed) return;
       this.destroyed = true;
-      this.running = false;
-      this.stopped = true;
-      this._cancel();
       this._channel?.port1.close();
-      clearInterval(this._interval);
-      clearInterval(this._debug_timer);
-      if (this._ctrl) {
-        Atomics.store(this._ctrl, CTRL_QUIT, 1);
-        Atomics.notify(this._ctrl, CTRL_PAUSE);
-        this.exports.armless_smp_stop();
-      }
-      this._end_workers();
+      if (this._ctrl) this.exports.armless_smp_stop();
+      this._halt();
       this._drop_connections();
     }
 
@@ -1683,8 +1665,7 @@
       this._conns.clear();
       for (const w of this._web?.values() || []) {
         w.dropped = true;
-        w.abort?.abort();
-        if (w.socket && w.socket.readyState <= 1) w.socket.close();
+        end_web(w);
       }
       this._web?.clear();
     }
@@ -1703,6 +1684,11 @@
     _error() {
       const e = this.exports;
       return new TextDecoder().decode(new Uint8Array(this.memory.buffer, (e.armless_error() >>> 0), e.armless_error_len()).slice());
+    }
+
+    /** The `n` bytes the machine has just left for the page, copied out. */
+    _read_buf(n) {
+      return new Uint8Array(this.memory.buffer, this.exports.armless_buf() >>> 0, n).slice();
     }
 
     _copy_in(bytes) {
@@ -1768,8 +1754,7 @@
      */
     jit_profile() {
       if (this.cpus > 1) throw new Error("armless: a JIT profile takes a machine with one CPU");
-      const n = this.exports.armless_jit_profile();
-      return new Uint8Array(this.memory.buffer, this.exports.armless_buf() >>> 0, n).slice();
+      return this._read_buf(this.exports.armless_jit_profile());
     }
 
     /**
@@ -1778,9 +1763,7 @@
      */
     extender(name = "") {
       if (this.cpus > 1) throw new Error("armless: an extender is made on a machine with one CPU");
-      let n = 0;
-      this._with_bytes(utf8.encode(name), (p, len) => (n = this.exports.armless_extender(p, len)));
-      return new Uint8Array(this.memory.buffer, this.exports.armless_buf() >>> 0, n).slice();
+      return this._read_buf(this._with_bytes(utf8.encode(name), (p, len) => this.exports.armless_extender(p, len)));
     }
 
     _jit_compile(slot, ptr, len) {
@@ -1804,6 +1787,12 @@
       });
     }
 
+    /** After the page gave the guest something: takes the machine's events, and lets an idle guest see it now. */
+    _settle() {
+      this._drain();
+      this._poke();
+    }
+
     _drain() {
       if (this._draining || !this.exports) return;
       this._draining = true;
@@ -1811,7 +1800,7 @@
         for (;;) {
           const n = this.exports.armless_events();
           if (!n) break;
-          const buf = new Uint8Array(this.memory.buffer, (this.exports.armless_buf() >>> 0), n).slice();
+          const buf = this._read_buf(n);
           const dv = new DataView(buf.buffer);
           for (let at = 0; at < n;) {
             const type = buf[at];
@@ -1866,8 +1855,7 @@
           const w = this._web?.get(id);
           if (w) {
             this._web.delete(id);
-            w.abort?.abort();
-            if (w.socket && w.socket.readyState <= 1) w.socket.close();
+            end_web(w);
           }
           break;
         }
@@ -1949,17 +1937,34 @@
       }
     }
 
+    /** One of the guest's requests or WebSockets came to nothing: `message` says why. */
+    _web_fail(id, message) {
+      this._web.delete(id);
+      this._str_call("armless_http_fail", id, message);
+      this._settle();
+    }
+
+    /** The head of a request's response; `pairs` are its headers: a name, its value, the next name... */
+    _http_respond(id, status, reason, pairs) {
+      const r = utf8.encode(reason);
+      const rp = this._copy_in(r);
+      this._with_bytes(utf8.encode(pairs.join("\0")), (p, n) => this._call("armless_http_respond", id, status, rp, r.length, p, n));
+      this.exports.armless_free(rp, r.length);
+    }
+
+    _http_end(id) {
+      this._web.delete(id);
+      this._call("armless_http_end", id);
+      this._settle();
+    }
+
     /** One of the guest's HTTP(S) requests, made with fetch(). */
     async _http(id, method, url, headers, body) {
       const o = this._web_options;
       const w = { abort: typeof AbortController === "function" ? new AbortController() : null };
       this._web.set(id, w);
       const fail = (message) => {
-        if (this._web.get(id) !== w) return;
-        this._web.delete(id);
-        this._str_call("armless_http_fail", id, message);
-        this._drain();
-        this._poke();
+        if (this._web.get(id) === w) this._web_fail(id, message);
       };
       let target = url;
       if (o.upgrade_https && target.startsWith("http:")) target = "https:" + target.slice(5);
@@ -2009,16 +2014,8 @@
       // with none would say is 0)
       if (!SERVER_SIDE && response.redirected && response.url && response.url !== target && /^GET$/i.test(method)) {
         w.abort?.abort();
-        const reason = utf8.encode("Temporary Redirect");
-        const hb = utf8.encode(["location", response.url, "content-length", "0"].join("\0"));
-        const rp = this._copy_in(reason);
-        this._with_bytes(hb, (p, n) => this._call("armless_http_respond", id, 307, rp, reason.length, p, n));
-        this.exports.armless_free(rp, reason.length);
-        this._web.delete(id);
-        this._call("armless_http_end", id);
-        this._drain();
-        this._poke();
-        return;
+        this._http_respond(id, 307, "Temporary Redirect", ["location", response.url, "content-length", "0"]);
+        return this._http_end(id);
       }
       const pairs = [];
       response.headers.forEach((v, k) => { if (!HTTP_SKIP.test(k)) pairs.push(k, v); });
@@ -2035,13 +2032,8 @@
         if (this._web.get(id) !== w) return;
       }
       if (length !== null) pairs.push("content-length", length);
-      const reason = utf8.encode(response.statusText || "OK");
-      const hb = utf8.encode(pairs.join("\0"));
-      const rp = this._copy_in(reason);
-      this._with_bytes(hb, (p, n) => this._call("armless_http_respond", id, response.status || 200, rp, reason.length, p, n));
-      this.exports.armless_free(rp, reason.length);
-      this._drain();
-      this._poke();
+      this._http_respond(id, response.status || 200, response.statusText || "OK", pairs);
+      this._settle();
       if (response.body) {
         const reader = response.body.getReader();
         try {
@@ -2057,11 +2049,7 @@
           return fail("the transfer broke");
         }
       }
-      if (this._web.get(id) !== w) return;
-      this._web.delete(id);
-      this._call("armless_http_end", id);
-      this._drain();
-      this._poke();
+      if (this._web.get(id) === w) this._http_end(id);
     }
 
     /**
@@ -2152,14 +2140,8 @@
       this._web.set(id, w);
       egress_refusal(o, target, "websocket").then((refused) => {
         if (this._web.get(id) !== w) return; // the guest gave up meanwhile
-        if (refused) {
-          this._web.delete(id);
-          this._str_call("armless_http_fail", id, refused);
-          this._drain();
-          this._poke();
-          return;
-        }
-        this._websocket_open(id, w, target, protocols);
+        if (refused) this._web_fail(id, refused);
+        else this._websocket_open(id, w, target, protocols);
       });
     }
 
@@ -2169,11 +2151,7 @@
       try {
         socket = new o.WebSocket(target, protocols);
       } catch (err) {
-        this._web.delete(id);
-        this._str_call("armless_http_fail", id, `the browser could not open ${target}: ${err}`);
-        this._drain();
-        this._poke();
-        return;
+        return this._web_fail(id, `the browser could not open ${target}: ${err}`);
       }
       socket.binaryType = "arraybuffer";
       w.socket = socket;
@@ -2181,23 +2159,20 @@
       socket.onopen = () => {
         opened = true;
         this._str_call("armless_ws_accept", id, socket.protocol || "");
-        this._drain();
-        this._poke();
+        this._settle();
       };
       socket.onmessage = ({ data }) => {
         const text = typeof data === "string";
         const bytes = text ? utf8.encode(data) : new Uint8Array(data);
         this._with_bytes(bytes, (p, n) => this._call("armless_ws_send", id, text ? 1 : 0, p, n));
-        this._drain();
-        this._poke();
+        this._settle();
       };
       socket.onclose = ({ code }) => {
         if (this._web.get(id) !== w) return;
+        if (!opened) return this._web_fail(id, `the browser could not open ${target}`);
         this._web.delete(id);
-        if (opened) this._call("armless_ws_close", id, code || 1005);
-        else this._str_call("armless_http_fail", id, `the browser could not open ${target}`);
-        this._drain();
-        this._poke();
+        this._call("armless_ws_close", id, code || 1005);
+        this._settle();
       };
     }
 
@@ -2208,8 +2183,7 @@
         console.warn(`armless: refused a blob named ${JSON.stringify(name)}`);
         const n = utf8.encode(name);
         this._with_bytes(n, (p, len) => this._call("armless_blob_failed", p, len));
-        this._drain();
-        this._poke();
+        this._settle();
         return;
       }
       if (this._blobs_in_flight.has(name)) return;

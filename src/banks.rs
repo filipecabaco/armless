@@ -5,6 +5,8 @@
 //! them: loads, stores, copies to and from memory 0, fills and atomics, each on the bank its first
 //! argument names (1, 2, ...), at the offset its second names.
 
+use crate::jit::wasm::{leb_u as leb, name, section, I32, I64};
+
 /// Where the bank functions are in the function table: after the JIT's slots.
 pub const SLOT_BASE: u32 = crate::jit::SLOT_BASE + crate::jit::SLOTS;
 
@@ -17,32 +19,6 @@ pub const FILL_ZERO: u32 = 10; // (bank, off, len)
 pub const ATOMIC_LOAD: u32 = 11; // + log2(size): (bank, off) -> i64
 pub const CMPXCHG: u32 = 15; // + log2(size): (bank, off, expected, new) -> old
 pub const FUNCTIONS: u32 = 19;
-
-const I32: u8 = 0x7f;
-const I64: u8 = 0x7e;
-
-fn leb(out: &mut Vec<u8>, mut v: u64) {
-    loop {
-        let b = (v & 0x7f) as u8;
-        v >>= 7;
-        if v == 0 {
-            out.push(b);
-            return;
-        }
-        out.push(b | 0x80);
-    }
-}
-
-fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
-    out.push(id);
-    leb(out, body.len() as u64);
-    out.extend_from_slice(body);
-}
-
-fn name(out: &mut Vec<u8>, s: &str) {
-    leb(out, s.len() as u64);
-    out.extend_from_slice(s.as_bytes());
-}
 
 /// A memory access's immediate: alignment (log2), memory and offset 0.
 fn memarg(out: &mut Vec<u8>, align: u32, mem: u32) {

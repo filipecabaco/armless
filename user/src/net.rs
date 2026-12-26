@@ -440,7 +440,6 @@ impl Net {
         let _ = self.bind_inet(id, sa);
     }
 
-    /// Closes the socket: its peer sees it go, its name is free.
     /// A socket in a few words, for a host looking at what a program waits on: its type, its
     /// address and its peer's, what is buffered, and how it stands
     pub(crate) fn brief(&self, id: u32) -> String {
@@ -470,6 +469,7 @@ impl Net {
         )
     }
 
+    /// Closes the socket: its peer sees it go, its name is free.
     pub fn close(&mut self, id: u32) {
         let Some(s) = self.socks.remove(&id) else {
             return;
@@ -1329,16 +1329,6 @@ impl Process {
         let r = match nr {
             198 => self.sys_socket(a[0], a[1], a[2]),
             199 => self.sys_socketpair(a[0], a[1], a[2], a[3]),
-            200 => self.sys_bind(fd, a[1], a[2]),
-            201 => self.sys_listen(fd, a[1] as i32),
-            202 | 242 => self.sys_accept(fd, a[1], a[2], if nr == 242 { a[3] } else { 0 }),
-            203 => self.sys_connect(fd, a[1], a[2]),
-            204 | 205 => self.sys_name(fd, a[1], a[2], nr == 205),
-            206 => self.sys_sendto(fd, a),
-            207 => self.sys_recvfrom(fd, a),
-            208 => self.sys_setsockopt(fd, a),
-            209 => self.sys_getsockopt(fd, a),
-            210 => self.sys_shutdown(fd, a[1]),
             211 => self
                 .sendmsg_one(fd, a[1], a[2])
                 .map_or_else(|r| r, |n| Ret::Val(n as i64)),
@@ -1347,12 +1337,32 @@ impl Process {
                 .map_or_else(|r| r, |n| Ret::Val(n as i64)),
             243 => self.sys_mmsg(fd, a, true),
             269 => self.sys_mmsg(fd, a, false),
-            _ => e(ENOSYS),
+            _ => match self.sock_id(fd) {
+                Ok(id) => self.sock_syscall(nr, fd, id, a),
+                Err(r) => r,
+            },
         };
         if matches!(r, Ret::Val(_)) && !matches!(nr, 198 | 204 | 205 | 208 | 209) {
             self.poke();
         }
         r
+    }
+
+    /// The calls on one socket, `id`, that is descriptor `fd`
+    fn sock_syscall(&mut self, nr: u64, fd: i32, id: u32, a: [u64; 6]) -> Ret {
+        match nr {
+            200 => self.sys_bind(id, a[1], a[2]),
+            201 => self.sys_listen(id, a[1] as i32),
+            202 | 242 => self.sys_accept(fd, id, a[1], a[2], if nr == 242 { a[3] } else { 0 }),
+            203 => self.sys_connect(fd, id, a[1], a[2]),
+            204 | 205 => self.sys_name(id, a[1], a[2], nr == 205),
+            206 => self.sys_sendto(fd, id, a),
+            207 => self.sys_recvfrom(fd, id, a),
+            208 => self.sys_setsockopt(id, a),
+            209 => self.sys_getsockopt(id, a),
+            210 => self.sys_shutdown(id, a[1]),
+            _ => e(ENOSYS),
+        }
     }
 
     fn install_sock(&mut self, id: u32, flags: u64) -> i64 {
@@ -1438,11 +1448,7 @@ impl Process {
         Ret::Val(0)
     }
 
-    fn sys_bind(&mut self, fd: i32, addr: u64, len: u64) -> Ret {
-        let id = match self.sock_id(fd) {
-            Ok(i) => i,
-            Err(r) => return r,
-        };
+    fn sys_bind(&mut self, id: u32, addr: u64, len: u64) -> Ret {
         // A netlink socket's port is its process's pid, from the start
         if self.files.net.socks[&id].domain as u16 == AF_NETLINK {
             return Ret::Val(0);
@@ -1533,11 +1539,7 @@ impl Process {
         }
     }
 
-    fn sys_listen(&mut self, fd: i32, backlog: i32) -> Ret {
-        let id = match self.sock_id(fd) {
-            Ok(i) => i,
-            Err(r) => return r,
-        };
+    fn sys_listen(&mut self, id: u32, backlog: i32) -> Ret {
         let net = &mut self.files.net;
         let s = &net.socks[&id];
         if s.ty != SOCK_STREAM {
@@ -1574,11 +1576,7 @@ impl Process {
         Ret::Val(0)
     }
 
-    fn sys_accept(&mut self, fd: i32, addr: u64, len: u64, flags: u64) -> Ret {
-        let id = match self.sock_id(fd) {
-            Ok(i) => i,
-            Err(r) => return r,
-        };
+    fn sys_accept(&mut self, fd: i32, id: u32, addr: u64, len: u64, flags: u64) -> Ret {
         if flags & !((O_NONBLOCK | files::O_CLOEXEC) as u64) != 0 {
             return e(EINVAL);
         }
@@ -1629,11 +1627,7 @@ impl Process {
         Ret::Val(fd)
     }
 
-    fn sys_connect(&mut self, fd: i32, addr: u64, len: u64) -> Ret {
-        let id = match self.sock_id(fd) {
-            Ok(i) => i,
-            Err(r) => return r,
-        };
+    fn sys_connect(&mut self, fd: i32, id: u32, addr: u64, len: u64) -> Ret {
         // A netlink socket talks to the kernel whatever it connects to
         if self.files.net.socks[&id].domain as u16 == AF_NETLINK {
             return Ret::Val(0);
@@ -1670,9 +1664,6 @@ impl Process {
             return e(EAFNOSUPPORT);
         }
         if s.ty == SOCK_DGRAM {
-            if matches!(a, Addr::Unix(_)) && !self.files.net.socks[&id].name.is_empty() {
-                // fine: a bound datagram socket may connect too
-            }
             let s = self.files.net.socks.get_mut(&id).unwrap();
             (s.peer_name, s.connected) = (sa, true);
             return Ret::Val(0);
@@ -1769,11 +1760,7 @@ impl Process {
     }
 
     /// getsockname, getpeername
-    fn sys_name(&mut self, fd: i32, addr: u64, len: u64, peer: bool) -> Ret {
-        let id = match self.sock_id(fd) {
-            Ok(i) => i,
-            Err(r) => return r,
-        };
+    fn sys_name(&mut self, id: u32, addr: u64, len: u64, peer: bool) -> Ret {
         self.sock_refresh(id);
         let s = &self.files.net.socks[&id];
         let sa = if s.domain as u16 == AF_NETLINK {
@@ -1798,11 +1785,7 @@ impl Process {
         Ret::Val(if self.put_sockaddr(addr, len, &sa) { 0 } else { -EFAULT })
     }
 
-    fn sys_sendto(&mut self, fd: i32, a: [u64; 6]) -> Ret {
-        let id = match self.sock_id(fd) {
-            Ok(i) => i,
-            Err(r) => return r,
-        };
+    fn sys_sendto(&mut self, fd: i32, id: u32, a: [u64; 6]) -> Ret {
         let Some(data) = self.bytes_at(a[1], self.rw_count(a[2])) else {
             return e(EFAULT);
         };
@@ -1820,11 +1803,7 @@ impl Process {
         }
     }
 
-    fn sys_recvfrom(&mut self, fd: i32, a: [u64; 6]) -> Ret {
-        let id = match self.sock_id(fd) {
-            Ok(i) => i,
-            Err(r) => return r,
-        };
+    fn sys_recvfrom(&mut self, fd: i32, id: u32, a: [u64; 6]) -> Ret {
         let got = self.sock_recv(fd, id, self.rw_count(a[2]), a[3]);
         // recvfrom takes no control data: descriptors that came are closed, as Linux's
         self.drop_taken();
@@ -2041,11 +2020,7 @@ impl Process {
         Ret::Val(done as i64)
     }
 
-    fn sys_shutdown(&mut self, fd: i32, how: u64) -> Ret {
-        let id = match self.sock_id(fd) {
-            Ok(i) => i,
-            Err(r) => return r,
-        };
+    fn sys_shutdown(&mut self, id: u32, how: u64) -> Ret {
         if how > 2 {
             return e(EINVAL);
         }
@@ -2072,11 +2047,7 @@ impl Process {
         Ret::Val(0)
     }
 
-    fn sys_setsockopt(&mut self, fd: i32, a: [u64; 6]) -> Ret {
-        let id = match self.sock_id(fd) {
-            Ok(i) => i,
-            Err(r) => return r,
-        };
+    fn sys_setsockopt(&mut self, id: u32, a: [u64; 6]) -> Ret {
         let (level, name) = (a[1] as i32, a[2] as i32);
         if !matches!(level, 0 | 1 | 6 | 17 | 41 | 270) {
             return e(ENOPROTOOPT);
@@ -2104,11 +2075,7 @@ impl Process {
         Ret::Val(0)
     }
 
-    fn sys_getsockopt(&mut self, fd: i32, a: [u64; 6]) -> Ret {
-        let id = match self.sock_id(fd) {
-            Ok(i) => i,
-            Err(r) => return r,
-        };
+    fn sys_getsockopt(&mut self, id: u32, a: [u64; 6]) -> Ret {
         let (level, name) = (a[1] as i32, a[2] as i32);
         if !matches!(level, 0 | 1 | 6 | 17 | 41 | 270) {
             return e(ENOPROTOOPT);

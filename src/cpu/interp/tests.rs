@@ -695,7 +695,7 @@ fn paged_vs_execute_regs(tier: Tier, seed: u64, programs: usize, regs: bool) {
         let mut b = Cpu::new(4 << 20, Takes);
         a.sys.cpacr = 3 << 20;
         b.sys.cpacr = 3 << 20;
-        a.jit.regs = regs;
+        a.jit.options.regs = regs;
         match tier {
             Tier::Off => {},
             Tier::Stub => {

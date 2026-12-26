@@ -363,26 +363,17 @@ impl Mm {
     ) -> Option<Mm> {
         Some(Mm {
             root: f.alloc()?,
-            asid: 0,
-            gen: u64::MAX,
             stale: true,
-            flush: Vec::new(),
-            vmas: BTreeMap::new(),
             brk_start,
             brk: brk_start,
             mmap_floor,
             mmap_top,
             free: BTreeMap::from([(mmap_floor, mmap_top)]),
-            per_file: BTreeMap::new(),
-            cut_some: false,
-            refs: Vec::new(),
-            rss: Cell::new(0),
-            hwm: Cell::new(0),
-            peak_size: Cell::new(0),
+            ..Mm::husk()
         })
     }
 
-    /// An address space with nothing in it, for a process that has ended
+    /// An address space with nothing in it (no root table either), for a process that has ended
     pub(crate) fn husk() -> Mm {
         Mm {
             root: 0,
@@ -964,10 +955,7 @@ impl Mm {
     pub(crate) fn fork(&mut self, f: &mut Frames) -> Option<Mm> {
         let mut child = Mm {
             root: f.alloc()?,
-            asid: 0,
-            gen: u64::MAX,
             stale: true,
-            flush: Vec::new(),
             vmas: self.vmas.clone(),
             brk_start: self.brk_start,
             brk: self.brk,
@@ -977,9 +965,7 @@ impl Mm {
             per_file: self.per_file.clone(),
             cut_some: self.cut_some,
             refs: self.per_file.keys().map(|&i| (i, true)).collect(),
-            rss: Cell::new(0),
-            hwm: Cell::new(0),
-            peak_size: Cell::new(0),
+            ..Mm::husk()
         };
         // What is shared has all its pages first, for both sides to see the same ones (a PROT_NONE
         // one, a reservation, has none to share and costs nothing; a shared file's untouched pages
@@ -1106,22 +1092,12 @@ impl Mm {
         let (root, brk_start, brk, mmap_floor, mmap_top) = (r.u()?, r.u()?, r.u()?, r.u()?, r.u()?);
         let mut m = Mm {
             root,
-            asid: 0,
-            gen: u64::MAX,
             stale: true,
-            flush: Vec::new(),
-            vmas: BTreeMap::new(),
             brk_start,
             brk,
             mmap_floor,
             mmap_top,
-            free: BTreeMap::new(),
-            per_file: BTreeMap::new(),
-            cut_some: false,
-            refs: Vec::new(),
-            rss: Cell::new(0),
-            hwm: Cell::new(0),
-            peak_size: Cell::new(0),
+            ..Mm::husk()
         };
         if root >= ram_size
             || !root.is_multiple_of(PAGE)
@@ -2380,16 +2356,11 @@ impl Image<'_> {
         let (Image::File(ino, _), Some(board)) = (self, board) else {
             return Err(truncated());
         };
-        match board.with_fs(|fs| got(fs.read(*ino, off, len))) {
-            Some(Got::Ok(d)) if d.len() == len => Ok(std::borrow::Cow::Owned(d)),
-            Some(Got::Ok(_)) => Err(truncated()),
-            Some(Got::Need(blobs)) => {
-                board.want_blobs(&blobs);
-                Err(ExecError::Need(blobs))
-            },
-            Some(Got::Err(e)) => Err(ExecError::Fail(format!("reading it: errno {}", -e))),
-            None => Err(ExecError::Fail("the machine has no filesystem".into())),
+        let data = crate::exec_read(board, |fs| fs.read(*ino, off, len))?;
+        if data.len() != len {
+            return Err(truncated());
         }
+        Ok(std::borrow::Cow::Owned(data))
     }
 
     /// The executable `ino` of the machine's filesystem: its first bytes (its pages are had as
@@ -2398,15 +2369,8 @@ impl Image<'_> {
         if eager() {
             return crate::read_all(board, ino).map(|b| Image::Bytes(b.into()));
         }
-        match board.with_fs(|fs| got(fs.read(ino, 0, HEAD))) {
-            Some(Got::Ok(h)) => Ok(Image::File(ino, h)),
-            Some(Got::Need(blobs)) => {
-                board.want_blobs(&blobs);
-                Err(ExecError::Need(blobs))
-            },
-            Some(Got::Err(e)) => Err(ExecError::Fail(format!("reading it: errno {}", -e))),
-            None => Err(ExecError::Fail("the machine has no filesystem".into())),
-        }
+        let head = crate::exec_read(board, |fs| fs.read(ino, 0, HEAD))?;
+        Ok(Image::File(ino, head))
     }
 }
 
@@ -2447,17 +2411,11 @@ impl Process {
                     .to_vec(),
                 &Image::File(_, _) if s.filesz == 0 => Vec::new(),
                 &Image::File(ino, _) => {
-                    match self.fs(|fs| got(fs.read(ino, s.off, s.filesz as usize))) {
-                        Some(Got::Ok(d)) => d,
-                        Some(Got::Need(blobs)) => {
-                            self.want_blobs(&blobs);
-                            return Err(ExecError::Need(blobs));
-                        },
-                        Some(Got::Err(e)) => {
-                            return Err(ExecError::Fail(format!("reading it: errno {}", -e)))
-                        },
-                        None => return Err(ExecError::Fail("no filesystem".into())),
-                    }
+                    let board = self
+                        .board
+                        .as_ref()
+                        .ok_or_else(|| ExecError::Fail("the machine has no filesystem".into()))?;
+                    crate::exec_read(board, |fs| fs.read(ino, s.off, s.filesz as usize))?
                 },
             };
             if !data.is_empty() && !self.write_any(s.at, &data) {

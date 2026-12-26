@@ -17,7 +17,10 @@
 #
 # See docs/profiling.md.
 
+Code.require_file("report.exs", __DIR__)
+
 defmodule Bench do
+  import Report, only: [table: 2, runs?: 1]
   @root Path.expand("..", __DIR__)
   @phases ~w(int mem tlb call fp64 fp32 u-orr u-ext u-cmeq0 u-fadd-s u-fadd-d u-fmla-2d u-ttbr u-isb total)
   # armless-run's environment for each native mode; "wasm" is armless.js in node
@@ -89,12 +92,6 @@ defmodule Bench do
   defp tool(names) do
     shipped = Enum.map(names, &Path.join(rustc_bin(), &1))
     Enum.find(names ++ shipped, &runs?/1) || die("none of #{inspect(names)} found")
-  end
-
-  defp runs?(cmd) do
-    match?({_, 0}, System.cmd(cmd, ["--version"], stderr_to_stdout: true))
-  rescue
-    _ -> false
   end
 
   defp rustc_bin do
@@ -210,15 +207,8 @@ defmodule Bench do
 
     case base && base["phases"][p]["median"] do
       nil -> if base, do: cells ++ ["-"], else: cells
-      b -> cells ++ [delta(m, b, spread)]
+      b -> cells ++ [Report.delta(m, b, spread, 2.0)]
     end
-  end
-
-  # A change smaller than the spread of the runs is noise, and marked as such
-  defp delta(now, base, spread) do
-    pct = 100 * (now - base) / max(base, 1)
-    mark = if abs(pct) <= max(spread, 2.0), do: " ~", else: if(pct < 0, do: " faster", else: " slower")
-    "#{if pct >= 0, do: "+", else: ""}#{Float.round(pct, 1)}%#{mark}"
   end
 
   defp ms(us), do: :erlang.float_to_binary(us / 1000, decimals: 1)
@@ -258,7 +248,9 @@ defmodule Bench do
         IO.puts("\nnothing compiled was handed to the interpreter")
 
       top ->
-        names = disassemble(Enum.map(top, fn [insn, _] -> insn end))
+        insns = Enum.map(top, fn [insn, _] -> insn end)
+        objdumps = [Path.join(rustc_bin(), "llvm-objdump"), "llvm-objdump", "objdump"]
+        names = Report.disassemble(insns, objdumps) || Enum.map(insns, fn _ -> "?" end)
         total = hd(stats["cpus"])["helper_insns"]
         IO.puts("\nhanded to the interpreter by compiled code (native), most first:")
 
@@ -273,38 +265,6 @@ defmodule Bench do
           end)
 
         table(["count", "share", "encoding", "instruction"], rows)
-    end
-  end
-
-  # Names for encodings: assembled as .inst and disassembled; "?" if the tools are missing
-  defp disassemble(insns) do
-    dir = Path.join(System.tmp_dir!(), "armless-bench-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(dir)
-
-    try do
-      disassemble(insns, dir)
-    after
-      File.rm_rf(dir)
-    end
-  end
-
-  defp disassemble(insns, dir) do
-    src = Path.join(dir, "i.S")
-    obj = Path.join(dir, "i.o")
-    File.write!(src, Enum.map_join(insns, "", &"  .inst #{&1}\n"))
-    unknown = Enum.map(insns, fn _ -> "?" end)
-    objdump = Enum.find([Path.join(rustc_bin(), "llvm-objdump"), "llvm-objdump", "objdump"], &runs?/1)
-
-    with {_, 0} <- System.cmd("clang", ["--target=aarch64-none-elf", "-c", src, "-o", obj], stderr_to_stdout: true),
-         true <- objdump != nil,
-         {text, 0} <- System.cmd(objdump, ["-d", "--no-show-raw-insn", obj], stderr_to_stdout: true) do
-      lines =
-        Regex.scan(~r/^\s+[0-9a-f]+:\s+(.+)$/m, text, capture: :all_but_first)
-        |> Enum.map(&(&1 |> hd() |> String.trim()))
-
-      if length(lines) == length(insns), do: lines, else: unknown
-    else
-      _ -> unknown
     end
   end
 
@@ -327,27 +287,6 @@ defmodule Bench do
   end
 
   # ---------------------------------------------------------------- helpers
-
-  defp table(header, rows) do
-    widths =
-      Enum.reduce([header | rows], List.duplicate(0, length(header)), fn row, w ->
-        Enum.zip_with(row, w, &max(String.length(&1), &2))
-      end)
-
-    line = fn row ->
-      row
-      |> Enum.zip(widths)
-      |> Enum.with_index()
-      |> Enum.map_join("  ", fn {{cell, w}, i} ->
-        if i == 0 or i == length(row) - 1, do: String.pad_trailing(cell, w), else: String.pad_leading(cell, w)
-      end)
-      |> String.trim_trailing()
-    end
-
-    IO.puts(line.(header))
-    IO.puts(Enum.map_join(widths, "  ", &String.duplicate("-", &1)))
-    Enum.each(rows, &IO.puts(line.(&1)))
-  end
 
   defp cmd!(cmd, args, opts) do
     {_, status} = System.cmd(cmd, args, Keyword.merge([into: IO.stream(:stderr, :line), stderr_to_stdout: true], opts))

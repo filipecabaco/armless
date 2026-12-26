@@ -708,8 +708,8 @@ impl Process {
         let uc = SIGINFO_SIZE;
         let mc = uc + UC_MCONTEXT;
         let mut ctx = Ctx::save(cpu);
-        for r in 0..31 {
-            ctx.x[r] = get(mc + MC_REGS + 8 * r as u64);
+        for (r, x) in ctx.x.iter_mut().enumerate() {
+            *x = get(mc + MC_REGS + 8 * r as u64);
         }
         ctx.sp = get(mc + MC_SP);
         ctx.pc = get(mc + MC_PC);
@@ -910,10 +910,7 @@ impl Process {
         }
         t.mask = m & !UNBLOCKABLE;
         self.sig_dirty = true;
-        Ret::Retry {
-            deadline: None,
-            on_timeout: 0,
-        }
+        Ret::wait()
     }
 
     /// rt_sigtimedwait(set, info, timeout, sigsetsize): takes one of `set` that is pending
@@ -1107,14 +1104,7 @@ impl Process {
             self.poke();
             return Ok(out);
         }
-        Err(if nonblock {
-            Ret::Val(-EAGAIN)
-        } else {
-            Ret::Retry {
-                deadline: None,
-                on_timeout: 0,
-            }
-        })
+        Err(Ret::wait_unless(nonblock))
     }
 }
 

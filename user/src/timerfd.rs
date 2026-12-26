@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use crate::errno::{EAGAIN, EBADF, EFAULT, EINVAL};
+use crate::errno::{EBADF, EFAULT, EINVAL};
 use crate::files::{Desc, Kind};
 use crate::host::Instant;
 use crate::ser::{R, W};
@@ -150,12 +150,8 @@ impl Process {
             return Err(Ret::Val(-EBADF));
         };
         if t.ticks == 0 {
-            return Err(if nonblock {
-                Ret::Val(-EAGAIN)
-            } else {
-                // Woken when it fires (timerfds_due), or when it is set again
-                Ret::Retry { deadline: None, on_timeout: 0 }
-            });
+            // Woken when it fires (timerfds_due), or when it is set again
+            return Err(Ret::wait_unless(nonblock));
         }
         let n = std::mem::take(&mut t.ticks);
         self.set_timerfd(fd, t);

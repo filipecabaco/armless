@@ -347,7 +347,7 @@ impl Transport {
     }
 
     /// Returns true if the device was reset (status written as 0).
-    pub fn common_write(&mut self, io: &Io, off: u64, _size: u32, v: u32) -> bool {
+    pub fn common_write(&mut self, io: &Io, off: u64, v: u32) -> bool {
         let lo = |old: u64, v: u32| (old & !0xffff_ffff) | v as u64;
         let hi = |old: u64, v: u32| (old & 0xffff_ffff) | (v as u64) << 32;
         match off {
@@ -378,34 +378,14 @@ impl Transport {
                     q.ready = v & 1 != 0;
                 }
             },
-            0x20 => {
+            0x20 | 0x24 | 0x28 | 0x2c | 0x30 | 0x34 => {
                 if let Some(q) = self.selected() {
-                    q.desc = lo(q.desc, v)
-                }
-            },
-            0x24 => {
-                if let Some(q) = self.selected() {
-                    q.desc = hi(q.desc, v)
-                }
-            },
-            0x28 => {
-                if let Some(q) = self.selected() {
-                    q.avail = lo(q.avail, v)
-                }
-            },
-            0x2c => {
-                if let Some(q) = self.selected() {
-                    q.avail = hi(q.avail, v)
-                }
-            },
-            0x30 => {
-                if let Some(q) = self.selected() {
-                    q.used = lo(q.used, v)
-                }
-            },
-            0x34 => {
-                if let Some(q) = self.selected() {
-                    q.used = hi(q.used, v)
+                    let addr = match off & !4 {
+                        0x20 => &mut q.desc,
+                        0x28 => &mut q.avail,
+                        _ => &mut q.used,
+                    };
+                    *addr = if off & 4 == 0 { lo(*addr, v) } else { hi(*addr, v) };
                 }
             },
             _ => {},

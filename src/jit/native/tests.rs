@@ -758,7 +758,7 @@ fn fuzz_regs(
     let mut rng = Rng(seed);
     let mut interp = Cpu::new(RAM, NoDevices);
     let mut jit = Cpu::new(RAM, NoDevices);
-    jit.jit.regs = regs;
+    jit.jit.options.regs = regs;
     if !jit.enable_native_jit() {
         return; // no Cranelift backend for this host
     }

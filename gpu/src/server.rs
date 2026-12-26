@@ -672,30 +672,22 @@ impl<'a> Session<'a> {
                     groups.push((d.u32()?, d.u32()?));
                 }
                 let (x, y, z) = (d.u32()?, d.u32()?, d.u32()?);
-                let mut enc = self
+                let enc = self
                     .encoder
-                    .take()
-                    .unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
-                {
-                    let Some(Object::Pipeline(p)) = self.objects.get(&pipeline) else {
-                        self.encoder = Some(enc);
-                        return Err(bad("no such pipeline"));
+                    .get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));
+                let Some(Object::Pipeline(p)) = self.objects.get(&pipeline) else {
+                    return Err(bad("no such pipeline"));
+                };
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(p);
+                for &(g, bg) in &groups {
+                    let Some(Object::BindGroup(b)) = self.objects.get(&bg) else {
+                        return Err(bad("no such bind group"));
                     };
-                    let mut pass = enc.begin_compute_pass(&Default::default());
-                    pass.set_pipeline(p);
-                    for &(g, bg) in &groups {
-                        match self.objects.get(&bg) {
-                            Some(Object::BindGroup(b)) => pass.set_bind_group(g, b, &[]),
-                            _ => {
-                                drop(pass);
-                                self.encoder = Some(enc);
-                                return Err(bad("no such bind group"));
-                            },
-                        }
-                    }
-                    pass.dispatch_workgroups(x, y, z);
+                    pass.set_bind_group(g, b, &[]);
                 }
-                self.encoder = Some(enc);
+                pass.dispatch_workgroups(x, y, z);
+                drop(pass);
                 self.recorded += 1;
                 if self.recorded >= SUBMIT_EVERY {
                     self.submit_batch();

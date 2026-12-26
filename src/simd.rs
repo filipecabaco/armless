@@ -19,6 +19,20 @@ pub fn set_elem(v: &mut u128, i: u32, esize: u32, x: u64) {
     *v = (*v & !m) | (((x & ones(esize)) as u128) << (i * esize));
 }
 
+/// `$e` with `$F` as the type of the operands: f64 if `$double`, else f32.
+macro_rules! by_type {
+    ($double:expr, $F:ident => $e:expr) => {
+        if $double {
+            type $F = f64;
+            $e
+        } else {
+            type $F = f32;
+            $e
+        }
+    };
+}
+pub(crate) use by_type;
+
 impl<H: Host> Cpu<H> {
     /// Whether CPACR_EL1.FPEN lets this exception level use SIMD&FP.
     #[inline(always)]
@@ -104,13 +118,7 @@ impl<H: Host> Cpu<H> {
             return Err(Event::undefined());
         }
         let (a, b) = (self.v(rn) as u64, self.v(rm) as u64);
-        let r = self.fpst_run(|st| {
-            if ty == 32 {
-                fp_bin::<f32>(st, op, a, b)
-            } else {
-                fp_bin::<f64>(st, op, a, b)
-            }
-        });
+        let r = self.fpst_run(|st| by_type!(ty == 64, F => fp_bin::<F>(st, op, a, b)));
         self.vreg[rd as usize] = r as u128;
         Ok(())
     }
@@ -127,37 +135,19 @@ impl<H: Host> Cpu<H> {
                 return Err(Event::undefined());
             }
             let ahp = self.sys.fpcr & (1 << 26) != 0;
-            let r = self.fpst_run(|st| {
-                let v: f64 = match ty {
-                    0 => fp::f32_to_f64(st, f32::from_bits(a as u32)),
-                    1 => f64::from_bits(a),
-                    _ => fp::f16_to_f64(st, a as u16, ahp),
-                };
-                match to {
-                    0 => {
-                        if ty == 1 {
-                            fp::f64_to_f32(st, v).to_bits() as u64
-                        } else {
-                            // half -> single is exact
-                            fp::f64_to_f32(st, v).to_bits() as u64
-                        }
-                    },
-                    1 => {
-                        if ty == 0 {
-                            fp::f32_to_f64(st, f32::from_bits(a as u32)).to_bits()
-                        } else {
-                            v.to_bits()
-                        }
-                    },
-                    _ => {
-                        if ty == 0 {
-                            fp::f32_to_f16(st, f32::from_bits(a as u32), ahp) as u64
-                        } else {
-                            // double -> half rounds once from the double value
-                            fp::f64_to_f16(st, v, ahp) as u64
-                        }
-                    },
-                }
+            let (single, double) = (f32::from_bits(a as u32), f64::from_bits(a));
+            let r = self.fpst_run(|st| match (ty, to) {
+                (0, 1) => fp::f32_to_f64(st, single).to_bits(),
+                (0, _) => fp::f32_to_f16(st, single, ahp) as u64,
+                (1, 0) => fp::f64_to_f32(st, double).to_bits() as u64,
+                // Rounds once, from the double value
+                (1, _) => fp::f64_to_f16(st, double, ahp) as u64,
+                (_, 1) => fp::f16_to_f64(st, a as u16, ahp).to_bits(),
+                _ => {
+                    // By way of f64, exact
+                    let v = fp::f16_to_f64(st, a as u16, ahp);
+                    fp::f64_to_f32(st, v).to_bits() as u64
+                },
             });
             self.vreg[rd as usize] = r as u128;
             return Ok(());
@@ -165,16 +155,11 @@ impl<H: Host> Cpu<H> {
         if ty > 1 {
             return Err(Event::undefined());
         }
-        let r = self.fpst_run(|st| -> Option<u64> {
-            Some(if ty == 0 { fp_un::<f32>(st, op, a)? } else { fp_un::<f64>(st, op, a)? })
-        });
-        match r {
-            Some(v) => {
-                self.vreg[rd as usize] = v as u128;
-                Ok(())
-            },
-            None => Err(Event::undefined()),
-        }
+        let r = self
+            .fpst_run(|st| by_type!(ty == 1, F => fp_un::<F>(st, op, a)))
+            .ok_or_else(Event::undefined)?;
+        self.vreg[rd as usize] = r as u128;
+        Ok(())
     }
 
     fn fp_compare(&mut self, insn: u32) -> Res<()> {
@@ -187,15 +172,16 @@ impl<H: Host> Cpu<H> {
         let (rn, rm) = (field(insn, 5, 5), field(insn, 16, 5));
         let a = self.v(rn) as u64;
         let b = if zero { 0 } else { self.v(rm) as u64 };
+        self.fp_compare_flags(ty, a, b, signal);
+        Ok(())
+    }
+
+    /// The flags of a comparison of two numbers of `ty` bits.
+    fn fp_compare_flags(&mut self, ty: u32, a: u64, b: u64, signal: bool) {
         let nzcv = self.fpst_run(|st| {
-            if ty == 32 {
-                fp::compare(st, f32::from_bits64(a), f32::from_bits64(b), signal)
-            } else {
-                fp::compare(st, f64::from_bits64(a), f64::from_bits64(b), signal)
-            }
+            by_type!(ty == 64, F => fp::compare(st, F::from_bits64(a), F::from_bits64(b), signal))
         });
         self.set_nzcv(nzcv << 28);
-        Ok(())
     }
 
     fn fp_ccmp(&mut self, insn: u32) -> Res<()> {
@@ -204,15 +190,7 @@ impl<H: Host> Cpu<H> {
         let cond = field(insn, 12, 4);
         let signal = bit(insn, 4);
         if self.cond_holds(cond) {
-            let (a, b) = (self.v(rn) as u64, self.v(rm) as u64);
-            let nzcv = self.fpst_run(|st| {
-                if ty == 32 {
-                    fp::compare(st, f32::from_bits64(a), f32::from_bits64(b), signal)
-                } else {
-                    fp::compare(st, f64::from_bits64(a), f64::from_bits64(b), signal)
-                }
-            });
-            self.set_nzcv(nzcv << 28);
+            self.fp_compare_flags(ty, self.v(rn) as u64, self.v(rm) as u64, signal);
         } else {
             self.set_nzcv(((insn & 0xf) as u64) << 28);
         }
@@ -254,23 +232,9 @@ impl<H: Host> Cpu<H> {
         let n = if o0 != o1 { n ^ sign } else { n };
         let a = if o1 { a ^ sign } else { a };
         let r = self.fpst_run(|st| {
-            if ty == 32 {
-                fp::muladd(
-                    st,
-                    f32::from_bits64(a),
-                    f32::from_bits64(n),
-                    f32::from_bits64(m),
-                )
-                .bits()
-            } else {
-                fp::muladd(
-                    st,
-                    f64::from_bits64(a),
-                    f64::from_bits64(n),
-                    f64::from_bits64(m),
-                )
-                .bits()
-            }
+            by_type!(ty == 64, F => {
+                fp::muladd(st, F::from_bits64(a), F::from_bits64(n), F::from_bits64(m)).bits()
+            })
         });
         self.vreg[rd as usize] = r as u128;
         Ok(())
@@ -314,7 +278,6 @@ impl<H: Host> Cpu<H> {
                 if ty > 1 {
                     return Err(Event::undefined());
                 }
-                let fbits = if ty == 0 { 32 } else { 64 };
                 let (mode, unsigned, to_int) = match (opcode, rmode) {
                     (0, r) => (Round::from_rmode(r as u64), false, true),
                     (1, r) => (Round::from_rmode(r as u64), true, true),
@@ -327,11 +290,9 @@ impl<H: Host> Cpu<H> {
                 if to_int {
                     let a = self.v(rn) as u64;
                     let r = self.fpst_run(|st| {
-                        if fbits == 32 {
-                            fp::to_int(st, f32::from_bits64(a), ibits, unsigned, 0, mode)
-                        } else {
-                            fp::to_int(st, f64::from_bits64(a), ibits, unsigned, 0, mode)
-                        }
+                        by_type!(ty == 1, F => {
+                            fp::to_int(st, F::from_bits64(a), ibits, unsigned, 0, mode)
+                        })
                     });
                     self.wr(rd, r);
                 } else {
@@ -340,11 +301,7 @@ impl<H: Host> Cpu<H> {
                         x = x as u32 as i32 as i64 as u64;
                     }
                     let r = self.fpst_run(|st| {
-                        if fbits == 32 {
-                            fp::from_int::<f32>(st, x, !unsigned, 0).bits()
-                        } else {
-                            fp::from_int::<f64>(st, x, !unsigned, 0).bits()
-                        }
+                        by_type!(ty == 1, F => fp::from_int::<F>(st, x, !unsigned, 0).bits())
                     });
                     self.vreg[rd as usize] = r as u128;
                 }
@@ -370,11 +327,9 @@ impl<H: Host> Cpu<H> {
                 let unsigned = opcode == 1;
                 let a = self.v(rn) as u64;
                 let r = self.fpst_run(|st| {
-                    if ty == 0 {
-                        fp::to_int(st, f32::from_bits64(a), ibits, unsigned, fbits, Round::Zero)
-                    } else {
-                        fp::to_int(st, f64::from_bits64(a), ibits, unsigned, fbits, Round::Zero)
-                    }
+                    by_type!(ty == 1, F => {
+                        fp::to_int(st, F::from_bits64(a), ibits, unsigned, fbits, Round::Zero)
+                    })
                 });
                 self.wr(rd, r);
             },
@@ -385,11 +340,7 @@ impl<H: Host> Cpu<H> {
                     x = x as u32 as i32 as i64 as u64;
                 }
                 let r = self.fpst_run(|st| {
-                    if ty == 0 {
-                        fp::from_int::<f32>(st, x, !unsigned, fbits).bits()
-                    } else {
-                        fp::from_int::<f64>(st, x, !unsigned, fbits).bits()
-                    }
+                    by_type!(ty == 1, F => fp::from_int::<F>(st, x, !unsigned, fbits).bits())
                 });
                 self.vreg[rd as usize] = r as u128;
             },

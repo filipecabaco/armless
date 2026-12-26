@@ -1,7 +1,7 @@
 //! Changing files: directories and links made and removed, renames, sizes, modes, owners, and
 //! what statfs and umask say.
 
-use armless::dev::fs::{Ino, S_IFDIR, S_IFMT};
+use armless::dev::fs::{Fs, Ino, Res, S_IFDIR, S_IFMT};
 
 use crate::errno::{
     EBADF, EEXIST, EFAULT, EFBIG, EINVAL, EIO, ENODEV, ENOENT, EOPNOTSUPP, EPERM, ESPIPE,
@@ -9,67 +9,56 @@ use crate::errno::{
 use crate::files::{self, Kind, O_ACCMODE};
 use crate::{Process, Ret};
 
-use super::{AT_FDCWD, AT_REMOVEDIR};
+use super::{AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW};
 
 impl Process {
+    /// `f` with the directory `path` (from `dirfd`) is in and its last name: a call that makes or
+    /// removes it
+    fn in_parent<T>(
+        &self,
+        dirfd: i32,
+        path: &[u8],
+        f: impl FnOnce(&mut Fs, Ino, &[u8]) -> Res<T>,
+    ) -> Ret {
+        let start = match self.start_dir(dirfd) {
+            Ok(s) => s,
+            Err(e) => return Ret::Val(e),
+        };
+        Ret::Val(
+            self.fs(|fs| {
+                let (dir, name) = files::resolve_parent(fs, start, path)?;
+                f(fs, dir, &name).map(|_| 0).map_err(errno)
+            })
+            .unwrap_or(Err(-ENOENT))
+            .unwrap_or_else(|e| e),
+        )
+    }
+
     /// mkdirat
     pub(super) fn sys_mkdirat(&mut self, a: &[u64; 6]) -> Ret {
-        let v = Ret::Val;
         let (path, mode, now, umask) =
             (self.cstr(a[1]), a[2] as u32, self.now_secs(), self.p.umask);
         let (uid, gid) = (self.p.creds.euid(), self.p.creds.egid());
-        let start = match self.start_dir(a[0] as i32) {
-            Ok(s) => s,
-            Err(e) => return v(e),
-        };
-        v(self
-            .fs(|fs| {
-                let (dir, name) = files::resolve_parent(fs, start, &path)?;
-                fs.create(dir, &name, S_IFDIR | (mode & !umask & 0o7777), uid, gid, now)
-                    .map(|_| 0)
-                    .map_err(errno)
-            })
-            .unwrap_or(Err(-ENOENT))
-            .unwrap_or_else(|e| e))
+        self.in_parent(a[0] as i32, &path, |fs, dir, name| {
+            fs.create(dir, name, S_IFDIR | (mode & !umask & 0o7777), uid, gid, now)
+        })
     }
 
     /// unlinkat
     pub(super) fn sys_unlinkat(&mut self, a: &[u64; 6]) -> Ret {
-        let v = Ret::Val;
         let (path, now) = (self.cstr(a[1]), self.now_secs());
-        let start = match self.start_dir(a[0] as i32) {
-            Ok(s) => s,
-            Err(e) => return v(e),
-        };
-        v(self
-            .fs(|fs| {
-                let (dir, name) = files::resolve_parent(fs, start, &path)?;
-                fs.unlink(dir, &name, a[2] & AT_REMOVEDIR != 0, now)
-                    .map(|_| 0)
-                    .map_err(errno)
-            })
-            .unwrap_or(Err(-ENOENT))
-            .unwrap_or_else(|e| e))
+        self.in_parent(a[0] as i32, &path, |fs, dir, name| {
+            fs.unlink(dir, name, a[2] & AT_REMOVEDIR != 0, now)
+        })
     }
 
     /// symlinkat(target, dirfd, path)
     pub(super) fn sys_symlinkat(&mut self, a: &[u64; 6]) -> Ret {
-        let v = Ret::Val;
         let (target, path, now) = (self.cstr(a[0]), self.cstr(a[2]), self.now_secs());
         let (uid, gid) = (self.p.creds.euid(), self.p.creds.egid());
-        let start = match self.start_dir(a[1] as i32) {
-            Ok(s) => s,
-            Err(e) => return v(e),
-        };
-        v(self
-            .fs(|fs| {
-                let (dir, name) = files::resolve_parent(fs, start, &path)?;
-                fs.symlink(dir, &name, &target, uid, gid, now)
-                    .map(|_| 0)
-                    .map_err(errno)
-            })
-            .unwrap_or(Err(-ENOENT))
-            .unwrap_or_else(|e| e))
+        self.in_parent(a[1] as i32, &path, |fs, dir, name| {
+            fs.symlink(dir, name, &target, uid, gid, now)
+        })
     }
 
     /// linkat(olddirfd, old, newdirfd, new, flags)
@@ -210,8 +199,6 @@ impl Process {
     /// when it is told so.
     pub(super) fn sys_utimensat(&mut self, a: &[u64; 6]) -> Ret {
         let v = Ret::Val;
-        const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
-        const AT_EMPTY_PATH: u64 = 0x1000;
         const UTIME_NOW: u64 = (1 << 30) - 1;
         const UTIME_OMIT: u64 = (1 << 30) - 2;
         let (dirfd, path, flags) = (a[0] as i32, a[1], a[3]);
@@ -274,14 +261,11 @@ impl Process {
     pub(super) fn sys_fchown(&mut self, nr: u64, a: &[u64; 6]) -> Ret {
         let v = Ret::Val;
         let fd0 = a[0] as i32;
-        const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
-        const AT_EMPTY_PATH: u64 = 0x1000;
         let (ino, uid, gid) = if nr == 55
             || a[4] & AT_EMPTY_PATH != 0 && self.cstr(a[1]).is_empty()
         {
-            let fd = if nr == 55 { fd0 } else { a[0] as i32 };
             let (uid, gid) = if nr == 55 { (a[1], a[2]) } else { (a[2], a[3]) };
-            match self.files.get(fd).map(|d| &d.kind) {
+            match self.files.get(fd0).map(|d| &d.kind) {
                 Some(Kind::File { ino, .. } | Kind::Dir { ino, .. }) => (Ok(*ino), uid, gid),
                 Some(_) => (Err(-EINVAL), 0, 0),
                 None => (Err(-EBADF), 0, 0),

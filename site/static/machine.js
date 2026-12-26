@@ -382,5 +382,5 @@
       `<path class="live" d="${line}"/>`;
   }
 
-  window.ArmlessMachine = { mount, plain };
+  window.ArmlessMachine = { mount, plain, at };
 })();

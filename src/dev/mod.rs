@@ -389,10 +389,10 @@ impl Devices {
         }
         if (board::PCI_MMIO_BASE..board::PCI_MMIO_BASE + board::PCI_MMIO_SIZE).contains(&addr) {
             if size == 8 {
-                self.pci.bar_write(io, addr, 4, value as u32);
-                self.pci.bar_write(io, addr + 4, 4, (value >> 32) as u32);
+                self.pci.bar_write(io, addr, value as u32);
+                self.pci.bar_write(io, addr + 4, (value >> 32) as u32);
             } else {
-                self.pci.bar_write(io, addr, size, value as u32);
+                self.pci.bar_write(io, addr, value as u32);
             }
             return true;
         }
@@ -420,28 +420,26 @@ impl Devices {
         }
     }
 
+    fn p9_ref(&self) -> Option<&p9::P9> {
+        match self.pci.slot(SLOT_FS) {
+            Some((_, virtio::Device::P9(p))) => Some(p),
+            _ => None,
+        }
+    }
+
     /// An upper bound of what the 9p filesystem adds to `save` into `w` (the rest is small)
     pub fn save_size_hint(&self, w: &W) -> usize {
-        match self.pci.slot(SLOT_FS) {
-            Some((_, virtio::Device::P9(p))) => p.fs.save_size_hint(w),
-            _ => 0,
-        }
+        self.p9_ref().map_or(0, |p| p.fs.save_size_hint(w))
     }
 
     /// What the 9p filesystem holds in host memory (none: there is no file system).
     pub fn fs_stats(&self) -> fs::Stats {
-        match self.pci.slot(SLOT_FS) {
-            Some((_, virtio::Device::P9(p))) => p.fs.stats(),
-            _ => fs::Stats::default(),
-        }
+        self.p9_ref().map(|p| p.fs.stats()).unwrap_or_default()
     }
 
     /// What `save` left out of a writer that leaves contents out (ser::Later): from the 9p filesystem
     pub fn saved_contents(&self, ino: u64, chunk: Option<usize>) -> Option<&[u8]> {
-        match self.pci.slot(SLOT_FS) {
-            Some((_, virtio::Device::P9(p))) => p.fs.saved_contents(ino, chunk),
-            _ => None,
-        }
+        self.p9_ref()?.fs.saved_contents(ino, chunk)
     }
 
     pub fn save(&self, w: &mut W) {
@@ -449,7 +447,7 @@ impl Devices {
         self.pci.save(w);
         // Additions to the format go last, each tagged, so older snapshots (which end here)
         // still load
-        if let Some((_, virtio::Device::P9(p))) = self.pci.slot(SLOT_FS) {
+        if let Some(p) = self.p9_ref() {
             w.u32(EXT_P9_OWNERS);
             p.save_owners(w);
         }

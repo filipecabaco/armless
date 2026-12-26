@@ -353,9 +353,8 @@
     async open() {
       const a = await this.adapter;
       if (!a) throw new Error("no WebGPU adapter");
-      const want = LIMITS;
       const requiredLimits = {};
-      for (const k of want) if (a.limits[k] !== undefined) requiredLimits[k] = a.limits[k];
+      for (const k of LIMITS) if (a.limits[k] !== undefined) requiredLimits[k] = a.limits[k];
       const requiredFeatures = ["shader-f16", "subgroups"].filter((f) => a.features.has(f));
       const device = await a.requestDevice({ requiredLimits, requiredFeatures, label: "armless guest" });
       // Closed while it opened: nothing would ever destroy it

@@ -237,13 +237,7 @@ impl Process {
         };
         let mm = std::mem::replace(&mut self.p.mm, crate::mm::SharedMm::new(Mm::husk()));
         if crate::mm::SharedMm::strong_count(&mm) == 1 {
-            let refs = {
-                let mut m = mm.borrow_mut();
-                m.destroy(&mut self.frames.borrow_mut());
-                m.take_refs()
-            };
-            self.settle_refs(refs);
-            self.trim_file_pages();
+            self.destroy_space(&mm);
         }
         drop(mm);
         self.p.sig.pending.clear();
@@ -370,10 +364,7 @@ impl Process {
         match self.children(pick) {
             None => Ret::Val(-ECHILD),
             Some(None) if options & WNOHANG != 0 => Ret::Val(0),
-            Some(None) => Ret::Retry {
-                deadline: None,
-                on_timeout: 0,
-            },
+            Some(None) => Ret::wait(),
             Some(Some((child, st))) => {
                 if status != 0 && !self.put_u32(status, st as u32) {
                     return Ret::Val(-EFAULT);
@@ -408,15 +399,22 @@ impl Process {
         Ret::Val(self.new_fd(d, 0, true))
     }
 
+    /// The process pidfd `fd` is of
+    fn pidfd_pid(&self, fd: i32) -> Option<i64> {
+        match self.files.get(fd)?.kind {
+            Kind::Pidfd { pid } => Some(pid),
+            _ => None,
+        }
+    }
+
     /// pidfd_send_signal(pidfd, sig, info, flags): kill for the process a pidfd is of (no flags;
     /// a descriptor that isn't a pidfd is EBADF, as Linux's)
     pub(crate) fn sys_pidfd_send_signal(&mut self, fd: i32, sig: u32, flags: u64) -> Ret {
         if flags != 0 {
             return Ret::Val(-EINVAL);
         }
-        let pid = match self.files.get(fd).map(|d| &d.kind) {
-            Some(crate::files::Kind::Pidfd { pid }) => *pid,
-            _ => return Ret::Val(-EBADF),
+        let Some(pid) = self.pidfd_pid(fd) else {
+            return Ret::Val(-EBADF);
         };
         // (An ended process nobody has waited for takes a signal, which does nothing, as kill's)
         let Some(ended) = self.proc_ref(pid).map(|p| p.zombie.is_some()) else {
@@ -437,9 +435,8 @@ impl Process {
         if flags != 0 {
             return Ret::Val(-EINVAL);
         }
-        let pid = match self.files.get(fd).map(|d| &d.kind) {
-            Some(crate::files::Kind::Pidfd { pid }) => *pid,
-            _ => return Ret::Val(-EBADF),
+        let Some(pid) = self.pidfd_pid(fd) else {
+            return Ret::Val(-EBADF);
         };
         let Some(p) = self.proc_ref(pid).filter(|p| p.zombie.is_none()) else {
             return Ret::Val(-ESRCH);
@@ -475,9 +472,9 @@ impl Process {
             1 => Pick::Pid(id),
             2 => Pick::Group(if id == 0 { self.p.pgid } else { id }),
             // P_PIDFD: the process a pidfd is of
-            3 => match self.files.get(id as i32).map(|d| &d.kind) {
-                Some(crate::files::Kind::Pidfd { pid }) => Pick::Pid(*pid),
-                _ => return Ret::Val(-EBADF),
+            3 => match self.pidfd_pid(id as i32) {
+                Some(pid) => Pick::Pid(pid),
+                None => return Ret::Val(-EBADF),
             },
             _ => return Ret::Val(-EINVAL),
         };
@@ -493,10 +490,7 @@ impl Process {
                 }
                 Ret::Val(0)
             },
-            Some(None) => Ret::Retry {
-                deadline: None,
-                on_timeout: 0,
-            },
+            Some(None) => Ret::wait(),
             Some(Some((child, st))) => {
                 if info != 0 {
                     let mut b = [0u8; 128];
@@ -626,18 +620,11 @@ impl Process {
             if f & CLONE_CHILD_SETTID != 0 {
                 self.put_u32(c.ctid, id as u32);
             }
+            let parent = &self.threads[cur];
+            let (sig, sched) = (parent.sig.inherit(), parent.sched.fork());
             self.threads.push(Thread {
-                tid: id,
-                pid: self.p.pid,
-                ctx,
                 clear_tid,
-                wait: None,
-                resume_deadline: None,
-                exited: false,
-                tty_wait: false,
-                rerun: None,
-                sig: self.threads[cur].sig.inherit(),
-                sched: self.threads[cur].sched.fork(),
+                ..Thread::new(id, self.p.pid, ctx, sig, sched)
             });
             return v(id);
         }
@@ -691,17 +678,8 @@ impl Process {
         };
         self.procs.insert(id, child);
         self.threads.push(Thread {
-            tid: id,
-            pid: id,
-            ctx,
             clear_tid,
-            wait: None,
-            resume_deadline: None,
-            exited: false,
-            tty_wait: false,
-            rerun: None,
-            sig,
-            sched: self.threads[cur].sched.fork(),
+            ..Thread::new(id, id, ctx, sig, self.threads[cur].sched.fork())
         });
         if f & CLONE_PIDFD != 0 {
             // A pidfd of the child, close-on-exec, in the parent's table
