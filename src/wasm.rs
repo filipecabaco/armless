@@ -1126,9 +1126,11 @@ pub extern "C" fn armless_jit_config(enabled: u32, threshold: u32) {
 }
 
 /// Whether JIT blocks go on in other blocks' modules by tail calls (`Jit::set_link`): only where
-/// WebAssembly has them. Off until turned on.
+/// WebAssembly has them. 2: a module returns which one is next instead (`Jit::no_tail_calls`), for the others.
+/// Off until turned on.
 #[no_mangle]
 pub extern "C" fn armless_jit_link(on: u32) {
+    cpu().jit.no_tail_calls = on == 2;
     cpu().jit.set_link(on != 0);
 }
 

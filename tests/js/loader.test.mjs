@@ -265,23 +265,47 @@ function page(more = {}) {
   return context.Armless;
 }
 
-test("compiled code is linked where tail calls work", () => {
+test("compiled code is linked by tail calls where they work, else by a loop", () => {
+  const NO_LINKS = 0, TAIL_CALLS = 1, LOOP = 2;
   const safari = (version, os = "Macintosh; Intel Mac OS X 10_15_7") =>
     `Mozilla/5.0 (${os}) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/${version} Safari/605.1.15`;
   const links = (userAgent, option, wasm = WebAssembly) =>
     page({ navigator: { userAgent }, WebAssembly: wasm })._jit_links(option);
   const chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
-  for (const agent of [chrome, safari("18.2"), safari("26.4"), safari("27.3"), safari("27.10")]) assert.equal(links(agent), true, agent);
+  for (const agent of [chrome, safari("18.2"), safari("26.4"), safari("27.3"), safari("27.10")]) assert.equal(links(agent), TAIL_CALLS, agent);
   // WebKit bug 325447
-  for (const version of ["27.0", "27.1", "27.2", "27.2.1"]) assert.equal(links(safari(version)), false, version);
+  for (const version of ["27.0", "27.1", "27.2", "27.2.1"]) assert.equal(links(safari(version)), LOOP, version);
   // (another browser on iOS has the system's WebKit)
   const chrome_ios = "Mozilla/5.0 (iPhone; CPU iPhone OS 27_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/143.0 Mobile/15E148 Safari/604.1";
-  assert.equal(links(chrome_ios), false);
-  assert.equal(links(safari("27.1"), true), true, "asked for");
-  assert.equal(links(chrome, false), false, "asked not to");
+  assert.equal(links(chrome_ios), LOOP);
+  assert.equal(links(safari("27.1"), true), TAIL_CALLS, "asked for");
+  assert.equal(links(chrome, false), NO_LINKS, "asked not to");
+  assert.equal(links(chrome, "loop"), LOOP, "asked for");
   const none = { validate: () => false };
-  assert.equal(links(chrome, undefined, none), false, "no tail calls");
-  assert.equal(links(chrome, true, none), false, "no tail calls, though asked for");
+  assert.equal(links(chrome, undefined, none), LOOP, "no tail calls");
+  assert.equal(links(chrome, true, none), LOOP, "no tail calls, though asked for");
+});
+
+test("compiled functions go in the table again twice a second in Firefox, and only there", () => {
+  const refreshes = (userAgent, option) => page({ navigator: { userAgent } })._jit_refreshes(option);
+  const firefox = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:146.0) Gecko/20100101 Firefox/146.0";
+  const chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
+  assert.deepEqual([refreshes(firefox), refreshes(firefox, false), refreshes(chrome), refreshes(chrome, true)], [true, false, false, true]);
+  let now = 1000;
+  const Page = page({ performance: { now: () => now } }), sets = [];
+  const table = Page._jit_table({ set: (slot, f) => sets.push([slot, f]) }, true);
+  table.set(1024, "a");
+  table.set(1025, "b");
+  table.set(1024, "c");
+  sets.length = 0;
+  table.refresh();
+  assert.deepEqual(sets, [[1024, "c"], [1025, "b"]]);
+  now += 400;
+  table.refresh();
+  assert.equal(sets.length, 2, "not yet");
+  now += 100;
+  table.refresh();
+  assert.equal(sets.length, 4);
 });
 
 test("in a browser, what a redirect to a refused place answered stays from the guest", async () => {

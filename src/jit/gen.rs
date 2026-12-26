@@ -200,6 +200,9 @@ pub struct Options {
     pub regs: bool,
     /// Fewer machine instructions a guest instruction, for the browser: see `Gen::compact`.
     pub compact: bool,
+    /// Return the next module's table index to who called (`Cpu::jit_run`, which calls it) where there would be
+    /// a tail call.
+    pub no_tail_calls: bool,
 }
 
 /// What set the flags last in this block, whose operands are in F0 and F1 (a compare or an addition,
@@ -3701,14 +3704,21 @@ pub fn translate_page_code(
         g.c.i32_eqz();
         g.c.i32_and();
         g.c.if_hint(EMPTY, true);
-        g.c.get(L_PC);
-        g.c.get(IDX);
-        if options.native {
-            g.c.i64_load(layout.jc + 8);
-        } else {
+        if options.no_tail_calls {
+            g.store_pc(|g| g.c.get(L_PC));
+            g.c.get(IDX);
             g.c.i32_load(layout.jc + 8);
+            g.c.ret();
+        } else {
+            g.c.get(L_PC);
+            g.c.get(IDX);
+            if options.native {
+                g.c.i64_load(layout.jc + 8);
+            } else {
+                g.c.i32_load(layout.jc + 8);
+            }
+            g.c.return_call_indirect(BLOCK_TYPE);
         }
-        g.c.return_call_indirect(BLOCK_TYPE);
         g.c.end();
     }
     g.store_pc(|g| g.c.get(L_PC));

@@ -702,7 +702,7 @@ function calls_prog() {
 
 test("compiled pages go on in one another, unless jit_link is off", async () => {
   const entries = {};
-  for (const jit_link of [undefined, true, false]) {
+  for (const jit_link of [undefined, true, "loop", false]) {
     const vm = new Armless({
       wasm, memory_mb: 64, autostart: false, jit_link, jit_threshold: 64, filesystem: filesystem({ calls: calls_prog() }),
       user: { argv: ["/bin/calls"] },
@@ -716,6 +716,7 @@ test("compiled pages go on in one another, unless jit_link is off", async () => 
   }
   assert.ok(entries.true * 20 < entries.false, `entries into compiled code: ${JSON.stringify(entries)}`);
   assert.ok(entries.undefined * 20 < entries.false, `entries into compiled code: ${JSON.stringify(entries)}`);
+  assert.ok(entries.loop * 20 < entries.false, `entries into compiled code: ${JSON.stringify(entries)}`);
 });
 
 test("a page's compiled code is kept in one module, unless jit_merge is off", async () => {
@@ -820,7 +821,7 @@ async function run_in_each_form(p, end) {
   const files = filesystem({ calls: p.exit_x0().elf() });
   // i64.xor; i64.const (4096 - size), of 8 bytes and of 4; i64.le_u
   const short = [0xf8, 0xfc].map((low) => Buffer.from([0x85, 0x42, low, 0x1f, 0x58]));
-  for (const o of [{}, { jit_compact: true }, { jit_compact: false }, { jit: false }]) {
+  for (const o of [{}, { jit_compact: true }, { jit_compact: false }, { jit_link: "loop", jit_refresh: true }, { jit: false }]) {
     const seen = await compiled_bytes(async () => {
       const vm = new Armless({
         wasm, memory_mb: 64, autostart: false, jit_threshold: 64, filesystem: files, user: { argv: ["/bin/calls"] }, ...o,
