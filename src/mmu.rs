@@ -235,17 +235,14 @@ impl<H: Host> Cpu<H> {
     }
 
     fn abort(&self, va: u64, acc: Access, f: Fault) -> Event {
-        let lower = self.el == 0;
-        let (class, wnr) = match acc {
-            Access::Exec => (if lower { ec::IABT_LOW } else { ec::IABT_CUR }, 0),
-            Access::Read => (if lower { ec::DABT_LOW } else { ec::DABT_CUR }, 0),
-            Access::Write => (if lower { ec::DABT_LOW } else { ec::DABT_CUR }, 1 << 6),
-        };
-        Event::Sync {
-            ec: class,
-            iss: f.fsc() | wnr,
-            far: Some(va),
-            ret_next: false,
+        match acc {
+            Access::Exec => Event::Sync {
+                ec: if self.el == 0 { ec::IABT_LOW } else { ec::IABT_CUR },
+                iss: f.fsc(),
+                far: Some(va),
+                ret_next: false,
+            },
+            Access::Read | Access::Write => self.data_abort(va, f.fsc(), acc == Access::Write),
         }
     }
 

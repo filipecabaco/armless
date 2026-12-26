@@ -12,7 +12,7 @@ use hmac::{Hmac, Mac};
 use p256::ecdsa::signature::Signer;
 use sha2::{Digest, Sha256};
 
-use super::cert::{der, TlsKeys};
+use super::cert::TlsKeys;
 use super::{host_name, Rng};
 
 const CCS: u8 = 20;
@@ -745,7 +745,6 @@ impl Tls {
         transcript.extend_from_slice(&verify);
         flight.extend_from_slice(&cert_msg);
         flight.extend_from_slice(&verify);
-        let _ = der; // (certificates are DER; see cert.rs)
     }
 
     /// A NewSessionTicket for this session (no early data).

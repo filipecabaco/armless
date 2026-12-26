@@ -169,6 +169,29 @@ impl PageInfo {
             || self.extra_compiling.iter().any(|(_, e)| e.contains(&off))
     }
 
+    /// The entries of the module to compile for the hot entry `off`, and the warm ones there is room for: in an
+    /// `extra` module only those no other has, else also all the page's module has, and with `consolidate` all
+    /// its extra ones have.
+    fn take_entries(&mut self, off: u16, extra: bool, consolidate: bool) -> Vec<u16> {
+        let mut entries = if extra { Vec::new() } else { self.entries.clone() };
+        if consolidate {
+            entries.extend(self.extra.iter().flat_map(|(_, e)| e));
+            entries.truncate(MAX_ENTRIES - 1);
+        }
+        entries.push(off);
+        for w in std::mem::take(&mut self.warm) {
+            if entries.len() >= MAX_ENTRIES {
+                break;
+            }
+            if !(extra && self.covers(w)) {
+                entries.push(w);
+            }
+        }
+        entries.sort_unstable();
+        entries.dedup();
+        entries
+    }
+
     fn covered(&self) -> usize {
         self.entries.len()
             + self
@@ -180,6 +203,17 @@ impl PageInfo {
     }
 }
 
+/// How compiled code goes on in another module.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Link {
+    /// It returns to the run loop at every exit.
+    Off,
+    /// By itself: the host must know tail calls.
+    TailCalls,
+    /// It returns which one is next, for a host without them (`gen::Options::no_tail_calls`).
+    Loop,
+}
+
 pub struct Jit {
     pub enabled: bool,
     /// Testing aid: return from `run` after every compile request so the host
@@ -189,8 +223,8 @@ pub struct Jit {
     pub(crate) yielded: bool,
     /// Executions of an entry before it is compiled.
     pub threshold: u32,
-    /// `gen::Options::regs`: in the browser. (The native JIT compiles that code too, for its tests.)
-    pub(crate) regs: bool,
+    /// How pages are translated. (The native JIT compiles code of the browser's options too, for its tests.)
+    pub options: gen::Options,
     /// Compile a page again with every entry it has as soon as one gets hot, rather than let it be in
     /// several modules (`PageInfo::extra`) for a while. Going from one module to another looks the target up
     /// and forgets the registers in locals: in Postgres, half of all such jumps stayed on their page. The page
@@ -200,10 +234,6 @@ pub struct Jit {
     /// Whether modules say which branches are rare (WebAssembly's branch hints), so that the browser keeps
     /// the slow paths out of the way of the others.
     pub hints: bool,
-    /// Whether modules are compiled with `gen::Options::compact`.
-    pub compact: bool,
-    /// `gen::Options::no_tail_calls`
-    pub no_tail_calls: bool,
     /// Whether the lookup table and the jump caches have their larger sizes (`set_large_tables`).
     large_tables: bool,
     /// Compiles are a profile's (`jit_prewarm`), so they wait for the ones code needs now.
@@ -332,8 +362,13 @@ impl Jit {
         Jit {
             large_tables,
             hints: true,
-            compact: cfg!(target_arch = "wasm32"),
-            no_tail_calls: false,
+            options: gen::Options {
+                max_block: MAX_BLOCK,
+                native: !cfg!(target_arch = "wasm32"),
+                regs: cfg!(target_arch = "wasm32"),
+                compact: cfg!(target_arch = "wasm32"),
+                no_tail_calls: false,
+            },
             enabled: false,
             sync_compile: false,
             yielded: false,
@@ -344,7 +379,6 @@ impl Jit {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(if cfg!(target_arch = "wasm32") { 2048 } else { 1024 })
                 .max(1),
-            regs: cfg!(target_arch = "wasm32"),
             merge: cfg!(target_arch = "wasm32") || std::env::var("ARMLESS_JIT_MERGE").is_ok_and(|v| v == "1"),
             prewarming: false,
             slot_used: vec![false; SLOTS as usize],
@@ -415,29 +449,51 @@ impl Jit {
         }
     }
 
-    /// Have compiled code go from module to module by itself (the host must know tail calls), or
-    /// return to the run loop at every exit. Drops what is compiled.
-    ///
-    /// `no_tail_calls`: for a host without them, a module returns which one is next.
-    pub fn set_link(&mut self, on: bool) {
+    /// How compiled code goes on where it leaves its module. Drops what is compiled.
+    pub fn set_link(&mut self, link: Link) {
         self.flush_all();
         self.jc_clear();
-        self.jc = if on { vec![[u64::MAX, 0]; 4 * self.jc_entries()] } else { Vec::new() };
+        self.options.no_tail_calls = link == Link::Loop;
+        self.jc = if link == Link::Off { Vec::new() } else { vec![[u64::MAX, 0]; 4 * self.jc_entries()] };
+    }
+
+    fn link(&self) -> Link {
+        match (self.jc.is_empty(), self.options.no_tail_calls) {
+            (true, _) => Link::Off,
+            (false, false) => Link::TailCalls,
+            (false, true) => Link::Loop,
+        }
     }
 
     /// Have the larger tables (3.5 MB) or the smaller ones (0.5 MB). Drops what is compiled.
     pub fn set_large_tables(&mut self, on: bool) {
-        self.flush_all();
         self.large_tables = on;
         self.lookup_key = vec![u64::MAX; LOOKUP[on as usize]];
         self.lookup_slot = vec![0; LOOKUP[on as usize]];
-        self.set_link(!self.jc.is_empty());
+        self.set_link(self.link());
     }
 
     /// Entries of each jump cache.
     #[inline(always)]
     pub(crate) fn jc_entries(&self) -> usize {
         JC_ENTRIES[self.large_tables as usize]
+    }
+
+    /// Note that the page `page` has code of `page_key`, translated from the blocks of `words` at `entries`: a
+    /// write to one of them drops it.
+    fn cover(&mut self, page: usize, page_key: u64, words: &[u32], entries: &[u16]) {
+        let covered = self.covered.entry(page as u32).or_insert_with(|| Box::new([0; 16]));
+        for &e in entries {
+            let start = e as usize / 4;
+            for w in start..start + gen::block_insns(words, start, MAX_BLOCK).len() {
+                covered[w / 64] |= 1 << (w % 64);
+            }
+        }
+        self.code_page[page] |= 1;
+        let keys = self.page_keys.entry(page as u32).or_default();
+        if !keys.contains(&page_key) {
+            keys.push(page_key);
+        }
     }
 
     /// How many modules the pages' compiled code is in.
@@ -694,7 +750,7 @@ impl<H: Host> Cpu<H> {
         let f = &self.fast[self.el as usize];
         if self.pc >> 12 != f.code_page {
             // Fill the fetch cache; a fault is left for the interpreter.
-            self.fetch_slow_pub(self.pc).ok()?;
+            self.fetch_slow(self.pc).ok()?;
         }
         let f = &self.fast[self.el as usize];
         if self.pc >> 12 == f.code_page {
@@ -863,25 +919,7 @@ impl<H: Host> Cpu<H> {
         let most = if self.jit.merge { 0 } else { CONSOLIDATE };
         let consolidate = additive && !busy && info.extra.len() >= most;
         let extra = additive && (info.slot.is_some() || busy) && !consolidate;
-        let mut entries: Vec<u16> = if extra { Vec::new() } else { info.entries.clone() };
-        if consolidate {
-            for (_, e) in &info.extra {
-                entries.extend_from_slice(e);
-            }
-            entries.truncate(MAX_ENTRIES - 1);
-        }
-        entries.push(off);
-        for &w in &info.warm {
-            if entries.len() >= MAX_ENTRIES {
-                break;
-            }
-            if !(extra && info.covers(w)) {
-                entries.push(w);
-            }
-        }
-        entries.sort_unstable();
-        entries.dedup();
-        info.warm.clear();
+        let entries = info.take_entries(off, extra, consolidate);
 
         if self.jit.free.is_empty() {
             self.flush_for_room();
@@ -906,34 +944,10 @@ impl<H: Host> Cpu<H> {
             .map(|&c| u32::from_le_bytes(c))
             .collect();
         let layout = self.jit_layout_for(page_key);
-        let native = !cfg!(target_arch = "wasm32");
-        let options = gen::Options {
-            max_block: MAX_BLOCK,
-            native,
-            regs: self.jit.regs,
-            compact: self.jit.compact,
-            no_tail_calls: self.jit.no_tail_calls,
-        };
-        let code = gen::translate_page_code(&layout, &words, &entries, options);
+        let code = gen::translate_page_code(&layout, &words, &entries, self.jit.options);
 
         let page = (page_pa >> 12) as usize;
-        // The words these blocks were translated from: writes to them drop the page's code
-        let covered = self
-            .jit
-            .covered
-            .entry(page as u32)
-            .or_insert_with(|| Box::new([0; 16]));
-        for &e in &entries {
-            let start = e as usize / 4;
-            for w in start..start + gen::block_insns(&words, start, MAX_BLOCK).len() {
-                covered[w / 64] |= 1 << (w % 64);
-            }
-        }
-        self.jit.code_page[page] |= 1;
-        let keys = self.jit.page_keys.entry(page as u32).or_default();
-        if !keys.contains(&page_key) {
-            keys.push(page_key);
-        }
+        self.jit.cover(page, page_key, &words, &entries);
         #[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
         {
             // The PC is the hot entry's, unless a profile is being compiled
@@ -968,14 +982,11 @@ impl<H: Host> Cpu<H> {
     /// Whether an entry that gets hot after its page was compiled gets a module of its own, instead
     /// of the page being compiled again with it: where something compiles, not in a test without.
     fn jit_additive(&self) -> bool {
-        if cfg!(target_arch = "wasm32") {
-            return true;
-        }
         #[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
-        if self.jit.native.is_some() {
-            return true;
-        }
-        false
+        let compiles = self.jit.native.is_some();
+        #[cfg(not(all(not(target_arch = "wasm32"), feature = "native-jit")))]
+        let compiles = cfg!(target_arch = "wasm32");
+        compiles
     }
 
     /// Have the function of slot `slot` compiled, by the native JIT or the host; either reports it
@@ -1217,7 +1228,7 @@ impl<H: Host> Cpu<H> {
             }
             return self.jit.enabled;
         }
-        let locals = if self.jit.regs { gen::LOCALS_REGS } else { gen::LOCALS };
+        let locals = if self.jit.options.regs { gen::LOCALS_REGS } else { gen::LOCALS };
         self.jit.native = native::Native::new(locals, self.native_helpers());
         self.jit_link_native();
         self.jit.enabled = self.jit.native.is_some();
@@ -1243,7 +1254,7 @@ impl<H: Host> Cpu<H> {
     #[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
     fn jit_link_native(&mut self) {
         let off = std::env::var("ARMLESS_JIT_LINK").is_ok_and(|v| v == "0");
-        self.jit.set_link(self.jit.native.is_some() && !off);
+        self.jit.set_link(if self.jit.native.is_some() && !off { Link::TailCalls } else { Link::Off });
     }
 
     #[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
@@ -1265,35 +1276,41 @@ impl<H: Host> Cpu<H> {
     }
 
     pub(crate) fn jit_layout_el(&self, el: u8, spsel: bool) -> gen::Layout {
-        let a = |p: *const u8| p as usize as u64;
-        let f = &self.fast[el as usize];
+        fn a<T>(p: *const T) -> u64 {
+            p as usize as u64
+        }
+        let fast = &self.fast[el as usize];
+        let [read, write] = fast.tables();
+        // This context's jump cache, if there are any
+        let entries = self.jit.jc_entries();
+        let jc = self.jit.jc.get(Jit::jc_context(el, spsel) * entries..).filter(|j| !j.is_empty());
         gen::Layout {
-            x: a(self.x.as_ptr() as *const u8),
+            x: a(&raw const self.x),
             sp: if el == 0 || !spsel {
-                a(std::ptr::addr_of!(self.sp_el0) as *const u8)
+                a(&raw const self.sp_el0)
             } else {
-                a(std::ptr::addr_of!(self.sp_el1) as *const u8)
+                a(&raw const self.sp_el1)
             },
-            pc: a(std::ptr::addr_of!(self.pc) as *const u8),
-            n: a(std::ptr::addr_of!(self.n) as *const u8),
-            z: a(std::ptr::addr_of!(self.z) as *const u8),
-            c: a(std::ptr::addr_of!(self.c) as *const u8),
-            v: a(std::ptr::addr_of!(self.v) as *const u8),
-            insn_count: a(std::ptr::addr_of!(self.insn_count) as *const u8),
-            pending: a(std::ptr::addr_of!(self.jit_pending_flag)),
-            excl_armed: a(std::ptr::addr_of!(self.excl_armed)),
-            limit: a(std::ptr::addr_of!(self.jit_limit) as *const u8),
-            excl_addr: a(std::ptr::addr_of!(self.excl_addr) as *const u8),
-            excl_value: a(std::ptr::addr_of!(self.excl_value) as *const u8),
-            tpidr_el0: a(std::ptr::addr_of!(self.sys.tpidr_el0) as *const u8),
-            tpidr_el1: a(std::ptr::addr_of!(self.sys.tpidr_el1) as *const u8),
-            tpidrro_el0: a(std::ptr::addr_of!(self.sys.tpidrro_el0) as *const u8),
-            sp_el0: a(std::ptr::addr_of!(self.sp_el0) as *const u8),
-            daif: a(std::ptr::addr_of!(self.daif) as *const u8),
-            vreg: a(self.vreg.as_ptr() as *const u8),
-            cpacr: a(std::ptr::addr_of!(self.sys.cpacr) as *const u8),
-            fpcr: a(std::ptr::addr_of!(self.sys.fpcr) as *const u8),
-            fpsr: a(std::ptr::addr_of!(self.sys.fpsr) as *const u8),
+            pc: a(&raw const self.pc),
+            n: a(&raw const self.n),
+            z: a(&raw const self.z),
+            c: a(&raw const self.c),
+            v: a(&raw const self.v),
+            insn_count: a(&raw const self.insn_count),
+            pending: a(&raw const self.jit_pending_flag),
+            excl_armed: a(&raw const self.excl_armed),
+            limit: a(&raw const self.jit_limit),
+            excl_addr: a(&raw const self.excl_addr),
+            excl_value: a(&raw const self.excl_value),
+            tpidr_el0: a(&raw const self.sys.tpidr_el0),
+            tpidr_el1: a(&raw const self.sys.tpidr_el1),
+            tpidrro_el0: a(&raw const self.sys.tpidrro_el0),
+            sp_el0: a(&raw const self.sp_el0),
+            daif: a(&raw const self.daif),
+            vreg: a(&raw const self.vreg),
+            cpacr: a(&raw const self.sys.cpacr),
+            fpcr: a(&raw const self.sys.fpcr),
+            fpsr: a(&raw const self.sys.fpsr),
             el: el as u64,
             spsel: spsel as u64,
             irq_dirty: a(self.attn_ptr()),
@@ -1301,15 +1318,11 @@ impl<H: Host> Cpu<H> {
             // with one CPU (the non-shared import type does not match it).
             smp: (cfg!(target_feature = "atomics") || self.machine.ncpus > 1) as u64,
             mem: a(self.mem.as_ptr()),
-            read_tag: a(f.read_tag_ptr()),
-            read_base: a(f.read_base_ptr()),
-            write_tag: a(f.write_tag_ptr()),
-            read_add: a(f.read_add_ptr()),
-            write_add: a(f.write_add_ptr()),
-            write_base: a(f.write_base_ptr()),
-            jc_entries: self.jit.jc_entries(),
-            fast_mask: self.fast[el as usize & 1].mask(),
-            jc: self.jit.jc.get(Jit::jc_context(el, spsel) * self.jit.jc_entries()..).filter(|j| !j.is_empty()).map_or(0, |j| a(j.as_ptr() as *const u8)),
+            read,
+            write,
+            fast_mask: fast.mask(),
+            jc: jc.map_or(0, |j| a(j.as_ptr())),
+            jc_entries: entries,
             banks: (self.mem.end() > crate::board::HIGH_RAM_BASE) as u64,
         }
     }
@@ -1569,7 +1582,7 @@ impl<H: Host> Cpu<H> {
             JitStep::Wfi(n) => {
                 *executed += n.max(1);
                 self.update_timers();
-                self.sync_host_irqs_pub();
+                self.sync_host_irqs();
                 if !self.irq_asserted() {
                     return Some(Some(Exit::Idle {
                         wake_ns: self.next_timer_deadline_ns(),

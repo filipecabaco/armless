@@ -26,6 +26,7 @@ use std::sync::atomic::Ordering;
 use crate::board::{BoardHost, Platform};
 use crate::cpu::{Cpu, Exit, StopReason};
 use crate::dev::{DeviceConfig, Event};
+use crate::jit::Link;
 use crate::vm::{BootError, Config, StateLoader, StateSaver, Vm};
 
 // SAFETY: armless.js provides these, with these signatures. None has preconditions: they take
@@ -119,10 +120,10 @@ std::thread_local! {
     // CPUs, one worker per CPU shares the memory, and a static here would be every worker's
     /// Output of the last call that returned a length.
     static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// Last error message.
     /// The pages of the JIT profile still to compile (`armless_jit_prewarm`), the next one last.
     static PROFILE: std::cell::RefCell<Vec<crate::jit::profile::Page>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Last error message.
     static ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// A snapshot being restored (on the main thread), and its decompressor.
     static LOADER: std::cell::RefCell<Option<(StateLoader, Option<crate::zstd::Stream>)>> =
@@ -150,6 +151,25 @@ fn cpu() -> &'static mut JsCpu {
 
 pub fn set_error(e: impl Into<String>) {
     ERROR.with_borrow_mut(|err| *err = e.into());
+}
+
+/// 0, or -1 with the error kept for `armless_error`.
+fn status<T>(r: Result<T, String>) -> i32 {
+    match r {
+        Ok(_) => 0,
+        Err(e) => {
+            set_error(e);
+            -1
+        },
+    }
+}
+
+/// `status` of providing the blob `name`: one that can't be had fails the reads that wait for it.
+fn blob_status(name: &str, r: Result<(), String>) -> i32 {
+    if r.is_err() {
+        vm().board.blob_failed(name);
+    }
+    status(r)
 }
 
 /// Puts `data` where `armless_buf` points and returns its length.
@@ -528,13 +548,7 @@ pub unsafe extern "C" fn armless_boot_linux(
     cmd_len: u32,
 ) -> i32 {
     let initrd = (rd_len > 0).then(|| slice(rd, rd_len));
-    match vm().boot_linux(slice(k, k_len), initrd, &string(cmd, cmd_len)) {
-        Ok(_) => 0,
-        Err(e) => {
-            set_error(e);
-            -1
-        },
-    }
+    status(vm().boot_linux(slice(k, k_len), initrd, &string(cmd, cmd_len)))
 }
 
 /// Boot the kernel and initrd under /boot in the 9p filesystem. Returns 0
@@ -568,13 +582,7 @@ pub unsafe extern "C" fn armless_boot_from_fs(cmd: u32, cmd_len: u32) -> i32 {
 /// `ptr` must reference `len` readable bytes in wasm memory.
 #[no_mangle]
 pub unsafe extern "C" fn armless_boot_raw(ptr: u32, len: u32, addr: u32) -> i32 {
-    match crate::boot_raw(&mut vm().cpus[0], slice(ptr, len), addr as u64) {
-        Ok(_) => 0,
-        Err(e) => {
-            set_error(e);
-            -1
-        },
-    }
+    status(crate::boot_raw(&mut vm().cpus[0], slice(ptr, len), addr as u64))
 }
 
 // ---------------------------------------------------------------- run
@@ -717,13 +725,7 @@ pub unsafe extern "C" fn armless_serial_input(ptr: u32, len: u32) {
 /// `ptr` must reference `len` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn armless_fs_load(ptr: u32, len: u32) -> i32 {
-    match vm().board.load_filesystem(slice(ptr, len)) {
-        Ok(()) => 0,
-        Err(e) => {
-            set_error(e);
-            -1
-        },
-    }
+    status(vm().board.load_filesystem(slice(ptr, len)))
 }
 
 /// Provide a blob (zstd or raw). Returns 0 or -1.
@@ -733,14 +735,7 @@ pub unsafe extern "C" fn armless_fs_load(ptr: u32, len: u32) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn armless_blob(name: u32, name_len: u32, data: u32, data_len: u32) -> i32 {
     let n = string(name, name_len);
-    match vm().board.provide_blob(&n, slice(data, data_len).to_vec()) {
-        Ok(()) => 0,
-        Err(e) => {
-            vm().board.blob_failed(&n);
-            set_error(e);
-            -1
-        },
-    }
+    blob_status(&n, vm().board.provide_blob(&n, slice(data, data_len).to_vec()))
 }
 
 /// Room for a blob that the host decompresses itself: `len` bytes that are not cleared, for the host to fill
@@ -775,14 +770,7 @@ pub unsafe extern "C" fn armless_blob_raw(
     // empty blob stays (there is no such blob in an image)
     let mut raw = Vec::from_raw_parts(data as *mut u8, data_len as usize, data_cap as usize);
     raw.shrink_to_fit();
-    match vm().board.provide_raw_blob(&n, raw) {
-        Ok(()) => 0,
-        Err(e) => {
-            vm().board.blob_failed(&n);
-            set_error(e);
-            -1
-        },
-    }
+    blob_status(&n, vm().board.provide_raw_blob(&n, raw))
 }
 
 /// # Safety
@@ -849,13 +837,7 @@ pub extern "C" fn armless_tcp_connect(port: u32) -> u32 {
 /// `ptr` must reference `len` readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn armless_tls(ptr: u32, len: u32) -> i32 {
-    match vm().board.set_tls(slice(ptr, len)) {
-        Ok(()) => 0,
-        Err(e) => {
-            set_error(e);
-            -1
-        },
-    }
+    status(vm().board.set_tls(slice(ptr, len)))
 }
 
 /// Randomness (from crypto.getRandomValues) for TLS.
@@ -954,16 +936,7 @@ pub extern "C" fn armless_save_begin() -> i32 {
     let v = vm();
     let mut cpus: Vec<&mut JsCpu> = v.cpus.iter_mut().collect();
     let n = cpus.len();
-    match StateSaver::new(&v.board, &mut cpus, n) {
-        Ok(saver) => {
-            SAVER.set(Some(saver));
-            0
-        },
-        Err(e) => {
-            set_error(e);
-            -1
-        },
-    }
+    status(StateSaver::new(&v.board, &mut cpus, n).map(|saver| SAVER.set(Some(saver))))
 }
 
 /// The next piece (about 1 MiB) of the snapshot of `armless_save_begin`: its length (see
@@ -1049,14 +1022,10 @@ unsafe fn state_feed(
         },
         None => loader.feed(board, data),
     };
-    match result {
-        Ok(()) => 0,
-        Err(e) => {
-            set_error(e);
-            *l = None;
-            -1
-        },
+    if result.is_err() {
+        *l = None;
     }
+    status(result)
 }
 
 /// Apply the snapshot (all CPUs stopped). Returns 0 or -1.
@@ -1067,13 +1036,7 @@ pub extern "C" fn armless_state_finish() -> i32 {
     };
     let v = vm();
     let mut cpus: Vec<&mut JsCpu> = v.cpus.iter_mut().collect();
-    match loader.finish(&v.board, &mut cpus) {
-        Ok(()) => 0,
-        Err(e) => {
-            set_error(e);
-            -1
-        },
-    }
+    status(loader.finish(&v.board, &mut cpus))
 }
 
 // ------------------------------------------------------------------- JIT
@@ -1125,13 +1088,15 @@ pub extern "C" fn armless_jit_config(enabled: u32, threshold: u32) {
     c.jit.flush_all();
 }
 
-/// Whether JIT blocks go on in other blocks' modules by tail calls (`Jit::set_link`): only where
-/// WebAssembly has them. 2: a module returns which one is next instead (`Jit::no_tail_calls`), for the others.
-/// Off until turned on.
+/// How compiled code goes on in another module (`jit::Link`): 0 off, as it is until turned on, 1 by tail calls,
+/// only where WebAssembly has them, 2 by a loop.
 #[no_mangle]
-pub extern "C" fn armless_jit_link(on: u32) {
-    cpu().jit.no_tail_calls = on == 2;
-    cpu().jit.set_link(on != 0);
+pub extern "C" fn armless_jit_link(how: u32) {
+    cpu().jit.set_link(match how {
+        0 => Link::Off,
+        1 => Link::TailCalls,
+        _ => Link::Loop,
+    });
 }
 
 /// Whether a page's compiled code is kept in one module (`Jit::merge`). On until turned off.
@@ -1158,7 +1123,7 @@ pub extern "C" fn armless_jit_hints(on: u32) {
 /// (`gen::Options::compact`). On until turned off.
 #[no_mangle]
 pub extern "C" fn armless_jit_compact(on: u32) {
-    cpu().jit.compact = on != 0;
+    cpu().jit.options.compact = on != 0;
 }
 
 /// Whether the CPU's table of pages has 8192 entries or 4096 (`FastTlb::set_large`). On until turned off, before

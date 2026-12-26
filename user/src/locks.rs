@@ -286,10 +286,7 @@ impl Process {
                         if cmd == 6 || cmd == 37 {
                             return v(-EAGAIN);
                         }
-                        return Ret::Retry {
-                            deadline: None,
-                            on_timeout: 0,
-                        };
+                        return Ret::wait();
                     }
                 }
                 locks.set(ino, owner, kind, s, e);
@@ -324,10 +321,7 @@ impl Process {
                 v(0)
             },
             Err(()) if op & 4 != 0 => v(-EAGAIN),
-            Err(()) => Ret::Retry {
-                deadline: None,
-                on_timeout: 0,
-            },
+            Err(()) => Ret::wait(),
         }
     }
 }

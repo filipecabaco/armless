@@ -135,26 +135,34 @@ defmodule Demo do
     File.rm_rf!(tree)
 
     try do
-      for dir <- ~w(bin etc root tmp), do: File.mkdir_p!(Path.join(tree, dir))
-      File.cp!(busybox, Path.join([tree, "bin", "busybox"]))
-      File.chmod!(Path.join([tree, "bin", "busybox"]), 0o755)
-      for applet <- @applets, do: File.ln_s!("busybox", Path.join([tree, "bin", applet]))
-
-      File.write!(Path.join([tree, "etc", "passwd"]), "root:x:0:0:root:/root:/bin/sh\n")
-      File.write!(Path.join([tree, "etc", "group"]), "root:x:0:\n")
+      busybox_tree(tree, busybox, ~w(bin etc root tmp), @applets)
       File.write!(Path.join([tree, "etc", "hosts"]), "127.0.0.1 localhost\n")
       # Any address: armless answers the program's DNS queries itself
       File.write!(Path.join([tree, "etc", "resolv.conf"]), "nameserver 10.0.2.3\n")
-
-      fs = Path.join(out, "fs")
-      File.mkdir_p!(Path.join(fs, "blobs"))
-      tools = Path.join([root, "tests", "fs"])
-      {_, 0} = System.cmd("python3", [Path.join(tools, "fs2json.py"), "--zstd", "--out", Path.join(fs, "filesystem.json"), tree], stderr_to_stdout: true)
-      {_, 0} = System.cmd("python3", [Path.join(tools, "copy-to-sha256.py"), "--zstd", tree, Path.join(fs, "blobs")], stderr_to_stdout: true)
-      IO.puts("demo: fs/ #{length(File.ls!(Path.join(fs, "blobs")))} blobs")
+      IO.puts("demo: fs/ #{pack(root, tree, Path.join(out, "fs"))} blobs")
     after
       File.rm_rf!(tree)
     end
+  end
+
+  # `dirs` in `tree`, busybox with a link to it for each applet, and root's account
+  defp busybox_tree(tree, busybox, dirs, applets) do
+    for dir <- dirs, do: File.mkdir_p!(Path.join(tree, dir))
+    File.cp!(busybox, Path.join([tree, "bin", "busybox"]))
+    File.chmod!(Path.join([tree, "bin", "busybox"]), 0o755)
+    for applet <- applets, do: File.ln_s!("busybox", Path.join([tree, "bin", applet]))
+    File.write!(Path.join([tree, "etc", "passwd"]), "root:x:0:0:root:/root:/bin/sh\n")
+    File.write!(Path.join([tree, "etc", "group"]), "root:x:0:\n")
+  end
+
+  # `tree` as fs/filesystem.json and its blobs in fs/blobs; how many those are
+  defp pack(root, tree, fs) do
+    blobs = Path.join(fs, "blobs")
+    File.mkdir_p!(blobs)
+    tools = Path.join([root, "tests", "fs"])
+    {_, 0} = System.cmd("python3", [Path.join(tools, "fs2json.py"), "--zstd", "--out", Path.join(fs, "filesystem.json"), tree], stderr_to_stdout: true)
+    {_, 0} = System.cmd("python3", [Path.join(tools, "copy-to-sha256.py"), "--zstd", tree, blobs], stderr_to_stdout: true)
+    length(File.ls!(blobs))
   end
 
   # The guest booted natively, on one CPU, and saved at its shell prompt once it has written
@@ -220,20 +228,10 @@ defmodule Demo do
         Alpine.extract(get!("#{@alpine}/#{name}-#{version}.apk", decode_body: false).body, tree)
       end
 
-      for dir <- ~w(bin etc root tmp proc dev sys), do: File.mkdir_p!(Path.join(tree, dir))
-      File.cp!(busybox, Path.join([tree, "bin", "busybox"]))
-      File.chmod!(Path.join([tree, "bin", "busybox"]), 0o755)
-      for applet <- ~w(sh cat echo ls), do: File.ln_s!("busybox", Path.join([tree, "bin", applet]))
-      File.write!(Path.join([tree, "etc", "passwd"]), "root:x:0:0:root:/root:/bin/sh\n")
-      File.write!(Path.join([tree, "etc", "group"]), "root:x:0:\n")
-
-      fs = Path.join(out, "py")
-      File.mkdir_p!(Path.join(fs, "blobs"))
-      tools = Path.join([root, "tests", "fs"])
-      {_, 0} = System.cmd("python3", [Path.join(tools, "fs2json.py"), "--zstd", "--out", Path.join(fs, "filesystem.json"), tree], stderr_to_stdout: true)
-      {_, 0} = System.cmd("python3", [Path.join(tools, "copy-to-sha256.py"), "--zstd", tree, Path.join(fs, "blobs")], stderr_to_stdout: true)
+      busybox_tree(tree, busybox, ~w(bin etc root tmp proc dev sys), ~w(sh cat echo ls))
+      blobs = pack(root, tree, Path.join(out, "py"))
       names = Enum.map_join(packages, " ", fn {n, v} -> "#{n}-#{v}" end)
-      IO.puts("demo: py/ #{length(File.ls!(Path.join(fs, "blobs")))} blobs (#{names})")
+      IO.puts("demo: py/ #{blobs} blobs (#{names})")
       true
     rescue
       e ->

@@ -109,20 +109,14 @@ impl<H: Host> Cpu<H> {
         if scale != 4 {
             return self.write_pair_hit(va, 1 << scale, v1 as u64, v2 as u64);
         }
-        let off = va & 0xfff;
-        if off + 32 <= 0x1000 && self.excl_armed == 0 {
-            let f = &self.fast[self.el as usize];
-            let i = f.index(va >> 12);
-            if f.pages[i].write_tag == page_tag(va >> 12) {
-                let a = crate::ram::fast_page(f.pages[i].write_base) + off;
-                let words = [v1 as u64, (v1 >> 64) as u64, v2 as u64, (v2 >> 64) as u64];
-                for (k, w) in words.into_iter().enumerate() {
-                    self.ram_store(a + 8 * k as u64, 8, w);
-                }
-                return true;
-            }
+        let Some(a) = self.write_hit_at(va, 32) else {
+            return false;
+        };
+        let words = [v1 as u64, (v1 >> 64) as u64, v2 as u64, (v2 >> 64) as u64];
+        for (k, w) in words.into_iter().enumerate() {
+            self.ram_store(a + 8 * k as u64, 8, w);
         }
-        false
+        true
     }
 
     /// Run the instruction word of entry `e` at `pc`, which is `exec_slow`, as the loop leaves it: what the

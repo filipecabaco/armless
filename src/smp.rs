@@ -444,7 +444,6 @@ impl Machine {
         *self.waker.lock() = Some(waker);
     }
 
-    /// Ask CPU `cpu` to look at shared state, waking it if it is idle.
     /// `cpu` is on, as CPU_ON leaves it: for a host that runs programs on the CPUs itself (user
     /// mode), with no guest kernel to start them.
     pub fn power_on(&self, cpu: usize) {
@@ -474,6 +473,7 @@ impl Machine {
         self.kick(cpu);
     }
 
+    /// Ask CPU `cpu` to look at shared state, waking it if it is idle.
     pub fn kick(&self, cpu: usize) {
         self.stats[3].fetch_add(1, Ordering::Relaxed);
         let c = &self.cpus[cpu];
@@ -510,9 +510,9 @@ impl Machine {
     /// instruction-cache invalidations soon. Idle CPUs are not woken: they
     /// hold no translations in flight and apply them when they run again.
     pub fn poke_others(&self, except: usize) {
-        for i in 0..self.ncpus {
-            if i != except && self.cpus[i].run_state.load(Ordering::SeqCst) == RUN_RUNNING {
-                self.cpus[i].attn.store(1, Ordering::SeqCst);
+        for (i, cpu) in self.cpus.iter().enumerate().take(self.ncpus) {
+            if i != except && cpu.run_state.load(Ordering::SeqCst) == RUN_RUNNING {
+                cpu.attn.store(1, Ordering::SeqCst);
             }
         }
     }

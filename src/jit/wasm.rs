@@ -38,12 +38,12 @@ pub fn leb_s(out: &mut Vec<u8>, mut v: i64) {
     }
 }
 
-fn name(out: &mut Vec<u8>, s: &str) {
+pub(crate) fn name(out: &mut Vec<u8>, s: &str) {
     leb_u(out, s.len() as u64);
     out.extend_from_slice(s.as_bytes());
 }
 
-fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
+pub(crate) fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
     out.push(id);
     leb_u(out, body.len() as u64);
     out.extend_from_slice(body);

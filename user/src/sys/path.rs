@@ -5,7 +5,7 @@ use armless::dev::fs::{Ino, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use crate::errno::{
     EACCES, EBADF, EEXIST, EFAULT, EINVAL, EISDIR, ELOOP, ENOENT, ENOTDIR, ENXIO, ERANGE,
 };
-use crate::files::{self, device, Desc, Kind, Stat, S_IFIFO};
+use crate::files::{self, device, Kind, Stat, S_IFIFO};
 use crate::files::{
     O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_TRUNC,
 };
@@ -465,11 +465,7 @@ impl Process {
                         if !self.write(a[1], &bytes) {
                             return v(-EFAULT);
                         }
-                        if let Some(Desc {
-                            kind: Kind::VDir { pos, .. },
-                            ..
-                        }) = self.files.get_mut(fd0)
-                        {
+                        if let Some(pos) = self.files.pos_mut(fd0) {
                             *pos = next;
                         }
                         v(bytes.len() as i64)
@@ -490,11 +486,7 @@ impl Process {
                 if !self.write(a[1], &bytes) {
                     return v(-EFAULT);
                 }
-                if let Some(Desc {
-                    kind: Kind::Dir { pos, .. },
-                    ..
-                }) = self.files.get_mut(fd0)
-                {
+                if let Some(pos) = self.files.pos_mut(fd0) {
                     *pos = next;
                 }
                 v(bytes.len() as i64)

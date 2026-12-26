@@ -181,28 +181,13 @@ impl Process {
         }
         self.switch_to(before);
         self.spawned.insert(pid, host);
-        self.threads.push(Thread {
-            tid: pid,
+        self.threads.push(Thread::new(
             pid,
-            ctx: Ctx {
-                x: [0; 31],
-                sp,
-                pc: entry,
-                nzcv: [false; 4],
-                v: [0; 32],
-                fpcr: 0,
-                fpsr: 0,
-                tpidr: 0,
-            },
-            clear_tid: 0,
-            wait: None,
-            resume_deadline: None,
-            exited: false,
-            tty_wait: false,
-            rerun: None,
-            sig: ThreadSig::default(),
-            sched: Default::default(),
-        });
+            pid,
+            Ctx::start(entry, sp),
+            ThreadSig::default(),
+            Default::default(),
+        ));
         self.poke();
         Ok(pid)
     }

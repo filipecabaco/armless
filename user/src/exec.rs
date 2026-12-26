@@ -220,13 +220,7 @@ impl Process {
         let pid = self.p.pid;
         self.take_off_cpus(|t| t.pid == pid && t.tid != me);
         if crate::mm::SharedMm::strong_count(&old) == 1 {
-            let refs = {
-                let mut m = old.borrow_mut();
-                m.destroy(&mut self.frames.borrow_mut());
-                m.take_refs()
-            };
-            self.settle_refs(refs);
-            self.trim_file_pages();
+            self.destroy_space(&old);
         }
         drop(old);
         // musl's loader finds $ORIGIN from /proc/self/exe, as for /usr/bin/java ->
@@ -257,14 +251,7 @@ impl Process {
         for fd in on_exec {
             self.close_fd(fd);
         }
-        let mut first = Ctx::save(cpu);
-        first.x = [0; 31];
-        first.v = [0; 32];
-        (first.fpcr, first.fpsr, first.tpidr) = (0, 0, 0);
-        first.nzcv = [false; 4];
-        first.sp = sp;
-        first.pc = entry;
-        first.load(cpu);
+        Ctx::start(entry, sp).load(cpu);
         self.release_vfork(pid);
         self.poke();
         v(0)

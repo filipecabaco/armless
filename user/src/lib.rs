@@ -72,7 +72,7 @@ use armless::cpu::{Cpu, Exit, StopReason};
 use armless::dev::fs::{Fs, Ino, ROOT};
 use armless::{Board, Host, Ram};
 
-use errno::{EFAULT, EINVAL, ETIMEDOUT};
+use errno::{EAGAIN, EFAULT, EINVAL, ETIMEDOUT};
 use files::Files;
 use host::Instant;
 pub use smp::Smp;
@@ -116,6 +116,20 @@ pub(crate) struct Ctx {
 }
 
 impl Ctx {
+    /// The registers a program starts with: at `entry`, its stack at `sp`, the rest zero
+    pub(crate) fn start(entry: u64, sp: u64) -> Ctx {
+        Ctx {
+            x: [0; 31],
+            sp,
+            pc: entry,
+            nzcv: [false; 4],
+            v: [0; 32],
+            fpcr: 0,
+            fpsr: 0,
+            tpidr: 0,
+        }
+    }
+
     pub(crate) fn save<H: Host>(cpu: &Cpu<H>) -> Ctx {
         let mut x = [0; 31];
         x.copy_from_slice(&cpu.x[..31]);
@@ -188,6 +202,25 @@ pub(crate) struct Thread {
     pub sched: sched::Sched,
 }
 
+impl Thread {
+    /// A thread that runs from `ctx`, waiting for nothing
+    pub(crate) fn new(tid: i64, pid: i64, ctx: Ctx, sig: ThreadSig, sched: sched::Sched) -> Thread {
+        Thread {
+            tid,
+            pid,
+            ctx,
+            clear_tid: 0,
+            wait: None,
+            resume_deadline: None,
+            exited: false,
+            tty_wait: false,
+            rerun: None,
+            sig,
+            sched,
+        }
+    }
+}
+
 /// What a syscall does to the thread that made it.
 pub(crate) enum Ret {
     Val(i64),
@@ -204,6 +237,25 @@ pub(crate) enum Ret {
     /// The thread ends (exit), with this exit code if it is the process's last
     ThreadExit(i32),
     GroupExit(i32),
+}
+
+impl Ret {
+    /// Parks until something changes, then runs the call again
+    pub(crate) fn wait() -> Ret {
+        Ret::Retry {
+            deadline: None,
+            on_timeout: 0,
+        }
+    }
+
+    /// `wait`, or EAGAIN for a call that never waits (`nonblock`)
+    pub(crate) fn wait_unless(nonblock: bool) -> Ret {
+        if nonblock {
+            Ret::Val(-EAGAIN)
+        } else {
+            Ret::wait()
+        }
+    }
 }
 
 /// Why exec failed: blobs of the filesystem to wait for (call it again once they arrived), or
@@ -393,7 +445,6 @@ pub struct Process {
     pub(crate) machine: Arc<armless::Machine>,
     /// The deadline the current call had when it was last parked (Thread::resume_deadline)
     pub(crate) resume_deadline: Option<Instant>,
-    /// Print every syscall to stderr.
     /// The machine's System V shared memory (shm.rs)
     pub(crate) shm: shm::Shm,
     /// The interval and POSIX timers, and the CPU time they count (timer.rs)
@@ -409,6 +460,7 @@ pub struct Process {
     /// SIGCHLD, and its `wait` and `waitid` never report them. Set it before the program runs; it
     /// holds for those that end after. Saved.
     pub reap_orphans: bool,
+    /// Print every syscall to stderr.
     pub trace: bool,
     /// With `trace`, only these system calls (empty: all of them)
     pub trace_only: Vec<u64>,
@@ -867,25 +919,13 @@ impl Process {
         };
         setup_cpu(cpu);
         p.sync_mmu(cpu);
-        let mut first = Ctx::save(cpu);
-        first.x = [0; 31];
-        first.v = [0; 32];
-        (first.fpcr, first.fpsr, first.tpidr) = (0, 0, 0);
-        first.sp = sp;
-        first.pc = entry;
-        p.threads.push(Thread {
-            tid: INIT,
-            pid: INIT,
-            ctx: first,
-            clear_tid: 0,
-            wait: None,
-            resume_deadline: None,
-            exited: false,
-            tty_wait: false,
-            rerun: None,
-            sig: ThreadSig::default(),
-            sched: Default::default(),
-        });
+        p.threads.push(Thread::new(
+            INIT,
+            INIT,
+            Ctx::start(entry, sp),
+            ThreadSig::default(),
+            Default::default(),
+        ));
         Ok(p)
     }
 
@@ -1036,10 +1076,15 @@ impl Process {
 
     /// Gives the address space back: everything in it, its frames zeroed.
     fn teardown(&mut self) {
+        self.destroy_space(&self.p.mm);
+    }
+
+    /// Gives back everything in the address space `mm`, whose last user is done with it.
+    pub(crate) fn destroy_space(&self, mm: &mm::SharedMm) {
         let refs = {
-            let mut mm = self.p.mm.borrow_mut();
-            mm.destroy(&mut self.frames.borrow_mut());
-            mm.take_refs()
+            let mut m = mm.borrow_mut();
+            m.destroy(&mut self.frames.borrow_mut());
+            m.take_refs()
         };
         self.settle_refs(refs);
         self.trim_file_pages();
@@ -2090,8 +2135,16 @@ fn dev_shm(fs: &mut Fs) {
 
 /// A whole file of the machine's filesystem, for exec (its blobs asked for when they aren't there).
 pub(crate) fn read_all(board: &Board, ino: Ino) -> Result<Vec<u8>, ExecError> {
-    match board.with_fs(|fs| files::got(fs.read_all(ino))) {
-        Some(files::Got::Ok(b)) => Ok(b),
+    exec_read(board, |fs| fs.read_all(ino))
+}
+
+/// What `read` gives of the machine's filesystem, for an exec: the blobs it needs are asked for.
+pub(crate) fn exec_read<T>(
+    board: &Board,
+    read: impl FnOnce(&mut Fs) -> armless::dev::fs::Res<T>,
+) -> Result<T, ExecError> {
+    match board.with_fs(|fs| files::got(read(fs))) {
+        Some(files::Got::Ok(v)) => Ok(v),
         Some(files::Got::Need(blobs)) => {
             board.want_blobs(&blobs);
             Err(ExecError::Need(blobs))

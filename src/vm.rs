@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use crate::board::{BoardHost, Host, Platform};
 use crate::cpu::Cpu;
-use crate::dev::{DeviceConfig, Devices, Event, Io};
+use crate::dev::{fs, DeviceConfig, Devices, Event, Io};
 use crate::ser::{R, W};
 use crate::smp::{Machine, SpinLock, MAX_CPUS};
 
@@ -53,6 +53,33 @@ impl Default for Config {
             devices: DeviceConfig::default(),
         }
     }
+}
+
+/// What is wrong with the guest's `path`, for the host.
+fn fs_error(path: &str, e: fs::Fail) -> String {
+    match e {
+        fs::Fail::Errno(n) => format!("{path}: errno {n}"),
+        fs::Fail::Need(b) => format!("{path}: needs blobs {b:?}"),
+    }
+}
+
+/// The directory `dirs` lead to (those of `path`), each made where it is missing.
+fn make_dirs<'a>(
+    fs: &mut fs::Fs,
+    path: &str,
+    dirs: impl Iterator<Item = &'a str>,
+    now: u64,
+) -> Result<fs::Ino, String> {
+    let mut dir = fs::ROOT;
+    for c in dirs {
+        dir = match fs.lookup(dir, c.as_bytes()) {
+            Ok(i) => i,
+            Err(_) => fs
+                .create(dir, c.as_bytes(), fs::S_IFDIR | 0o755, 0, 0, now)
+                .map_err(|e| fs_error(path, e))?,
+        };
+    }
+    Ok(dir)
 }
 
 /// A file's path and contents.
@@ -117,7 +144,7 @@ impl Board {
 
     /// Replace the filesystem with the tree in v86's `filesystem.json`.
     pub fn load_filesystem(&self, json: &[u8]) -> Result<(), String> {
-        let fs = crate::dev::fs::Fs::from_json(json)?;
+        let fs = fs::Fs::from_json(json)?;
         match self.devices.lock().p9() {
             Some((_, p)) => {
                 // The budget the host set (set_fs_cache, or DeviceConfig::fs_cache) before the tree came is
@@ -148,7 +175,7 @@ impl Board {
     /// through the 9p device (user mode: armless-user). None when the machine has no filesystem. A
     /// read of contents that haven't arrived fails with `Fail::Need`: ask for them with `want_blobs`,
     /// and `provide_blob` delivers them as for the 9p device.
-    pub fn with_fs<T>(&self, f: impl FnOnce(&mut crate::dev::fs::Fs) -> T) -> Option<T> {
+    pub fn with_fs<T>(&self, f: impl FnOnce(&mut fs::Fs) -> T) -> Option<T> {
         let mut d = self.devices.lock();
         let (_, p) = d.p9()?;
         Some(f(&mut p.fs))
@@ -189,7 +216,6 @@ impl Board {
         }
     }
 
-    /// Drop every loaded blob: what the guest reads next is fetched again.
     /// Change the 9p filesystem's budget for decompressed file contents (see
     /// `DeviceConfig::fs_cache`); what is over it is dropped now.
     pub fn set_fs_cache(&self, bytes: usize) {
@@ -221,7 +247,7 @@ impl Board {
     }
 
     /// The write budget and what is used of it, if one is set (`set_fs_write_limit`).
-    pub fn fs_write_budget(&self) -> Option<crate::dev::fs::WriteBudget> {
+    pub fn fs_write_budget(&self) -> Option<fs::WriteBudget> {
         self.with_fs(|fs| fs.write_budget()).flatten()
     }
 
@@ -229,30 +255,15 @@ impl Board {
     /// directories: how a host hands a guest its input. Write into a directory the guest has not
     /// looked at yet: its kernel caches what it has seen (cache=loose).
     pub fn fs_write_file(&self, path: &str, data: &[u8], mode: u32) -> Result<(), String> {
-        use crate::dev::fs;
         let mut d = self.devices.lock();
         let (_, p) = d.p9().ok_or("the machine has no filesystem")?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let err = |e: fs::Fail| match e {
-            fs::Fail::Errno(n) => format!("{path}: errno {n}"),
-            fs::Fail::Need(b) => format!("{path}: needs blobs {b:?}"),
-        };
+        let now = self.io.now();
+        let err = |e| fs_error(path, e);
         let parts: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
         let (name, dirs) = parts
             .split_last()
             .ok_or_else(|| format!("{path}: not a file path"))?;
-        let mut dir = fs::ROOT;
-        for c in dirs {
-            dir = match p.fs.lookup(dir, c.as_bytes()) {
-                Ok(i) => i,
-                Err(_) => {
-                    p.fs.create(dir, c.as_bytes(), fs::S_IFDIR | 0o755, 0, 0, now)
-                        .map_err(err)?
-                },
-            };
-        }
+        let dir = make_dirs(&mut p.fs, path, dirs.iter().copied(), now)?;
         let ino = match p.fs.lookup(dir, name.as_bytes()) {
             Ok(i) => {
                 p.fs.truncate(i, 0).map_err(err)?;
@@ -282,32 +293,16 @@ impl Board {
     /// does (absolute guest path): a host saves the guest starting a process for it. As with
     /// `fs_write_file`, make it where the guest has not looked yet.
     pub fn fs_mkdir(&self, path: &str) -> Result<(), String> {
-        use crate::dev::fs;
         let mut d = self.devices.lock();
         let (_, p) = d.p9().ok_or("the machine has no filesystem")?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let mut dir = fs::ROOT;
-        for c in path.split('/').filter(|c| !c.is_empty()) {
-            dir = match p.fs.lookup(dir, c.as_bytes()) {
-                Ok(i) => i,
-                Err(_) => {
-                    p.fs.create(dir, c.as_bytes(), fs::S_IFDIR | 0o755, 0, 0, now)
-                        .map_err(|e| match e {
-                            fs::Fail::Errno(n) => format!("{path}: errno {n}"),
-                            fs::Fail::Need(b) => format!("{path}: needs blobs {b:?}"),
-                        })?
-                },
-            };
-        }
+        let dirs = path.split('/').filter(|c| !c.is_empty());
+        make_dirs(&mut p.fs, path, dirs, self.io.now())?;
         Ok(())
     }
 
     /// The regular files under a guest directory, with paths relative to it: how a host takes
     /// back what a guest wrote (after the guest's `sync`). None if there is no such directory.
     pub fn fs_read_tree(&self, path: &str) -> Result<Option<Vec<FileContents>>, String> {
-        use crate::dev::fs;
         let mut d = self.devices.lock();
         let (_, p) = d.p9().ok_or("the machine has no filesystem")?;
         let Some(top) = p.fs.lookup_path(path) else {
@@ -339,6 +334,7 @@ impl Board {
         Ok(Some(out))
     }
 
+    /// Drop every loaded blob: what the guest reads next is fetched again.
     pub fn forget_blobs(&self) {
         if let Some((_, p)) = self.devices.lock().p9() {
             p.fs.forget_blobs();
@@ -544,7 +540,7 @@ impl Board {
     fn with_file<T>(
         &self,
         path: &str,
-        f: impl FnOnce(&mut crate::dev::fs::Fs, crate::dev::fs::Ino) -> crate::dev::fs::Res<T>,
+        f: impl FnOnce(&mut fs::Fs, fs::Ino) -> fs::Res<T>,
     ) -> Result<T, BootError> {
         let mut d = self.devices.lock();
         let Some((_, p)) = d.p9() else {
@@ -555,8 +551,8 @@ impl Board {
                 .ok_or_else(|| BootError::Fail(format!("{path}: not found")))?;
         match f(&mut p.fs, ino) {
             Ok(v) => Ok(v),
-            Err(crate::dev::fs::Fail::Need(b)) => Err(BootError::Need(b)),
-            Err(crate::dev::fs::Fail::Errno(e)) => {
+            Err(fs::Fail::Need(b)) => Err(BootError::Need(b)),
+            Err(fs::Fail::Errno(e)) => {
                 Err(BootError::Fail(format!("{path}: error {e}")))
             },
         }
@@ -1057,6 +1053,42 @@ pub fn load_state<H: Host>(
     loader.finish(board, cpus)
 }
 
+/// A snapshot's header: MAGIC, the RAM size, the CPU count (with ON_IMAGE) and the state's length.
+struct Header {
+    ram: u64,
+    cpus: usize,
+    on_image: bool,
+    meta: usize,
+}
+
+/// Its length in bytes.
+const HEADER: usize = 28;
+
+impl Header {
+    fn parse(b: &[u8]) -> Result<Header, String> {
+        if b.len() < HEADER {
+            return Err("truncated snapshot".into());
+        }
+        if &b[..8] != MAGIC {
+            return Err("not an armless snapshot (or one from an older version)".into());
+        }
+        let cpus = u32::from_le_bytes(b[16..20].try_into().unwrap());
+        Ok(Header {
+            ram: u64::from_le_bytes(b[8..16].try_into().unwrap()),
+            cpus: (cpus & !ON_IMAGE) as usize,
+            on_image: cpus & ON_IMAGE != 0,
+            // More than the address space holds (on wasm32) is a corrupt header, not a length to
+            // cut short
+            meta: usize::try_from(u64::from_le_bytes(b[20..28].try_into().unwrap()))
+                .map_err(|_| "corrupt snapshot")?,
+        })
+    }
+}
+
+fn no_memory(state: usize) -> String {
+    format!("no memory for the snapshot's {} MiB of state", state >> 20)
+}
+
 /// Splits a snapshot (decompressed, read from `data`) into its RAM and the rest: RAM goes into
 /// `image`, each page at its offset and the zero ones left as holes, so that `Ram::from_image` maps
 /// it; what is returned is the snapshot without its pages, marked as such: it restores only onto
@@ -1067,24 +1099,17 @@ pub fn load_state<H: Host>(
 pub fn split_state(data: &mut dyn std::io::Read, image: &std::fs::File) -> Result<Vec<u8>, String> {
     use std::os::unix::fs::FileExt;
     let e = |e: std::io::Error| e.to_string();
-    let mut head = [0u8; 28];
+    let mut head = [0u8; HEADER];
     data.read_exact(&mut head)
         .map_err(|_| "truncated snapshot")?;
-    if &head[..8] != MAGIC {
-        return Err("not an armless snapshot (or one from an older version)".into());
-    }
-    let ram = u64::from_le_bytes(head[8..16].try_into().unwrap());
-    let meta = u64::from_le_bytes(head[20..28].try_into().unwrap());
+    let Header { ram, meta, .. } = Header::parse(&head)?;
     if ram > crate::board::RAM_MAX {
         return Err("corrupt snapshot".into());
     }
     let mut out = head.to_vec();
     let cpus = u32::from_le_bytes(head[16..20].try_into().unwrap()) | ON_IMAGE;
     out[16..20].copy_from_slice(&cpus.to_le_bytes());
-    // A corrupt length is refused, not a capacity overflow or an abort for want of memory
-    let meta = usize::try_from(meta).map_err(|_| "corrupt snapshot")?;
-    out.try_reserve_exact(meta.min(META_RESERVE))
-        .map_err(|_| format!("no memory for the snapshot's {} MiB of state", meta >> 20))?;
+    out.try_reserve_exact(meta.min(META_RESERVE)).map_err(|_| no_memory(meta))?;
     // Read as it comes, not into `meta` zeroed bytes first: the length is the header's word
     let at = out.len();
     let read = std::io::Read::read_to_end(&mut std::io::Read::take(&mut *data, meta as u64), &mut out).map_err(e)?;
@@ -1121,9 +1146,7 @@ pub fn split_state(data: &mut dyn std::io::Read, image: &std::fs::File) -> Resul
 
 /// Whether `data` is a snapshot `split_state` made: one without pages, for RAM from its image.
 pub fn is_split_state(data: &[u8]) -> bool {
-    data.len() >= 28
-        && &data[..8] == MAGIC
-        && u32::from_le_bytes(data[16..20].try_into().unwrap()) & ON_IMAGE != 0
+    Header::parse(data).is_ok_and(|h| h.on_image)
 }
 
 enum Stage {
@@ -1157,13 +1180,49 @@ impl StateLoader {
         }
     }
 
+    /// The header is in: check that the snapshot is one for this machine, and make room for its
+    /// state, which comes next.
+    fn begin(&mut self, board: &Board, header: &[u8]) -> Result<Stage, String> {
+        let mem = &board.io.mem;
+        let Header { ram, cpus, on_image, meta } = Header::parse(header)?;
+        if ram != mem.len() {
+            return Err(format!(
+                "the snapshot was saved with {} MiB of RAM, this machine has {} MiB",
+                ram >> 20,
+                mem.len() >> 20
+            ));
+        }
+        if cpus > board.config.cpus {
+            return Err(format!(
+                "the snapshot was saved with {cpus} CPUs, more than this machine's {}",
+                board.config.cpus
+            ));
+        }
+        // Pages not in the snapshot are zero, which `finish` sees to without touching the ones
+        // that already are: a fresh machine's RAM is never committed beyond what the snapshot
+        // holds
+        self.written = vec![0; (mem.end().div_ceil(PAGE as u64) as usize).div_ceil(64)];
+        // A snapshot split from its RAM (`split_state`) restores onto that RAM's image, keeping
+        // its pages; any other zeroes the pages it lacks, the image's too (they would be another
+        // machine's memory)
+        if on_image && !mem.is_image() {
+            return Err("this snapshot's RAM is in an image: restore it onto RAM from that image".into());
+        }
+        self.fresh = mem.take_fresh() || on_image;
+        // Once, at its size: the state holds the files the guest wrote, and a buffer grown by
+        // doubling would need half as much again on top while it moves (and leave the old one in
+        // a wasm heap, which never shrinks)
+        self.buf.try_reserve_exact(meta.min(META_RESERVE)).map_err(|_| no_memory(meta))?;
+        Ok(Stage::Meta(meta))
+    }
+
     pub fn feed(&mut self, board: &Board, mut data: &[u8]) -> Result<(), String> {
         let mem = &board.io.mem;
         while !data.is_empty() {
             match self.stage {
                 Stage::Header | Stage::PageNumber | Stage::Meta(_) => {
                     let want = match self.stage {
-                        Stage::Header => 28,
+                        Stage::Header => HEADER,
                         Stage::PageNumber => 4,
                         Stage::Meta(n) => n,
                         _ => unreachable!(),
@@ -1173,9 +1232,7 @@ impl StateLoader {
                         // Past what the header earned (META_RESERVE): double, but never beyond
                         // what the state still lacks
                         let more = (want - self.buf.len()).min(self.buf.len().max(n));
-                        self.buf.try_reserve_exact(more).map_err(|_| {
-                            format!("no memory for the snapshot's {} MiB of state", want >> 20)
-                        })?;
+                        self.buf.try_reserve_exact(more).map_err(|_| no_memory(want))?;
                     }
                     self.buf.extend_from_slice(&data[..n]);
                     data = &data[n..];
@@ -1184,53 +1241,7 @@ impl StateLoader {
                     }
                     let b = std::mem::take(&mut self.buf);
                     self.stage = match self.stage {
-                        Stage::Header => {
-                            if &b[..8] != MAGIC {
-                                return Err(
-                                    "not an armless snapshot (or one from an older version)".into(),
-                                );
-                            }
-                            let ram = u64::from_le_bytes(b[8..16].try_into().unwrap());
-                            let cpus = u32::from_le_bytes(b[16..20].try_into().unwrap());
-                            let on_image = cpus & ON_IMAGE != 0;
-                            let ncpus = (cpus & !ON_IMAGE) as usize;
-                            // More than the address space holds (on wasm32) is a corrupt header, not
-                            // a length to cut short
-                            let meta =
-                                usize::try_from(u64::from_le_bytes(b[20..28].try_into().unwrap()))
-                                    .map_err(|_| "corrupt snapshot".to_string())?;
-                            if ram != mem.len() {
-                                return Err(format!(
-                                    "the snapshot was saved with {} MiB of RAM, this machine has {} MiB",
-                                    ram >> 20,
-                                    mem.len() >> 20
-                                ));
-                            }
-                            if ncpus > board.config.cpus {
-                                return Err(format!(
-                                    "the snapshot was saved with {ncpus} CPUs, more than this machine's {}",
-                                    board.config.cpus
-                                ));
-                            }
-                            // Pages not in the snapshot are zero, which `finish` sees to without
-                            // touching the ones that already are: a fresh machine's RAM is never
-                            // committed beyond what the snapshot holds
-                            self.written = vec![0; (mem.end().div_ceil(PAGE as u64) as usize).div_ceil(64)];
-                            // A snapshot split from its RAM (`split_state`) restores onto that
-                            // RAM's image, keeping its pages; any other zeroes the pages it lacks,
-                            // the image's too (they would be another machine's memory)
-                            if on_image && !mem.is_image() {
-                                return Err("this snapshot's RAM is in an image: restore it onto RAM from that image".into());
-                            }
-                            self.fresh = mem.take_fresh() || on_image;
-                            // Once, at its size: the state holds the files the guest wrote, and a
-                            // buffer grown by doubling would need half as much again on top while
-                            // it moves (and leave the old one in a wasm heap, which never shrinks)
-                            self.buf.try_reserve_exact(meta.min(META_RESERVE)).map_err(|_| {
-                                format!("no memory for the snapshot's {} MiB of state", meta >> 20)
-                            })?;
-                            Stage::Meta(meta)
-                        },
+                        Stage::Header => self.begin(board, &b)?,
                         Stage::Meta(_) => {
                             self.meta = b;
                             Stage::PageNumber

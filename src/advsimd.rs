@@ -6,7 +6,7 @@ use crate::board::Host;
 use crate::cpu::{Cpu, Event, Res};
 use crate::crypto;
 use crate::fp::{self, Float, Fpst, Round};
-use crate::simd::{elem, set_elem, vfp_expand_imm};
+use crate::simd::{by_type, elem, set_elem, vfp_expand_imm};
 
 #[inline(always)]
 fn sx(x: u64, esize: u32) -> i128 {
@@ -239,6 +239,14 @@ impl<H: Host> Cpu<H> {
         self.vreg[rd as usize] = if q { v } else { v & u64::MAX as u128 };
     }
 
+    /// FPSR.QC, which is cumulative, if a lane saturated (`qc`).
+    #[inline(always)]
+    fn saturated(&mut self, qc: bool) {
+        if qc {
+            self.sys.fpsr |= fp::QC;
+        }
+    }
+
     /// Run `f` with an FP status context; FPSR flags are written back.
     pub(crate) fn fpst_run<R>(&mut self, f: impl FnOnce(&mut Fpst) -> R) -> R {
         let mut fpsr = self.sys.fpsr;
@@ -461,9 +469,7 @@ impl<H: Host> Cpu<H> {
             };
             set_elem(&mut r, i, esize, v);
         }
-        if qc {
-            self.sys.fpsr |= fp::QC;
-        }
+        self.saturated(qc);
         self.vset(rd, r, q);
         Ok(())
     }
@@ -510,9 +516,6 @@ impl<H: Host> Cpu<H> {
             r
         });
         self.vset(rd, r, q || scalar);
-        if scalar {
-            self.vreg[rd as usize] &= ones(esize) as u128;
-        }
         Ok(())
     }
 
@@ -615,16 +618,8 @@ impl<H: Host> Cpu<H> {
             };
             set_elem(&mut r, i, wsize, v);
         }
-        if qc {
-            self.sys.fpsr |= fp::QC;
-        }
-        if scalar {
-            self.vreg[rd as usize] = r & ones(wsize) as u128;
-        } else if narrowing {
-            self.vset(rd, r, q);
-        } else {
-            self.vreg[rd as usize] = r;
-        }
+        self.saturated(qc);
+        self.vset(rd, r, q || !narrowing);
         Ok(())
     }
 
@@ -813,14 +808,8 @@ impl<H: Host> Cpu<H> {
                     };
                     set_elem(&mut r, base + i, esize, v);
                 }
-                if qc {
-                    self.sys.fpsr |= fp::QC;
-                }
-                if scalar {
-                    self.vreg[rd as usize] = r & ones(esize) as u128;
-                } else {
-                    self.vset(rd, r, q);
-                }
+                self.saturated(qc);
+                self.vset(rd, r, q || scalar);
                 return Ok(());
             },
             0b10011 => {
@@ -838,14 +827,8 @@ impl<H: Host> Cpu<H> {
             },
             _ => return Err(Event::undefined()),
         }
-        if qc {
-            self.sys.fpsr |= fp::QC;
-        }
-        if scalar {
-            self.vreg[rd as usize] = r & ones(esize) as u128;
-        } else {
-            self.vset(rd, r, q);
-        }
+        self.saturated(qc);
+        self.vset(rd, r, q || scalar);
         Ok(())
     }
 
@@ -863,8 +846,8 @@ impl<H: Host> Cpu<H> {
         let lanes = if scalar { 1 } else { (if q { 128 } else { 64 }) / esize };
         use MiscOp::*;
         let m = match (u, a_bit, opcode) {
-            (false, false, 0b11000) => Rint(Round::Nearest, false),
-            (false, false, 0b11001) => Rint(Round::MinusInf, false),
+            (false, false, 0b11000) => Rint(Round::Nearest),
+            (false, false, 0b11001) => Rint(Round::MinusInf),
             (false, false, 0b11010) => ToInt(Round::Nearest, false),
             (false, false, 0b11011) => ToInt(Round::MinusInf, false),
             (false, false, 0b11100) => ToInt(Round::TiesAway, false),
@@ -873,14 +856,14 @@ impl<H: Host> Cpu<H> {
             (false, true, 0b01101) => Cmp(1), // EQ 0
             (false, true, 0b01110) => Cmp(2), // LT 0
             (false, true, 0b01111) => Abs,
-            (false, true, 0b11000) => Rint(Round::PlusInf, false),
-            (false, true, 0b11001) => Rint(Round::Zero, false),
+            (false, true, 0b11000) => Rint(Round::PlusInf),
+            (false, true, 0b11001) => Rint(Round::Zero),
             (false, true, 0b11010) => ToInt(Round::PlusInf, false),
             (false, true, 0b11011) => ToInt(Round::Zero, false),
             (false, true, 0b11100) => Urecpe,
             (false, true, 0b11101) => Recpe,
             (false, true, 0b11111) => Recpx,
-            (true, false, 0b11000) => Rint(Round::TiesAway, false),
+            (true, false, 0b11000) => Rint(Round::TiesAway),
             (true, false, 0b11001) => RintCur(true),
             (true, false, 0b11010) => ToInt(Round::Nearest, true),
             (true, false, 0b11011) => ToInt(Round::MinusInf, true),
@@ -917,17 +900,11 @@ impl<H: Host> Cpu<H> {
             let mut r = 0u128;
             for i in 0..lanes {
                 let x = elem(a, i, esize);
-                let v =
-                    if esize == 32 { fp_misc::<f32>(st, m, x) } else { fp_misc::<f64>(st, m, x) };
-                set_elem(&mut r, i, esize, v);
+                set_elem(&mut r, i, esize, by_type!(sz, F => fp_misc::<F>(st, m, x)));
             }
             r
         });
-        if scalar {
-            self.vreg[rd as usize] = r & ones(esize) as u128;
-        } else {
-            self.vset(rd, r, q);
-        }
+        self.vset(rd, r, q || scalar);
         Ok(())
     }
 
@@ -970,11 +947,7 @@ impl<H: Host> Cpu<H> {
                     set_elem(&mut r, base + i, nsize, v);
                 }
             });
-            if scalar {
-                self.vreg[rd as usize] = r & ones(nsize) as u128;
-            } else {
-                self.vset(rd, r, q);
-            }
+            self.vset(rd, r, q || scalar);
             return Ok(());
         }
         // FCVTL: widen
@@ -1069,21 +1042,15 @@ impl<H: Host> Cpu<H> {
         let a_bit = size & 2 != 0;
         let esize = if sz { 64 } else { 32 };
         let (x, y) = (elem(a, 0, esize), elem(a, 1, esize));
-        let code = match (opcode, a_bit) {
-            (0b01100, false) => 0, // FMAXNMP
-            (0b01100, true) => 1,  // FMINNMP
-            (0b01101, false) => 2, // FADDP
-            (0b01111, false) => 3, // FMAXP
-            (0b01111, true) => 4,  // FMINP
+        let op = match (opcode, a_bit) {
+            (0b01100, false) => Fp3::MaxNmP,
+            (0b01100, true) => Fp3::MinNmP,
+            (0b01101, false) => Fp3::AddP,
+            (0b01111, false) => Fp3::MaxP,
+            (0b01111, true) => Fp3::MinP,
             _ => return Err(Event::undefined()),
         };
-        let r = self.fpst_run(|st| {
-            if esize == 32 {
-                pair_op::<f32>(st, code, x, y)
-            } else {
-                pair_op::<f64>(st, code, x, y)
-            }
-        });
+        let r = self.fpst_run(|st| fp3_lane(st, op, sz, x, y, 0));
         self.vreg[rd as usize] = r as u128;
         Ok(())
     }
@@ -1222,27 +1189,17 @@ impl<H: Host> Cpu<H> {
                     let x = elem(a, i, esize);
                     let v = if opcode == 0b11100 {
                         let xv = if u { x } else { crate::bits::sext(x, esize) as u64 };
-                        if esize == 32 {
-                            fp::from_int::<f32>(st, xv, !u, fbits).bits()
-                        } else {
-                            fp::from_int::<f64>(st, xv, !u, fbits).bits()
-                        }
+                        by_type!(esize == 64, F => fp::from_int::<F>(st, xv, !u, fbits).bits())
                     } else {
-                        if esize == 32 {
-                            fp::to_int(st, f32::from_bits64(x), esize, u, fbits, Round::Zero)
-                        } else {
-                            fp::to_int(st, f64::from_bits64(x), esize, u, fbits, Round::Zero)
-                        }
+                        by_type!(esize == 64, F => {
+                            fp::to_int(st, F::from_bits64(x), esize, u, fbits, Round::Zero)
+                        })
                     };
                     set_elem(&mut r, i, esize, v);
                 }
                 r
             });
-            if scalar {
-                self.vreg[rd as usize] = r & ones(esize) as u128;
-            } else {
-                self.vset(rd, r, q);
-            }
+            self.vset(rd, r, q || scalar);
             return Ok(());
         }
         let rshift = 2 * esize - immhb; // for right shifts: 1..esize
@@ -1276,14 +1233,8 @@ impl<H: Host> Cpu<H> {
                 };
                 set_elem(&mut r, base + i, esize, out);
             }
-            if qc {
-                self.sys.fpsr |= fp::QC;
-            }
-            if scalar {
-                self.vreg[rd as usize] = r & ones(esize) as u128;
-            } else {
-                self.vset(rd, r, q);
-            }
+            self.saturated(qc);
+            self.vset(rd, r, q || scalar);
             return Ok(());
         }
         if long {
@@ -1358,14 +1309,8 @@ impl<H: Host> Cpu<H> {
             };
             set_elem(&mut r, i, esize, v);
         }
-        if qc {
-            self.sys.fpsr |= fp::QC;
-        }
-        if scalar {
-            self.vreg[rd as usize] = r & ones(esize) as u128;
-        } else {
-            self.vset(rd, r, q);
-        }
+        self.saturated(qc);
+        self.vset(rd, r, q || scalar);
         Ok(())
     }
 
@@ -1405,31 +1350,22 @@ impl<H: Host> Cpu<H> {
             let lanes = if scalar { 1 } else { (if q { 128 } else { 64 }) / esize };
             let (a, d) = (self.v(rn), self.v(rd));
             let y = elem(self.v(rm), index, esize);
-            let code = match (u, opcode) {
-                (false, 0b0001) => 4u32, // FMLA
-                (false, 0b0101) => 5,    // FMLS
-                (false, 0b1001) => 11,   // FMUL
-                _ => 10,                 // FMULX
+            let op = match (u, opcode) {
+                (false, 0b0001) => Fp3::Fmla,
+                (false, 0b0101) => Fp3::Fmls,
+                (false, 0b1001) => Fp3::Mul,
+                _ => Fp3::Mulx,
             };
             let r = self.fpst_run(|st| {
                 let mut r = 0u128;
                 for i in 0..lanes {
                     let x = elem(a, i, esize);
                     let dd = elem(d, i, esize);
-                    let v = if esize == 32 {
-                        fp3::<f32>(st, code, x, y, dd)
-                    } else {
-                        fp3::<f64>(st, code, x, y, dd)
-                    };
-                    set_elem(&mut r, i, esize, v);
+                    set_elem(&mut r, i, esize, fp3_lane(st, op, sz, x, y, dd));
                 }
                 r
             });
-            if scalar {
-                self.vreg[rd as usize] = r & ones(esize) as u128;
-            } else {
-                self.vset(rd, r, q);
-            }
+            self.vset(rd, r, q || scalar);
             return Ok(());
         }
         let (index, rm) = match size {
@@ -1479,10 +1415,8 @@ impl<H: Host> Cpu<H> {
                 };
                 set_elem(&mut r, i, w, v);
             }
-            if qc {
-                self.sys.fpsr |= fp::QC;
-            }
-            self.vreg[rd as usize] = if scalar { r & ones(w) as u128 } else { r };
+            self.saturated(qc);
+            self.vreg[rd as usize] = r;
             return Ok(());
         }
         let lanes = if scalar { 1 } else { (if q { 128 } else { 64 }) / esize };
@@ -1508,14 +1442,8 @@ impl<H: Host> Cpu<H> {
             };
             set_elem(&mut r, i, esize, v);
         }
-        if qc {
-            self.sys.fpsr |= fp::QC;
-        }
-        if scalar {
-            self.vreg[rd as usize] = r & ones(esize) as u128;
-        } else {
-            self.vset(rd, r, q);
-        }
+        self.saturated(qc);
+        self.vset(rd, r, q || scalar);
         Ok(())
     }
 
@@ -1613,8 +1541,6 @@ impl<H: Host> Cpu<H> {
     }
 }
 
-/// Per-lane FP three-same operations, by the `Op` discriminant order used in
-/// `three_same_fp` (and 4/5/10/11 reused by the indexed forms).
 /// What an Advanced SIMD modified-immediate instruction (MOVI, MVNI, ORR, BIC, FMOV) does to
 /// each 64-bit half of Vd.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1689,7 +1615,7 @@ pub(crate) fn mod_imm_op(insn: u32) -> Option<ModImm> {
     })
 }
 
-/// The three-same floating-point operations (Advanced SIMD), numbered as `fp3` takes them.
+/// The three-same floating-point operations (Advanced SIMD), numbered as `fp3_helper` takes them.
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(u32)]
 pub(crate) enum Fp3 {
@@ -1774,11 +1700,7 @@ impl Fp3 {
 /// One lane of a three-same floating-point operation: `x` and `y` from Vn and Vm (or a pair),
 /// `d` the lane of Vd (the accumulator of FMLA and FMLS).
 pub(crate) fn fp3_lane(st: &mut Fpst, op: Fp3, double: bool, x: u64, y: u64, d: u64) -> u64 {
-    if double {
-        fp3::<f64>(st, op as u32, x, y, d)
-    } else {
-        fp3::<f32>(st, op as u32, x, y, d)
-    }
+    by_type!(double, F => fp3::<F>(st, op, x, y, d))
 }
 
 /// `fp3_lane` for compiled code: `op` is the operation, plus 256 for double precision.
@@ -1794,46 +1716,35 @@ pub(crate) fn fp3_helper(st: &mut Fpst, op: u32, x: u64, y: u64, d: u64) -> Opti
     ))
 }
 
-fn fp3<F: Float>(st: &mut Fpst, op: u32, x: u64, y: u64, d: u64) -> u64 {
+fn fp3<F: Float>(st: &mut Fpst, op: Fp3, x: u64, y: u64, d: u64) -> u64 {
     let (a, b, acc) = (F::from_bits64(x), F::from_bits64(y), F::from_bits64(d));
     let all = |t: bool| if t { ones(F::BITS) } else { 0 };
     match op {
-        0 | 2 => fp::maxmin_num(st, a, b, true).bits(), // MaxNm, MaxNmP
-        1 | 3 => fp::maxmin_num(st, a, b, false).bits(), // MinNm, MinNmP
-        4 => fp::muladd(st, acc, a, b).bits(),          // FMLA
-        5 => fp::muladd(st, acc, F::from_bits64(a.bits() ^ F::SIGN), b).bits(), // FMLS
-        6 | 8 => fp::add(st, a, b).bits(),              // Add, AddP
-        7 => fp::sub(st, a, b).bits(),
-        9 => fp::sub(st, a, b).bits() & !F::SIGN, // FABD
-        10 => fp::mulx(st, a, b).bits(),
-        11 => fp::mul(st, a, b).bits(),
-        12 => all(fp::cmp_eq(st, a, b)),
-        13 => all(fp::cmp_ge(st, a, b)),
-        14 => all(fp::cmp_gt(st, a, b)),
-        15 => all(fp::cmp_ge(st, a.absf(), b.absf())),
-        16 => all(fp::cmp_gt(st, a.absf(), b.absf())),
-        17 | 19 => fp::maxmin(st, a, b, true).bits(),
-        18 | 20 => fp::maxmin(st, a, b, false).bits(),
-        21 => fp::recip_step(st, a, b).bits(),
-        22 => fp::rsqrt_step(st, a, b).bits(),
-        _ => fp::div(st, a, b).bits(),
-    }
-}
-
-fn pair_op<F: Float>(st: &mut Fpst, code: u32, x: u64, y: u64) -> u64 {
-    let (a, b) = (F::from_bits64(x), F::from_bits64(y));
-    match code {
-        0 => fp::maxmin_num(st, a, b, true).bits(),
-        1 => fp::maxmin_num(st, a, b, false).bits(),
-        2 => fp::add(st, a, b).bits(),
-        3 => fp::maxmin(st, a, b, true).bits(),
-        _ => fp::maxmin(st, a, b, false).bits(),
+        Fp3::MaxNm | Fp3::MaxNmP => fp::maxmin_num(st, a, b, true).bits(),
+        Fp3::MinNm | Fp3::MinNmP => fp::maxmin_num(st, a, b, false).bits(),
+        Fp3::Fmla => fp::muladd(st, acc, a, b).bits(),
+        Fp3::Fmls => fp::muladd(st, acc, F::from_bits64(a.bits() ^ F::SIGN), b).bits(),
+        Fp3::Add | Fp3::AddP => fp::add(st, a, b).bits(),
+        Fp3::Sub => fp::sub(st, a, b).bits(),
+        Fp3::Abd => fp::sub(st, a, b).bits() & !F::SIGN,
+        Fp3::Mulx => fp::mulx(st, a, b).bits(),
+        Fp3::Mul => fp::mul(st, a, b).bits(),
+        Fp3::Cmeq => all(fp::cmp_eq(st, a, b)),
+        Fp3::Cmge => all(fp::cmp_ge(st, a, b)),
+        Fp3::Cmgt => all(fp::cmp_gt(st, a, b)),
+        Fp3::Acge => all(fp::cmp_ge(st, a.absf(), b.absf())),
+        Fp3::Acgt => all(fp::cmp_gt(st, a.absf(), b.absf())),
+        Fp3::Max | Fp3::MaxP => fp::maxmin(st, a, b, true).bits(),
+        Fp3::Min | Fp3::MinP => fp::maxmin(st, a, b, false).bits(),
+        Fp3::Recps => fp::recip_step(st, a, b).bits(),
+        Fp3::Rsqrts => fp::rsqrt_step(st, a, b).bits(),
+        Fp3::Div => fp::div(st, a, b).bits(),
     }
 }
 
 #[derive(Clone, Copy)]
 enum MiscOp {
-    Rint(Round, bool),
+    Rint(Round),
     RintCur(bool),
     ToInt(Round, bool),
     FromInt(bool),
@@ -1853,7 +1764,7 @@ fn fp_misc<F: Float>(st: &mut Fpst, op: MiscOp, x: u64) -> u64 {
     let a = F::from_bits64(x);
     let all = |t: bool| if t { ones(F::BITS) } else { 0 };
     match op {
-        MiscOp::Rint(r, exact) => fp::round_int(st, a, r, exact).bits(),
+        MiscOp::Rint(r) => fp::round_int(st, a, r, false).bits(),
         MiscOp::RintCur(exact) => {
             let m = st.rmode();
             fp::round_int(st, a, m, exact).bits()
@@ -1889,10 +1800,7 @@ fn urecpe(x: u32) -> u32 {
     if x & 0x8000_0000 == 0 {
         return 0xffff_ffff;
     }
-    let a = (x >> 23) as u64; // 9 bits: 256..511
-    let a = a * 2 + 1;
-    let b = (1u64 << 19) / a;
-    let est = b.div_ceil(2);
+    let est = fp::recip_estimate((x >> 23) as u64);
     ((est as u32) & 0x1ff) << 23
 }
 
@@ -1901,13 +1809,7 @@ fn ursqrte(x: u32) -> u32 {
     if x & 0xc000_0000 == 0 {
         return 0xffff_ffff;
     }
-    let a = (x >> 23) as u64; // 9 bits: 128..511
-    let a = if a < 256 { a * 2 + 1 } else { (((a >> 1) << 1) + 1) * 2 };
-    let mut b = 512u64;
-    while a * (b + 1) * (b + 1) < (1u64 << 28) {
-        b += 1;
-    }
-    let est = b.div_ceil(2);
+    let est = fp::rsqrt_estimate_exact((x >> 23) as u64);
     ((est as u32) & 0x1ff) << 23
 }
 
