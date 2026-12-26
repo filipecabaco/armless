@@ -106,6 +106,9 @@ jobs:
           OUT="$RUNNER_TEMP/guest" sh guest/build.sh
           node tests/js/run-bare.mjs "$RUNNER_TEMP/guest/tests.bin" -m 512 --no-jit
           node tests/js/run-bare.mjs "$RUNNER_TEMP/guest/tests.bin" -m 512 --jit-threshold 1 --jit-sync
+      # The browser's own WebAssembly engine, isolation and workers: the Chrome of the runner's image
+      - name: Bare-metal guest and user mode in Chrome (each form of compiled code)
+        run: node tests/js/chrome.mjs "$RUNNER_TEMP/guest"
       # armless.js's user-mode API (argv and env, exec options, reap_orphans, user_asleep_ms) on
       # armless.wasm: the test makes its programs as machine code and its filesystem in memory
       - name: User mode through armless.js
@@ -228,6 +231,17 @@ jobs:
             fi
             cat smp.log
           done
+      # For the native job, which boots them on arm64 hosts: the guest, and what QEMU printed for it
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-guest
+          retention-days: 3
+          path: |
+            build-linux/Image
+            build-linux/rootfs.cpio
+            build-linux/ref.txt
+            build-linux/smp.cpio
+            build-linux/smp-ref.txt
       - name: The snowglobe flow, natively (9p root, console, snapshot, restore; 1 and 2 CPUs)
         run: |
           gzip -9 -k -f build-linux/Image
@@ -265,6 +279,8 @@ jobs:
             echo "::error title=userspace (armless.js + JIT)::$(head -c 1500 js-diff.txt | tr -d '\r%' | tr '\n' ';')"
             exit 1
           fi
+      - name: Linux in Chrome (1 and 2 CPUs)
+        run: node tests/js/chrome.mjs --boot build-linux/Image build-linux/rootfs.cpio --expect ARMLESS-USERSPACE-OK
       - name: The snowglobe flow through armless.js (1, 2 and 4 CPUs; HTTP over fetch, port forwarding)
         run: |
           for n in 1 2 4; do
@@ -275,6 +291,47 @@ jobs:
             fi
             cat flow.log
           done
+
+  # Linux on arm64 hosts: compiled to their own code by the native JIT, and its instructions run as
+  # they are on their cores, where the runner gives virtualization
+  native:
+    name: native (${{ matrix.runner }})
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchain
+        run: rustup component add clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ". -> build"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-guest
+          path: build-linux
+      - name: With the native JIT, userspace and SMP match qemu-aarch64
+        run: sh tests/linux/native.sh build-linux jit
+      - name: On the host's own cores, userspace and SMP match qemu-aarch64
+        run: |
+          if sh tests/linux/native.sh build-linux probe; then
+            sh tests/linux/native.sh build-linux hv
+          elif [ $? = 3 ]; then
+            echo "::notice title=native (${{ matrix.runner }})::this runner has no virtualization: not run on its cores"
+          else
+            exit 1
+          fi
+      # The arm64 job has these for Linux
+      - name: Lints and unit tests with the hypervisor feature (Hypervisor.framework)
+        if: runner.os == 'macOS'
+        run: |
+          cargo clippy --release --all-targets --features hypervisor --workspace
+          cargo test --release --features hypervisor --workspace
 
   difftest:
     needs: packages

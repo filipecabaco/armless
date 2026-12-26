@@ -407,7 +407,9 @@ for armless 0.2.10 and older.
 ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the unit tests (with and
 without overflow checks), clippy natively and for wasm32, the KVM backend's lints, the wasm
 builds and `armless.js`'s user-mode tests, and a Linux job that boots a kernel and compares
-userspace and SMP output with qemu-aarch64, natively, with the native JIT and through `armless.js`. On pull requests,
+userspace and SMP output with qemu-aarch64, natively, with the native JIT and through `armless.js`.
+The self-test guest and that kernel also run in Chrome, and the kernel on arm64 Linux and macOS with
+the native JIT (and on the host's own cores, where the runner has virtualization). On pull requests,
 [`.github/workflows/bench.yml`](.github/workflows/bench.yml) runs the criterion benchmarks on the
 base and on the change, and comments with how they compare.
 
