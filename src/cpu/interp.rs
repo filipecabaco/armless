@@ -113,8 +113,8 @@ impl<H: Host> Cpu<H> {
         if off + 32 <= 0x1000 && self.excl_armed == 0 {
             let f = &self.fast[self.el as usize];
             let i = (va >> 12) as usize & (FAST_ENTRIES - 1);
-            if f.write_tag[i] == va >> 12 {
-                let a = crate::ram::fast_page(f.write_base[i]) + off;
+            if f.pages[i].write_tag == va >> 12 {
+                let a = crate::ram::fast_page(f.pages[i].write_base) + off;
                 let words = [v1 as u64, (v1 >> 64) as u64, v2 as u64, (v2 >> 64) as u64];
                 for (k, w) in words.into_iter().enumerate() {
                     self.ram_store(a + 8 * k as u64, 8, w);

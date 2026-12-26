@@ -739,6 +739,83 @@ test("a page's compiled code is kept in one module, unless jit_merge is off", as
   assert.ok(modules.false > 2, JSON.stringify(modules));
 });
 
+test("code that shares an entry of the small jump cache has its own in the large one, unless jit_large_tables is off", async () => {
+  const p = new Prog(), [a, b] = [0x100, 0x10120];
+  // add x0, x0, #1; ret
+  for (const at of [a, b]) p.put(at, new Uint8Array(new Uint32Array([0x91000400, 0xd65f03c0]).buffer));
+  p.arg(1, D(a));
+  p.arg(3, D(b));
+  p.li(11, 2_000_000);
+  p.li(0, 0);
+  p.code.push(0xd63f0020, 0xd63f0060, 0xf100056b, 0x54ffffa1); // blr x1; blr x3; subs x11, x11, #1; b.ne back 3
+  const files = filesystem({ calls: p.exit_x0().elf() }), entries = {};
+  for (const jit_large_tables of [undefined, true, false]) {
+    const vm = await run_calls({ jit_large_tables, jit_threshold: 64, filesystem: files }, 4_000_000);
+    entries[jit_large_tables] = vm.exports.armless_jit_stat(2);
+    vm.destroy();
+  }
+  assert.ok(entries.true * 20 < entries.false, `entries into compiled code: ${JSON.stringify(entries)}`);
+  assert.ok(entries.undefined * 20 < entries.false, `entries into compiled code: ${JSON.stringify(entries)}`);
+});
+
+/** What the modules compiled while `fn` runs are made of */
+async function compiled_bytes(fn) {
+  const { instantiate } = WebAssembly, seen = [];
+  WebAssembly.instantiate = (code, ...rest) => {
+    if (code.byteLength) seen.push(Buffer.from(code.slice(0)));
+    return instantiate.call(WebAssembly, code, ...rest);
+  };
+  try { await fn(); } finally { WebAssembly.instantiate = instantiate; }
+  return seen;
+}
+
+test("compiled code has branch hints, unless jit_hints is off", async () => {
+  for (const jit_hints of [undefined, true, false]) {
+    const seen = await compiled_bytes(async () => (await run_calls({ jit_hints, jit_threshold: 64 })).destroy());
+    assert.ok(seen.length > 0);
+    const hinted = seen.filter((b) => b.includes("metadata.code.branch_hint")).length;
+    assert.equal(hinted, jit_hints === false ? 0 : seen.length, `jit_hints: ${jit_hints}`);
+  }
+});
+
+test("compiled code finds the registers in the low memory, unless low_memory is off", async () => {
+  for (const low_memory of [undefined, true, false]) {
+    const seen = await compiled_bytes(async () => (await run_calls({ low_memory, jit_threshold: 64 })).destroy());
+    assert.ok(seen.length > 0);
+    // i32.const 0; i64.load align=3 offset=(LEB128): the offsets below 28 KiB, where the CPUs are
+    let low = 0;
+    for (const b of seen) {
+      for (let i = 0; (i = b.indexOf(Buffer.from([0x41, 0, 0x29, 3]), i)) >= 0; i += 4) {
+        const at = (b[i + 4] & 127) | ((b[i + 5] & 127) << 7);
+        if (b[i + 4] >= 128 && b[i + 5] < 128 && at >= 1024) low++;
+      }
+    }
+    assert.equal(low > 0, low_memory !== false, `low_memory: ${low_memory}: ${low}`);
+  }
+});
+
+test("code on more pages than predecode_mb keeps is never compiled; the default keeps 64 MiB", async () => {
+  const p = new Prog(), pages = 1700, rounds = 100; // 24 MiB: 1535 pages
+  for (let i = 0; i < pages; i++) p.put(0x100 + i * 0x1000, new Uint8Array(new Uint32Array([0x91000400, 0xd65f03c0]).buffer));
+  p.li(0, 0);
+  p.li(12, rounds);
+  const top = p.code.length;
+  p.arg(1, D(0x100));
+  p.li(11, pages);
+  // blr x1; add x1, x1, #4096; subs x11, x11, #1; b.ne back 3; subs x12, x12, #1
+  p.code.push(0xd63f0020, 0x91400421, 0xf100056b, 0x54ffffa1, 0xf100058c);
+  p.code.push((0x54000001 | (((top - p.code.length) & 0x7ffff) << 5)) >>> 0); // b.ne top
+  const files = filesystem({ calls: p.exit_x0().elf() }), compiled = {};
+  for (const predecode_mb of [undefined, 64, 24]) {
+    const vm = await run_calls({ predecode_mb, jit_threshold: 64, filesystem: files }, pages * rounds);
+    compiled[predecode_mb] = vm.exports.armless_jit_stat(0);
+    vm.destroy();
+  }
+  assert.ok(compiled[24] < 10, `modules compiled: ${JSON.stringify(compiled)}`);
+  assert.ok(compiled[64] > 100, `modules compiled: ${JSON.stringify(compiled)}`);
+  assert.ok(compiled.undefined > 100, `modules compiled: ${JSON.stringify(compiled)}`);
+});
+
 /** Runs /bin/calls to its end, with exit code `code`: its machine, stopped */
 async function run_calls(options, code = 15_000_000) {
   const vm = new Armless({

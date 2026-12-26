@@ -161,7 +161,7 @@ fn calls(c: &mut C, n: u64) {
 fn linked() -> Option<(C, u64, u64)> {
     // (not in the jump cache entry of CODE, which would drop it each time)
     const VA: u64 = 0x4000_5000;
-    assert_ne!(crate::jit::gen::jc_index(VA), crate::jit::gen::jc_index(CODE));
+    assert_ne!(crate::jit::gen::jc_index(VA, 4096), crate::jit::gen::jc_index(CODE, 4096));
     let mut c = C::new(16 << 20, TestHost::default());
     // The first GiB on itself; VA's page: valid, accessed, not global
     put(&c, TABLE, 1 | AF);
@@ -246,6 +246,40 @@ fn a_page_that_gets_hot_bit_by_bit_is_merged_into_one_module() {
         c.x[1] = PAGE;
         calls(&mut c, 100);
         assert_eq!(c.x[2], 0, "merge={merge}");
+    }
+}
+
+/// Two hot entries that share one place in the lookup table (and in the jump cache) both run compiled:
+/// each takes it from the other, and is found again.
+#[test]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-jit"))]
+fn entries_that_share_a_lookup_entry_both_run_compiled() {
+    use crate::jit::{gen::jc_index, hash, Jit};
+    const A: u64 = 0x20_0000;
+    // blr x1; blr x3; subs x11, x11, #1; b.ne .-12; hlt #1
+    const BOTH: [u32; 5] = [0xd63f_0020, 0xd63f_0060, 0xf100_056b, 0x54ff_ffa1, 0xd440_0020];
+    for large in [false, true] {
+        let mut c = C::new(16 << 20, TestHost::default());
+        let at = |pa: u64| (hash(Jit::key(pa, 1, true), 1 << 17), jc_index(pa, 1 << 15));
+        let b = (A + 0x1000..15 << 20).step_by(4).find(|&b| at(b) == at(A)).unwrap();
+        program(&c.machine, CODE, &BOTH);
+        program(&c.machine, A, &[0x9100_0442, RET]); // add x2, x2, #1; ret
+        program(&c.machine, b, &[0x9100_0842, RET]); // add x2, x2, #2; ret
+        if !c.enable_native_jit() {
+            return;
+        }
+        c.jit.set_large_tables(large);
+        c.jit.threshold = 4;
+        (c.x[1], c.x[3]) = (A, b);
+        for _ in 0..6 {
+            calls(&mut c, 100);
+        }
+        let (all, compiled) = (c.insn_count, c.jit.block_insns);
+        c.x[2] = 0;
+        calls(&mut c, 10_000);
+        assert_eq!(c.x[2], 30_000, "large={large}");
+        let interpreted = (c.insn_count - all) - (c.jit.block_insns - compiled);
+        assert!(interpreted < 1_000, "large={large}: {interpreted} instructions interpreted");
     }
 }
 

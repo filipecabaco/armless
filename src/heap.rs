@@ -252,6 +252,38 @@ fn refresh() {
     let _ = core::arch::wasm32::memory_grow::<0>(0);
 }
 
+/// The start of the linear memory is kept for what compiled code reads all the time: below the stack, which
+/// build-wasm.sh makes larger by as much (`-zstack-size`), so nothing else is there. WebAssembly's load
+/// instructions take a constant address, and V8 has an arm64 instruction for one below 32 KiB (an x64 one anywhere),
+/// where it takes three for one past that: 0.3 s of the 1.5 of a Postgres query.
+const LOW: std::ops::Range<usize> = 1024..192 << 10;
+/// Where the CPUs go, and one CPU's fast table (`FastTlb`), which only has to start below 32 KiB.
+pub const LOW_CPUS: usize = LOW.start;
+pub const LOW_TABLE: usize = 28 << 10;
+/// Where the next allocation goes (0: wherever dlmalloc has room), and the first byte not handed out yet: a second
+/// machine in this memory gets none of it.
+static LOW_NEXT: AtomicUsize = AtomicUsize::new(0);
+static LOW_FREE: AtomicUsize = AtomicUsize::new(LOW.start);
+
+/// Turn the use of the low memory off (`armless_low_memory`).
+pub fn no_low_memory() {
+    LOW_FREE.store(LOW.end, Relaxed);
+}
+
+/// An empty `Vec` with room for `n`, at `at` in the low memory if that is free and `n` of them fit before `end`.
+/// (Only the thread that makes the machine calls it, before there are others.)
+pub fn low<T>(at: usize, end: usize, n: usize) -> Vec<T> {
+    let fits = at >= LOW_FREE.load(Relaxed) && at + n * size_of::<T>() <= end && at.is_multiple_of(align_of::<T>());
+    if fits && n * size_of::<T>() > 0 {
+        LOW_NEXT.store(at, Relaxed);
+    }
+    let v = Vec::with_capacity(n);
+    LOW_NEXT.store(0, Relaxed);
+    v
+}
+
+pub const LOW_END: usize = LOW.end;
+
 pub struct Heap;
 
 // SAFETY: every method hands its arguments, under the contract of `GlobalAlloc`, to `System` (dlmalloc) or to a block
@@ -259,6 +291,11 @@ pub struct Heap;
 unsafe impl GlobalAlloc for Heap {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let low = LOW_NEXT.load(Relaxed);
+        if low != 0 {
+            LOW_FREE.store(low + layout.size(), Relaxed);
+            return std::ptr::with_exposed_provenance_mut(low);
+        }
         // A kept block has exactly this layout.
         let p = match kept(layout) {
             Some(p) => p,
@@ -286,6 +323,9 @@ unsafe impl GlobalAlloc for Heap {
 
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if (ptr as usize) < LOW.end {
+            return; // `low`'s: not handed out again
+        }
         let size = layout.size();
         count_down(size);
         if size >= RELEASE_MIN {
@@ -309,7 +349,7 @@ unsafe impl GlobalAlloc for Heap {
         // A block that grows is moved by an allocation, a copy and a free of this wrapper, not by dlmalloc: when it
         // cannot grow where it is, dlmalloc copies inside its lock into a new block (see `learn`), and std's own
         // fallback for an alignment above dlmalloc's allocates without `learn`.
-        if new_size > old || layout.align() > DLMALLOC_ALIGN {
+        if new_size > old || layout.align() > DLMALLOC_ALIGN || (ptr as usize) < LOW.end {
             // SAFETY: the caller's contract of `realloc`: `new_size` is nonzero and does not overflow when rounded up to
             // the alignment, `ptr` is a live block of `layout`, and the new block does not overlap it.
             unsafe {

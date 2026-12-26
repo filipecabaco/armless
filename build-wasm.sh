@@ -31,6 +31,9 @@ clang -c -Wall --target=wasm32 -O3 -nostdlib -fvisibility=hidden $cflags \
     -ffunction-sections -fdata-sections -DZSTDLIB_VISIBILITY="" \
     -o "$root/build/$name-zstd.o" "$root/lib/zstd/zstddeclib.c"
 
+# 1 MiB of stack, and below it the 192 KiB that src/heap.rs keeps for the CPUs (LOW)
+stack="-zstack-size=1245184"
+
 cd "$here"
 if [ "${SMP:-0}" = 1 ]; then
     # Separate target dir: std is rebuilt with different features.
@@ -40,7 +43,7 @@ if [ "${SMP:-0}" = 1 ]; then
     cargo rustc --release --lib --crate-type cdylib --target wasm32-unknown-unknown -Z build-std=std,panic_abort -- \
         -C link-args="--import-table --shared-memory --import-memory --max-memory=4294967296" \
         -C link-args="--export=__stack_pointer --export=__wasm_init_tls --export=__tls_size --export=__tls_align" \
-        -C link-args="$root/build/$name-zstd.o"
+        -C link-args="$stack $root/build/$name-zstd.o"
     cp "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/armless.wasm" "$root/build/$name.wasm"
 else
     extra=""
@@ -51,7 +54,7 @@ else
     cargo rustc --release -p armless-user --lib --crate-type cdylib --target wasm32-unknown-unknown $extra -- \
         -C target-feature=+bulk-memory \
         -C link-args="--import-table" \
-        -C link-args="$root/build/$name-zstd.o"
+        -C link-args="$stack $root/build/$name-zstd.o"
     cp "$root/build/wasm32-unknown-unknown/release/armless_user.wasm" "$root/build/$name.wasm"
 fi
 ls -l "$root/build/$name.wasm"

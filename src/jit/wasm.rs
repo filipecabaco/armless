@@ -66,6 +66,8 @@ pub struct Import {
 #[derive(Default)]
 pub struct Code {
     pub b: Vec<u8>,
+    /// Branches that nearly always go one way: where in `b`, and whether the `if` is taken.
+    pub hints: Vec<(usize, bool)>,
     /// The blocks, loops and ifs open here.
     pub depth: u32,
 }
@@ -90,6 +92,11 @@ impl Code {
         self.depth += 1;
         self.b.push(0x04);
         self.b.push(ty);
+    }
+    /// An `if` that is nearly always (`likely`) or hardly ever taken.
+    pub fn if_hint(&mut self, ty: u8, likely: bool) {
+        self.hints.push((self.b.len(), likely));
+        self.if_(ty);
     }
     pub fn else_(&mut self) {
         self.b.push(0x05);
@@ -340,6 +347,7 @@ pub fn module(
     code: &Code,
     shared: bool,
     link: bool,
+    hints: bool,
 ) -> Vec<u8> {
     let mut types: Vec<FuncType> = Vec::new();
     let mut type_of = |t: &FuncType| -> u32 {
@@ -413,6 +421,19 @@ pub fn module(
     for &(n, t) in locals {
         leb_u(&mut body, n as u64);
         body.push(t);
+    }
+    if hints && !code.hints.is_empty() {
+        let mut s = Vec::new();
+        name(&mut s, "metadata.code.branch_hint");
+        leb_u(&mut s, 1);
+        leb_u(&mut s, imports.len() as u64);
+        leb_u(&mut s, code.hints.len() as u64);
+        for &(at, likely) in &code.hints {
+            leb_u(&mut s, (body.len() + at) as u64);
+            leb_u(&mut s, 1);
+            s.push(likely as u8);
+        }
+        section(&mut out, 0, &s);
     }
     body.extend_from_slice(&code.b);
     body.push(0x0b);
@@ -563,7 +584,29 @@ mod tests {
     fn minimal_module_is_well_formed() {
         let mut c = Code::new();
         c.i32c(7);
-        let m = module(&[], &[], &c, false, false);
+        let m = module(&[], &[], &c, false, false, true);
         assert_eq!(&m[0..4], b"\0asm");
+    }
+
+    /// The hint names the `if` by its offset in the function's body, its locals included.
+    #[test]
+    fn a_branch_hint_is_at_the_offset_of_its_if() {
+        let mut c = Code::new();
+        c.i32c(1);
+        c.if_hint(EMPTY, false);
+        c.end();
+        c.i32c(7);
+        let locals = [(8, I64), (5, I32)];
+        // one function, number 0, one hint: at 5 (the locals) + 2 (i32.const 1), of one byte, 0: unlikely
+        let mut section = b"metadata.code.branch_hint".to_vec();
+        section.extend_from_slice(&[1, 0, 1, 7, 1, 0]);
+        let find = |m: &[u8]| m.windows(section.len()).position(|w| w == section);
+        let m = module(&[], &locals, &c, false, false, true);
+        let at = find(&m).expect("no hints");
+        // The body: its size, then what the offset counts from
+        let body = m.windows(5).position(|w| w == [2, 8, I64, 5, I32]).unwrap();
+        assert_eq!(m[body + 7], 0x04);
+        assert!(at < body, "the hints go before the code");
+        assert!(find(&module(&[], &locals, &c, false, false, false)).is_none());
     }
 }

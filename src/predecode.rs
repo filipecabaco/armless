@@ -13,7 +13,7 @@
 //!
 //! The ops of a page live in a slot of the cache of the CPU (`Cache`, `Jit::pre`), 16 KiB each, in memory that
 //! stays mapped for as long as the cache lives, so the loop can hold a pointer to them. The cache holds
-//! at most `MAX_SLOTS` slots (24 MiB) and, past that, gives the slot of the page that was used the longest
+//! at most `max_slots` slots (24 MiB by default) and, past that, gives the slot of the page that was used the longest
 //! ago to the next page. On unix the slots are packed in one arena reserved with `mmap` (nothing is resident
 //! until it is written), so a page that is only partly executed costs the host pages its decoded blocks
 //! touch, not 16 KiB; a slot given to another page is cleared by handing its whole host pages back. A slot's ops are dropped wherever the JIT's code is: a store to the page, an
@@ -30,8 +30,11 @@ use std::alloc::{handle_alloc_error, Layout};
 pub(crate) const PAGE_INSNS: usize = 1024;
 /// Ops in a slot: one per instruction, and the `End` that follows the last.
 pub(crate) const SLOT_OPS: usize = PAGE_INSNS + 1;
-/// Pages kept decoded (16 KiB each: 24 MiB); past that the slot of the page used the longest ago is reused.
-const MAX_SLOTS: usize = 1536;
+/// Pages kept decoded unless `set_limit` says otherwise (16 KiB each: 24 MiB); past that the slot of the page
+/// used the longest ago is reused, and the counts of its code start again from 0.
+const DEFAULT_SLOTS: usize = 1536;
+/// The most `set_limit` allows (64 MiB).
+const MAX_SLOTS: usize = 4096;
 /// Instructions decoded at once, at most, when the loop meets one that is not decoded yet.
 pub(crate) const BLOCK: usize = 64;
 pub(crate) const COUNT_MAX: u32 = 0xffff;
@@ -1105,7 +1108,7 @@ pub struct Cache {
     pub(crate) cur_base: u64,
     pub(crate) cur_slot: u32,
     pub(crate) cur_ptr: *mut Op,
-    /// Slots at most (`MAX_SLOTS`; a larger value is capped by `alloc`, the arena has no more).
+    /// Slots at most (a value past `MAX_SLOTS` is capped by `alloc`, the arena has no more).
     pub(crate) max_slots: usize,
     /// Statistics: pages decoded, pages dropped, pages evicted for want of a slot, full flushes, blocks of ops
     /// decoded and the instructions in them.
@@ -1131,7 +1134,7 @@ impl Cache {
             cur_base: u64::MAX,
             cur_slot: NONE,
             cur_ptr: std::ptr::null_mut(),
-            max_slots: MAX_SLOTS,
+            max_slots: DEFAULT_SLOTS,
             decoded: 0,
             dropped: 0,
             evictions: 0,

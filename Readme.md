@@ -126,7 +126,7 @@ vm.on("stop", ({ reason, code }) => console.log(reason, code)); // "exit", 0
 | `filesystem` | `{ json, baseurl }`: the 9p root's tree and where its blobs are fetched from |
 | `fs_cache_mb` | cap on decompressed file contents kept in the page (256 by default); the guest's page cache keeps what it uses often |
 | `fs_write_limit_mb` | cap on what the guest's writes to the filesystem keep in the page (none by default): a write past it fails in the guest. `vm.set_fs_write_limit(bytes)` changes it, from what is kept then |
-| `predecode_mb` | cap on the pre-decoded instructions each CPU keeps (24 by default), held for the life of the machine |
+| `predecode_mb` | cap on the pre-decoded instructions each CPU keeps (64 by default and at most, 24 with several CPUs), held for the life of the machine. Code is compiled once it has run often enough while kept, so a system with much code runs slower with less: Supabase's REST requests take about a quarter longer with 24 |
 | `initial_state` | a snapshot to restore (URL or bytes, zstd or not) |
 | `boot` | for a cold boot: `{ kernel, initrd, cmdline }` (`cmdline` defaults to `console=ttyS0`), or `{ raw, addr }` for a bare-metal binary; without `kernel`, the kernel and initrd under `/boot` in the filesystem |
 | `user` | user mode, instead of `boot`: `{ argv, env, cwd, cols, rows }`, a program started from the filesystem as execve would (by `PATH` in `env` when `argv[0]` has no slash; cwd `/` and 80x24 by default). One CPU only |
@@ -138,6 +138,9 @@ vm.on("stop", ({ reason, code }) => console.log(reason, code)); // "exit", 0
 | `jit`, `jit_threshold` | the wasm JIT on or off (default on) and how often a block runs before it is compiled (default 2048) |
 | `jit_link` | whether compiled pages go on in one another by WebAssembly tail calls, instead of returning to the run loop: by default where the browser has them (Chrome 112, Firefox 121, Safari 18.2), except Safari 27.0 to 27.2, which could crash on them |
 | `jit_merge` | whether a page's compiled code is kept in one module, compiled again when more of it gets hot, instead of in up to four (default on). Off, a page compiles less often and its code runs slower: Postgres queries by about a fifth |
+| `jit_hints` | whether compiled code tells the browser which branches are rare (WebAssembly's branch hints; one that doesn't know them ignores them), so that it lays out the code for the others (default on) |
+| `low_memory` | whether the CPU's registers and its table of pages are kept at the start of the machine's memory, where a browser reaches them with fewer instructions (default on) |
+| `jit_large_tables` | whether compiled code is found through larger tables, 3.5 MB instead of 0.5 (default on). Off, the entries of a program with much compiled code push one another out more often |
 | `jit_profile` | with `initial_state` and one CPU: a JIT profile (URL or bytes) of an earlier run of the same snapshot, from `vm.jit_profile()` or natively from `Runner::jit_profile`. Its code compiles in the background once the machine runs, instead of when it gets hot; a page that holds other code now is skipped |
 | `extenders` | extenders (URLs or bytes), from `vm.extender(name)` or natively from `--learn`: what earlier runs of a program (a kernel, a language's runtime) got compiled, known by what its code pages hold. Unlike a `jit_profile`, one works in any machine that runs the same build of the program, with or without a snapshot and on any number of CPUs, and several go together. One that can't be loaded is only a warning |
 | `autostart` | run as soon as it is set up (default true); otherwise call `run()` |
@@ -319,7 +322,7 @@ depend on it too) links no Cranelift).
   thread per CPU. Compiled pages go on in one another by tail calls (`ARMLESS_JIT_LINK=0`
   turns that off natively). In the browser a page's code stays in one module; natively a page
   may have up to four for a while, unless `ARMLESS_JIT_MERGE=1`, which makes long runs faster
-  and short ones slower.
+  and short ones slower. `ARMLESS_JIT_LARGE_TABLES=0` finds compiled code through smaller tables.
   Compiled code covers the integer instructions, SIMD&FP loads and stores, the common
   integer NEON operations, scalar floating point (inline when FPCR is as Linux runs it and
   the numbers are ordinary), and in-page indirect branches. Vector floating point runs lane
