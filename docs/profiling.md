@@ -210,8 +210,9 @@ none; 11 to 17 runs natively; an extender that has seen the very program it is t
 | Node: JSON | −9% | | |
 | Node: SHA-256, gzip | −16% | | |
 
-Learned in user mode and used in a Linux guest (a snapshot of the same Python at its prompt), the
-loop and JSON were 6% faster, about as much as such runs vary.
+Learned in user mode and used in a Linux guest (a snapshot of the same Python at its prompt, with the
+`jit_profile` its build would ship, in Node), they add to the profile, whose pages get the entry points
+extenders know as well as their own: a loop 14% faster, JSON 7%, asyncio 3% (medians of 4, 3 and 11 runs).
 
 Natively an extender adds only the 8 entry points nearest to the one that got hot: hot code waits for
 Cranelift, and with 32 the loop was 6% slower than with none, with 160 12%.

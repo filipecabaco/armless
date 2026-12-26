@@ -332,9 +332,9 @@ depend on it too) links no Cranelift).
   `Runner::jit_prewarm` compiles a profile's pages as soon as a machine restored from the
   same snapshot starts. A page that holds other code than when it was profiled is skipped.
 - **Extenders.** What runs of a program compiled, for any machine that runs the same build of it
-  (`extender.rs`). The first time a page gets hot, an extender that knows what it holds adds the
-  entry points earlier runs used, so that the page is compiled whole instead of a module at a
-  time. `armless-exec --learn python.ext ...` makes one or adds to it, `--extender python.ext`
+  (`extender.rs`). The first time a page gets hot, or a profile compiles it, an extender that knows what it holds
+  adds the entry points earlier runs used, so that the page is compiled whole instead of a module
+  at a time. `armless-exec --learn python.ext ...` makes one or adds to it, `--extender python.ext`
   uses it (`armless-run` has both, for a kernel and what runs on it), and `Vm::extend` takes them
   in Rust. They are data and only a hint: a wrong one costs time, never a wrong result.
 - **Hardware backends.** `ARMLESS_HV=1` with the `hypervisor` feature runs the CPUs on the
