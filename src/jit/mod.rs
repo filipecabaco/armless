@@ -202,6 +202,8 @@ pub struct Jit {
     pub hints: bool,
     /// Whether modules are compiled with `gen::Options::compact`.
     pub compact: bool,
+    /// `gen::Options::no_tail_calls`
+    pub no_tail_calls: bool,
     /// Whether the lookup table and the jump caches have their larger sizes (`set_large_tables`).
     large_tables: bool,
     /// Compiles are a profile's (`jit_prewarm`), so they wait for the ones code needs now.
@@ -331,6 +333,7 @@ impl Jit {
             large_tables,
             hints: true,
             compact: cfg!(target_arch = "wasm32"),
+            no_tail_calls: false,
             enabled: false,
             sync_compile: false,
             yielded: false,
@@ -414,6 +417,8 @@ impl Jit {
 
     /// Have compiled code go from module to module by itself (the host must know tail calls), or
     /// return to the run loop at every exit. Drops what is compiled.
+    ///
+    /// `no_tail_calls`: for a host without them, a module returns which one is next.
     pub fn set_link(&mut self, on: bool) {
         self.flush_all();
         self.jc_clear();
@@ -907,6 +912,7 @@ impl<H: Host> Cpu<H> {
             native,
             regs: self.jit.regs,
             compact: self.jit.compact,
+            no_tail_calls: self.jit.no_tail_calls,
         };
         let code = gen::translate_page_code(&layout, &words, &entries, options);
 
@@ -1329,7 +1335,13 @@ impl<H: Host> Cpu<H> {
         #[cfg(target_arch = "wasm32")]
         let status = unsafe {
             let f: extern "C" fn(i64) -> i32 = std::mem::transmute((SLOT_BASE + slot) as usize);
-            f(pc as i64)
+            let mut status = f(pc as i64);
+            // What compiled code found itself, where it can't make tail calls (`Options::no_tail_calls`)
+            while status >= SLOT_BASE as i32 {
+                let f: extern "C" fn(i64) -> i32 = std::mem::transmute(status as usize);
+                status = f(std::ptr::read_volatile(&raw const self.pc) as i64);
+            }
+            status
         };
         #[cfg(not(target_arch = "wasm32"))]
         let status = {

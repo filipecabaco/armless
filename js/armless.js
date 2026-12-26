@@ -199,6 +199,7 @@
       // Blocks compiled at once, to be marked ready once armless_run returns (not within it)
       const compiled = [];
       const table = new WebAssembly.Table({ element: "anyfunc", initial: msg.table_size });
+      const jit_functions = jit_table(table, msg.jit_refresh);
       let exports = null;
       const jit_imports = { m: memory, t: table };
       const env = {
@@ -218,7 +219,7 @@
           // which costs tens of ms in Safari
           try {
             const instance = new WebAssembly.Instance(new WebAssembly.Module(code), { e: jit_imports });
-            table.set(slot, instance.exports.f);
+            jit_functions.set(slot, instance.exports.f);
             compiled.push(slot);
             return 1;
           } catch {
@@ -228,7 +229,7 @@
           WebAssembly.instantiate(code, { e: jit_imports }).then((r) => {
             compiling--;
             try {
-              table.set(slot, r.instance.exports.f);
+              jit_functions.set(slot, r.instance.exports.f);
               exports.armless_jit_ready(slot);
             } catch (err) {
               crashed(err);
@@ -264,7 +265,7 @@
       if (!msg.jit_hints) exports.armless_jit_hints(0);
       if (!msg.jit_compact) exports.armless_jit_compact(0);
       if (!msg.large_tlb) exports.armless_large_tlb(0);
-      exports.armless_jit_link(msg.jit_link ? 1 : 0);
+      exports.armless_jit_link(msg.jit_link);
       exports.armless_jit_merge(msg.jit_merge ? 1 : 0);
       exports.armless_jit_config(msg.jit ? 1 : 0, msg.jit_threshold | 0);
       const mem32 = new Int32Array(memory.buffer);
@@ -282,6 +283,7 @@
           Atomics.sub(ctrl, 1, 1);
           continue;
         }
+        jit_functions.refresh();
         const woken = Atomics.load(mem32, wake);
         const t0 = now();
         const result = exports.armless_run(msg.budget);
@@ -321,24 +323,56 @@
     }
   }
 
+  /** How JIT modules go on in one another (`armless_jit_link`) */
+  const NO_LINKS = 0, TAIL_CALLS = 1, LOOP = 2;
+
   /**
-   * Whether JIT modules may go on in one another by tail calls (the `jit_link` option, by default where
-   * they work). WebKit of Safari 27.0 to 27.2 could crash on a tail call into another instance
+   * How they do for the `jit_link` option: by tail calls where they work, else each returns which one is next
+   * to a loop that calls it. WebKit of Safari 27.0 to 27.2 could crash on a tail call into another instance
    * (https://bugs.webkit.org/show_bug.cgi?id=325447), so not there.
    */
   function jit_links(option) {
-    if (option === false) return false;
+    if (option === false) return NO_LINKS;
+    if (option === "loop") return LOOP;
     // (module (type (func)) (func (type 0) (return_call 0)))
     const tail_calls = WebAssembly.validate(new Uint8Array(
       [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 18, 0, 11]));
-    if (option === true || !tail_calls) return tail_calls;
+    if (!tail_calls) return LOOP;
+    if (option === true) return TAIL_CALLS;
     const agent = globalThis.navigator?.userAgent ?? "";
-    return !(/\bVersion\/27\.[0-2]\b.*\bSafari\//.test(agent) || /\b(iPhone|CPU) OS 27_[0-2]\b/.test(agent));
+    return /\bVersion\/27\.[0-2]\b.*\bSafari\//.test(agent) || /\b(iPhone|CPU) OS 27_[0-2]\b/.test(agent) ? LOOP : TAIL_CALLS;
+  }
+
+  /** Whether compiled functions are put in the table again now and then (the `jit_refresh` option, `jit_table`) */
+  function jit_refreshes(option) {
+    return option ?? /\bFirefox\//.test(globalThis.navigator?.userAgent ?? "");
+  }
+
+  /**
+   * The compiled code in the function table. Firefox compiles a function quickly at first and better once it is
+   * hot, but what the table holds goes on into the quick one, which passes every call on: Postgres queries took
+   * 1.2 to 1.4 times as long. A function put there again is the better one, so with `refreshed` they all are,
+   * twice a second. (Also in the workers' source: it uses nothing around it.)
+   */
+  function jit_table(table, refreshed) {
+    const functions = new Map();
+    let last = 0;
+    return {
+      set(slot, f) {
+        table.set(slot, f);
+        if (refreshed) functions.set(slot, f);
+      },
+      refresh() {
+        if (!refreshed || performance.now() - last < 500) return;
+        for (const [slot, f] of functions) table.set(slot, f);
+        last = performance.now();
+      },
+    };
   }
 
   function worker_source() {
     return "var node_port = typeof self === 'undefined' ? require('worker_threads').parentPort : null;\n" +
-      "(" + vcpu_worker.toString() + ")(node_port);\n";
+      jit_table.toString() + "\n(" + vcpu_worker.toString() + ")(node_port);\n";
   }
 
   async function spawn_worker(on_message) {
@@ -631,6 +665,7 @@
       this.module = await compile(src);
       if (this.destroyed) return this;
       this.table = new WebAssembly.Table({ element: "anyfunc", initial: TABLE_SIZE });
+      this._jit_functions = jit_table(this.table, jit_refreshes(o.jit_refresh));
       const env = {
         __indirect_function_table: this.table,
         microtick: () => performance.now(),
@@ -677,7 +712,7 @@
       if (o.jit_hints === false) e.armless_jit_hints(0);
       if (o.jit_compact === false) e.armless_jit_compact(0);
       if (o.large_tlb === false) e.armless_large_tlb(0);
-      e.armless_jit_link(o.jit && jit_links(o.jit_link) ? 1 : 0);
+      e.armless_jit_link(o.jit ? jit_links(o.jit_link) : NO_LINKS);
       e.armless_jit_merge(o.jit_merge === false ? 0 : 1);
       e.armless_jit_config(o.jit ? 1 : 0, o.jit_threshold | 0);
       if (o.debug) {
@@ -1342,6 +1377,7 @@
     _slice() {
       this._timer = null;
       if (!this.running || this._held) return;
+      this._jit_functions?.refresh();
       try {
         this._run_slice();
       } catch (e) {
@@ -1401,7 +1437,8 @@
           stack_top: stack + STACK_SIZE, tls, ctrl: this._ctrl.buffer, stats: this._stats.buffer,
           time_origin: performance.timeOrigin, table_size: TABLE_SIZE,
           jit: this.options.jit, jit_threshold: this.options.jit_threshold | 0, budget: BUDGET,
-          jit_link: this.options.jit && jit_links(this.options.jit_link),
+          jit_link: this.options.jit ? jit_links(this.options.jit_link) : NO_LINKS,
+          jit_refresh: jit_refreshes(this.options.jit_refresh),
           jit_merge: this.options.jit_merge !== false,
           jit_large_tables: this.options.jit_large_tables !== false,
           jit_hints: this.options.jit_hints !== false,
@@ -1749,7 +1786,7 @@
     _jit_compile(slot, ptr, len) {
       const code = new Uint8Array(this.memory.buffer, ptr >>> 0, len >>> 0).slice();
       const p = WebAssembly.instantiate(code, { e: this._jit_imports }).then((r) => {
-        this.table.set(slot, r.instance.exports.f);
+        this._jit_functions.set(slot, r.instance.exports.f);
         this.exports.armless_jit_ready(slot);
       }, (err) => console.warn("armless: JIT module failed to compile: " + err))
         .finally(() => this._jit_pending.delete(p));
@@ -2214,7 +2251,7 @@
   Armless.private_host = private_host;
   Armless._web_options = web_options; // for tests
 
-  Armless._jit_links = jit_links; // (for its test)
+  Object.assign(Armless, { _jit_links: jit_links, _jit_refreshes: jit_refreshes, _jit_table: jit_table }); // (for their tests)
   root.Armless = Armless;
   if (typeof module === "object" && module.exports) module.exports = { Armless };
 })(typeof globalThis !== "undefined" ? globalThis : this);
