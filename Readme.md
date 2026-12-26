@@ -9,6 +9,9 @@ Rust; the host only provides time, file contents and the other end of network co
 into static sites that restore a running app in the visitor's browser in about a second.
 armless started as a fork of [v86](https://github.com/copy/v86).
 
+Coding agents can install [skills](skills/) for embedding armless and for its speed:
+`npx skills add filipecabaco/armless`.
+
 ## What it has
 
 - **CPU:** ARMv8-A at EL0 and EL1 with FP/AdvSIMD, AES/PMULL, SHA1, SHA256, SHA512, SHA3, SM3,
