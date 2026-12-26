@@ -200,6 +200,8 @@ pub struct Jit {
     /// Whether modules say which branches are rare (WebAssembly's branch hints), so that the browser keeps
     /// the slow paths out of the way of the others.
     pub hints: bool,
+    /// Whether modules are compiled with `gen::Options::compact`.
+    pub compact: bool,
     /// Whether the lookup table and the jump caches have their larger sizes (`set_large_tables`).
     large_tables: bool,
     /// Compiles are a profile's (`jit_prewarm`), so they wait for the ones code needs now.
@@ -328,6 +330,7 @@ impl Jit {
         Jit {
             large_tables,
             hints: true,
+            compact: cfg!(target_arch = "wasm32"),
             enabled: false,
             sync_compile: false,
             yielded: false,
@@ -903,6 +906,7 @@ impl<H: Host> Cpu<H> {
             max_block: MAX_BLOCK,
             native,
             regs: self.jit.regs,
+            compact: self.jit.compact,
         };
         let code = gen::translate_page_code(&layout, &words, &entries, options);
 
@@ -1274,6 +1278,7 @@ impl<H: Host> Cpu<H> {
             excl_armed: a(std::ptr::addr_of!(self.excl_armed)),
             limit: a(std::ptr::addr_of!(self.jit_limit) as *const u8),
             excl_addr: a(std::ptr::addr_of!(self.excl_addr) as *const u8),
+            excl_value: a(std::ptr::addr_of!(self.excl_value) as *const u8),
             tpidr_el0: a(std::ptr::addr_of!(self.sys.tpidr_el0) as *const u8),
             tpidr_el1: a(std::ptr::addr_of!(self.sys.tpidr_el1) as *const u8),
             tpidrro_el0: a(std::ptr::addr_of!(self.sys.tpidrro_el0) as *const u8),
@@ -1293,6 +1298,8 @@ impl<H: Host> Cpu<H> {
             read_tag: a(f.read_tag_ptr()),
             read_base: a(f.read_base_ptr()),
             write_tag: a(f.write_tag_ptr()),
+            read_add: a(f.read_add_ptr()),
+            write_add: a(f.write_add_ptr()),
             write_base: a(f.write_base_ptr()),
             jc_entries: self.jit.jc_entries(),
             fast_mask: self.fast[el as usize & 1].mask(),

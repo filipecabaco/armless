@@ -48,6 +48,8 @@ pub struct Layout {
     pub limit: u64,
     /// u64: physical address watched by the exclusive monitor.
     pub excl_addr: u64,
+    /// u64: what the load-exclusive saw there.
+    pub excl_value: u64,
     /// System registers translated inline (u64 each; DAIF is u32).
     pub tpidr_el0: u64,
     pub tpidr_el1: u64,
@@ -84,6 +86,9 @@ pub struct Layout {
     pub jc_entries: usize,
     /// Value: the slots of the fast TLB in use, less one (`FastTlb::mask`).
     pub fast_mask: usize,
+    /// `FastPage::read_add` and `write_add` of the fast TLB.
+    pub read_add: u64,
+    pub write_add: u64,
 }
 
 /// The entry for `pc` of a jump cache of `entries` (a power of two): 16 bytes each, the PC (u64::MAX:
@@ -172,13 +177,15 @@ const F1: u32 = 15;
 const F2: u32 = 16;
 /// Instructions run in this module that `insn_count` doesn't have yet.
 const CNT: u32 = 17;
+/// `insn_count` as `Gen::count` left it, with `Options::compact`.
+const TOTAL: u32 = 18;
 /// X0 to X30, then SP (`Gen::valid`): only code compiled with `Options::regs` uses them.
-const L_X: u32 = 18;
+const L_X: u32 = 19;
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) const LOCALS: &[(u32, u8)] = &[(8, I64), (5, I32), (4, I64)];
+pub(crate) const LOCALS: &[(u32, u8)] = &[(8, I64), (5, I32), (5, I64)];
 /// `LOCALS` for `Options::regs`.
-pub(crate) const LOCALS_REGS: &[(u32, u8)] = &[(8, I64), (5, I32), (4, I64), (32, I64)];
+pub(crate) const LOCALS_REGS: &[(u32, u8)] = &[(8, I64), (5, I32), (5, I64), (32, I64)];
 
 /// How the code is going to be compiled.
 #[derive(Clone, Copy, Debug)]
@@ -191,6 +198,8 @@ pub struct Options {
     /// Keep the general registers and SP in locals within a block (`LOCALS_REGS`), so that a read after
     /// a read or write loads nothing. The native JIT does it itself (`native::Cached`).
     pub regs: bool,
+    /// Fewer machine instructions a guest instruction, for the browser: see `Gen::compact`.
+    pub compact: bool,
 }
 
 /// What set the flags last in this block, whose operands are in F0 and F1 (a compare or an addition,
@@ -368,6 +377,8 @@ struct Gen<'a> {
     depth_top: u32,
     /// Extra structured-control nesting at the current emission point.
     nest: u32,
+    /// The block is in a loop of its own, for its branch back to its start.
+    self_loop: bool,
     options: Options,
     /// The page's instruction words, and those of the current block.
     words: &'a [u32],
@@ -459,9 +470,22 @@ impl Gen<'_> {
             self.c.i64c(n as i64);
             self.c.i64_add();
         }
+        if self.options.compact {
+            self.c.tee(TOTAL);
+        }
         self.c.i64_store(self.l.insn_count);
         self.c.i64c(0);
         self.c.set(CNT);
+    }
+
+    /// Push `insn_count`, right after `count`.
+    fn total(&mut self) {
+        if self.options.compact {
+            self.c.get(TOTAL);
+        } else {
+            self.c.i32c(0);
+            self.c.i64_load(self.l.insn_count);
+        }
     }
 
     /// cpu.pc = value on stack (emitted by `f`).
@@ -522,8 +546,7 @@ impl Gen<'_> {
         self.count(n);
         self.pc_at(delta);
         self.c.set(L_PC);
-        self.c.i32c(0);
-        self.c.i64_load(l.insn_count);
+        self.total();
         self.c.i32c(0);
         self.c.i64_load(l.limit);
         self.c.i64_lt_u();
@@ -534,7 +557,7 @@ impl Gen<'_> {
         // The budget and interrupts are checked on every back edge, a tight loop's included: a
         // guest's loop can't keep the thread past its slice, nor run on code a write dropped.
         // Back to this block's own start: its `loop $self`, no dispatch; elsewhere: $top's.
-        self.c.br_if(if delta == 0 { self.nest } else { self.depth_top + self.nest });
+        self.c.br_if(if delta == 0 && self.self_loop { self.nest } else { self.depth_top + self.nest });
         self.flush_flags();
         self.store_pc(|g| g.c.get(L_PC));
         self.c.i32c(STATUS_DONE);
@@ -958,12 +981,12 @@ impl Gen<'_> {
         self.tlb_probe(l.read_tag, size);
         self.c.if_hint(I64, true);
         {
-            self.host_addr(l.read_base);
+            let mem = self.data_addr(l.read_base);
             match size {
-                1 => self.c.i64_load8_u(l.mem),
-                2 => self.c.i64_load16_u(l.mem),
-                4 => self.c.i64_load32_u(l.mem),
-                _ => self.c.i64_load(l.mem),
+                1 => self.c.i64_load8_u(mem),
+                2 => self.c.i64_load16_u(mem),
+                4 => self.c.i64_load32_u(mem),
+                _ => self.c.i64_load(mem),
             }
         }
         self.c.else_();
@@ -982,13 +1005,13 @@ impl Gen<'_> {
         self.tlb_probe_unarmed(l.write_tag, size);
         self.c.if_hint(EMPTY, true);
         {
-            self.host_addr(l.write_base);
+            let mem = self.data_addr(l.write_base);
             self.c.get(DATA);
             match size {
-                1 => self.c.i64_store8(l.mem),
-                2 => self.c.i64_store16(l.mem),
-                4 => self.c.i64_store32(l.mem),
-                _ => self.c.i64_store(l.mem),
+                1 => self.c.i64_store8(mem),
+                2 => self.c.i64_store16(mem),
+                4 => self.c.i64_store32(mem),
+                _ => self.c.i64_store(mem),
             }
         }
         self.c.else_();
@@ -1009,11 +1032,11 @@ impl Gen<'_> {
         self.tlb_probe(l.read_tag, 2 * size);
         self.c.if_hint(EMPTY, true);
         {
-            self.host_addr(l.read_base);
+            let mem = self.data_addr(l.read_base);
             self.c.set(IDX);
             for (i, to) in [a, b].into_iter().enumerate() {
                 self.c.get(IDX);
-                let at = l.mem + (i as u32 * size) as u64;
+                let at = mem + (i as u32 * size) as u64;
                 if size == 4 {
                     self.c.i64_load32_u(at);
                 } else {
@@ -1042,12 +1065,12 @@ impl Gen<'_> {
         self.tlb_probe_unarmed(l.write_tag, 2 * size);
         self.c.if_hint(EMPTY, true);
         {
-            self.host_addr(l.write_base);
+            let mem = self.data_addr(l.write_base);
             self.c.set(IDX);
             for (i, from) in [a, b].into_iter().enumerate() {
                 self.c.get(IDX);
                 self.c.get(from);
-                let at = l.mem + (i as u32 * size) as u64;
+                let at = mem + (i as u32 * size) as u64;
                 if size == 4 {
                     self.c.i64_store32(at);
                 } else {
@@ -1084,7 +1107,7 @@ impl Gen<'_> {
     /// and those of the next page are the next index. Sets IDX.
     fn tlb_probe(&mut self, tags: u64, size: u32) {
         self.tlb_compare(tags, size);
-        self.c.i64_eq();
+        self.tlb_hit(size);
         self.below_4g(tags);
     }
 
@@ -1109,14 +1132,28 @@ impl Gen<'_> {
     fn tlb_probe_unarmed(&mut self, tags: u64, size: u32) {
         let l = *self.l;
         self.tlb_compare(tags, size);
-        self.c.i32c(0);
-        self.c.i32_load8_u(l.excl_armed);
-        self.c.i64_extend_i32_u();
-        self.c.i64c(56);
-        self.c.i64_shl();
-        self.c.i64_or();
-        self.c.i64_eq();
+        // With one CPU the monitor may stay armed over its own plain stores: whatever makes another thread run
+        // clears it, and a store-exclusive compares what is there with what the load-exclusive saw.
+        if !self.compact() || l.smp != 0 {
+            self.c.i32c(0);
+            self.c.i32_load8_u(l.excl_armed);
+            self.c.i64_extend_i32_u();
+            self.c.i64c(56);
+            self.c.i64_shl();
+            self.c.i64_or();
+        }
+        self.tlb_hit(size);
         self.below_4g(tags);
+    }
+
+    /// Push whether what `tlb_compare` pushed is a hit.
+    fn tlb_hit(&mut self, size: u32) {
+        if self.compact() {
+            self.c.i64c(0x1000 - size as i64);
+            self.c.i64_le_u();
+        } else {
+            self.c.i64_eq();
+        }
     }
 
     /// Push tag[idx] (sets IDX, idx = (VA >> 12) & fast_mask) and the page of the access's last byte.
@@ -1132,12 +1169,45 @@ impl Gen<'_> {
         self.c.tee(IDX);
         self.c.i64_load(tags);
         self.c.get(VA);
+        if self.compact() {
+            // The offset in the page, or more than that on another
+            self.c.i64_xor();
+            return;
+        }
         if size > 1 {
             self.c.i64c(size as i64 - 1);
             self.c.i64_add();
         }
-        self.c.i64c(12);
-        self.c.i64_shr_u();
+        if crate::cpu::page_tag(1) == 1 {
+            self.c.i64c(12);
+            self.c.i64_shr_u();
+        } else {
+            self.c.i64c(!0xfff);
+            self.c.i64_and();
+        }
+    }
+
+    /// Whether to emit what V8 makes the fewest machine instructions of. (With RAM above 4 GiB the entries have
+    /// to be looked at more closely.) Two thirds of what the processor can do goes into running the code of a
+    /// Postgres query, not into waiting, and a guest load or store was 16 instructions of about 15 a guest
+    /// instruction; so it is 11.
+    fn compact(&self) -> bool {
+        self.options.compact && self.l.banks == 0
+    }
+
+    /// Push the i32 address of the access at VA, for a load or store with the offset returned, whose page's
+    /// entry has its base at `bases`.
+    fn data_addr(&mut self, bases: u64) -> u64 {
+        if !self.compact() {
+            self.host_addr(bases);
+            return self.l.mem;
+        }
+        self.c.get(IDX);
+        self.c.i32_load(if bases == self.l.read_base { self.l.read_add } else { self.l.write_add });
+        self.c.get(VA);
+        self.c.i32_wrap_i64();
+        self.c.i32_add();
+        0
     }
 
     /// Push the i32 host offset (page base + VA & 0xfff), relative to `mem`.
@@ -1793,8 +1863,15 @@ impl Gen<'_> {
             self.c.i64c(!0xffc);
             self.c.i64_and();
             self.c.i64_eqz();
-            self.c.i32c(0);
-            self.c.i64_load(l.insn_count);
+            if self.options.compact && l.jc != 0 {
+                // Another page: $miss looks at the budget
+                self.c.get(T0);
+                self.c.set(L_PC);
+                self.c.i32_eqz();
+                self.c.br_if(self.depth_top - 1 + self.nest);
+                self.c.i32c(1);
+            }
+            self.total();
             self.c.i32c(0);
             self.c.i64_load(l.limit);
             self.c.i64_lt_u();
@@ -2023,6 +2100,9 @@ impl Gen<'_> {
             self.c.i64_extend_i32_u();
             self.c.i64_store(l.excl_addr);
             self.c.i32c(0);
+            self.c.get(T0);
+            self.c.i64_store(l.excl_value);
+            self.c.i32c(0);
             self.c.i32c(1);
             self.c.i32_store8(l.excl_armed);
             self.c.else_();
@@ -2033,7 +2113,7 @@ impl Gen<'_> {
             self.c.if_(EMPTY);
             self.host_addr(l.write_base);
             self.c.set(ST);
-            // ok = armed && same 64-byte granule
+            // ok = armed && same 64-byte granule && memory holds what the load-exclusive saw
             self.c.i32c(0);
             self.c.i32_load8_u(l.excl_armed);
             self.c.i32c(0);
@@ -2044,6 +2124,11 @@ impl Gen<'_> {
             self.c.i64c(!0x3f);
             self.c.i64_and();
             self.c.i64_eqz();
+            self.c.i32_and();
+            self.load_at_st(size);
+            self.c.i32c(0);
+            self.c.i64_load(l.excl_value);
+            self.c.i64_eq();
             self.c.i32_and();
             self.c.if_(EMPTY);
             self.store_at_st(size, |g| g.xr(rt));
@@ -3482,6 +3567,21 @@ impl Gen<'_> {
     }
 }
 
+/// Whether the last of a block's instructions is a direct branch to the first.
+fn goes_back_to_start(insns: &[u32]) -> bool {
+    let Some(&insn) = insns.last() else { return false };
+    let back = if insn & 0x7c00_0000 == 0x1400_0000 {
+        sext(field(insn, 0, 26) as u64, 26)
+    } else if insn & 0x7e00_0000 == 0x3600_0000 {
+        sext(field(insn, 5, 14) as u64, 14)
+    } else if insn & 0x7e00_0000 == 0x3400_0000 || insn & 0xff00_0010 == 0x5400_0000 {
+        sext(field(insn, 5, 19) as u64, 19)
+    } else {
+        return false;
+    };
+    back == 1 - insns.len() as i64
+}
+
 /// The instructions of the block starting at word `start` of a page.
 pub fn block_insns(words: &[u32], start: usize, max: usize) -> &[u32] {
     let mut end = start;
@@ -3515,6 +3615,7 @@ pub fn translate_page_code(
         entry_off: 0,
         depth_top: 0,
         nest: 0,
+        self_loop: true,
         options,
         words,
         insns: &[],
@@ -3550,7 +3651,14 @@ pub fn translate_page_code(
         g.c.end(); // block $e_i: entry i's code follows
         // loop $self: a branch back to the block's own start (a tight loop) goes here directly,
         // not through $top's dispatch (`goto`)
-        g.c.loop_(EMPTY);
+        g.insns = block_insns(words, e as usize / 4, options.max_block);
+        g.self_loop = !options.compact || goes_back_to_start(g.insns);
+        if g.self_loop {
+            g.c.loop_(EMPTY);
+        } else {
+            // (V8 looks for an interrupt at the head of every loop)
+            g.c.block(EMPTY);
+        }
         g.index = i;
         g.entry_off = e as i64;
         g.depth_top = n_entries - i as u32 + 1;
@@ -3558,7 +3666,6 @@ pub fn translate_page_code(
         g.valid = 0;
         (g.fused, g.flags) = (None, Flags::Either);
         g.base = g.c.depth;
-        g.insns = block_insns(words, e as usize / 4, options.max_block);
         translate_block(&mut g);
         g.c.end(); // $self (never reached: every block ends in a branch or a return)
     }

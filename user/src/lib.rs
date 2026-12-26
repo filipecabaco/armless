@@ -140,6 +140,8 @@ impl Ctx {
         cpu.sys.fpcr = self.fpcr;
         cpu.sys.fpsr = self.fpsr;
         cpu.sys.tpidr_el0 = self.tpidr;
+        // (Compiled code leaves the monitor alone at a plain store, `Gen::tlb_probe_unarmed`)
+        cpu.clear_exclusive();
     }
 }
 

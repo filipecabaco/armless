@@ -1152,6 +1152,13 @@ pub extern "C" fn armless_jit_hints(on: u32) {
     cpu().jit.hints = on != 0;
 }
 
+/// Whether the modules compiled from now on are made of what V8 needs the fewest machine instructions for
+/// (`gen::Options::compact`). On until turned off.
+#[no_mangle]
+pub extern "C" fn armless_jit_compact(on: u32) {
+    cpu().jit.compact = on != 0;
+}
+
 /// Whether the CPU's table of pages has 8192 entries or 4096 (`FastTlb::set_large`). On until turned off, before
 /// anything is compiled.
 #[no_mangle]

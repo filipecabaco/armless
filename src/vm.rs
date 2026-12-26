@@ -693,7 +693,7 @@ impl<P: Platform> Vm<P> {
         #[cfg(not(target_arch = "wasm32"))]
         let mut cpus = Vec::with_capacity(config.cpus);
         #[cfg(target_arch = "wasm32")]
-        let mut cpus = crate::heap::low(crate::heap::LOW_CPUS, crate::heap::LOW_TABLE, config.cpus);
+        let mut cpus = crate::heap::low_cpus(config.cpus);
         cpus.extend((0..config.cpus).map(|i| {
             Cpu::new_smp(
                 machine.clone(),
