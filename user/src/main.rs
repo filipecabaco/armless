@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use armless::extender::Extender;
 use armless::vm::Config;
 use armless::Ram;
 use armless_user::{ExecOptions, Process, Smp, Status, StdStreams};
@@ -48,9 +49,30 @@ fn usage() -> ! {
   --gpu              answer the program's connections to gpu.internal:7070 with this host's GPU
                      (armless-gpu's WebGPU compute protocol, on wgpu; a build with the gpu
                      feature). Without --net the program reaches the GPU and nothing else
+  --extender FILE    compile the program's code as FILE knows it (repeatable; with
+                     ARMLESS_JIT=native)
+  --learn FILE       when it stops, add the code it compiled to the extender FILE
   ARMLESS_EXEC_TRACE=1 prints every syscall, ARMLESS_EXEC_TRACE_NR=131,133 only those"
     );
     std::process::exit(2)
+}
+
+fn read_extender(file: &std::path::Path) -> Extender {
+    let data = std::fs::read(file).map_err(|e| e.to_string());
+    data.and_then(|d| Extender::read(&d))
+        .unwrap_or_else(|e| die(format!("{}: {e}", file.display())))
+}
+
+/// Adds what a run compiled to the extender in `file`, a new one named after the file if there is none.
+fn write_learned(file: &std::path::Path, pages: &[armless::jit::profile::Page]) {
+    let name = file.file_stem().unwrap_or_default().to_string_lossy();
+    let mut e = Extender::from_profile(&name, pages);
+    if file.exists() {
+        let new = std::mem::replace(&mut e, read_extender(file));
+        e.merge(&new);
+    }
+    std::fs::write(file, e.write()).unwrap_or_else(|e| die(format!("{}: {e}", file.display())));
+    eprintln!("armless-exec: {} knows {} pages", file.display(), e.code.len());
 }
 
 /// Answers the program's connections to gpu.internal:7070 with this host's GPU, in-process.
@@ -108,6 +130,8 @@ fn main() {
     let mut allow_private = false;
     let mut gpu = false;
     let mut reap_orphans = false;
+    let mut extenders: Vec<String> = Vec::new();
+    let mut learn: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1).peekable();
     while let Some(a) = args.peek().cloned() {
         if !a.starts_with('-') {
@@ -150,6 +174,8 @@ fn main() {
             "--hostname" => opts.hostname = Some(val()).filter(|h| !h.is_empty()),
             "--reap-orphans" => reap_orphans = true,
             "--env" => env.push(val()),
+            "--extender" => extenders.push(val()),
+            "--learn" => learn = Some(PathBuf::from(val())),
             "--spawn" => spawn = Some(val()),
             "--keys" => {
                 keys = Some(
@@ -184,6 +210,9 @@ fn main() {
     };
     let ram = Ram::mapped(mem_mb << 20).unwrap_or_else(|e| die(e));
     let (mut vm, _clock) = armless::runner::new_vm_on(config, Some(ram)).unwrap_or_else(|e| die(e));
+
+    let extenders: Vec<Extender> = extenders.iter().map(|f| read_extender(f.as_ref())).collect();
+    vm.extend(&extenders);
 
     // The filesystem, its blobs served from the directory by armless's native host
     let mut host: Option<Arc<armless::native::NativeHost>> = None;
@@ -429,6 +458,13 @@ fn main() {
     });
     drop(smp);
     p.park(&vm.cpus[0]);
+    if let Some(file) = &learn {
+        let mut pages = Vec::new();
+        for c in &vm.cpus {
+            armless::jit::profile::merge(&mut pages, &c.jit_profile(), usize::MAX);
+        }
+        write_learned(file, &pages);
+    }
     let insns: u64 = vm.cpus.iter().map(|c| c.insn_count).sum();
     let footprint = footprint();
     let threads = p.threads();

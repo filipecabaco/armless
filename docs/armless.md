@@ -34,6 +34,7 @@ config, notifications) and a legacy INTx line. The device tree marks the bus
 | `cpu.rs`, `a64.rs`, `advsimd.rs`, `crypto.rs`, `fp.rs`, `simd*.rs`, `mmu.rs`, `sysreg.rs` | the CPU: state, decode and execute, the MMU and system registers |
 | `predecode.rs`, `cpu/interp.rs` | the interpreter: each code page decoded once to ops, and the loop that runs them |
 | `jit/` | hot code pages translated to wasm (`gen.rs`): run as wasm in the browser, compiled to host code with Cranelift natively (`native.rs`, the default); `profile.rs` carries what a machine compiled to the next |
+| `extender.rs` | files that know a program's code by its contents, from earlier runs of it, so the JIT compiles its pages whole |
 | `cpu/hw.rs`, `cpu/hv.rs`, `cpu/kvm.rs` | the CPU in hardware (`hypervisor` feature): Hypervisor.framework, KVM |
 | `gic.rs`, `rtc.rs`, `smp.rs` | shared machine state, multi-CPU GIC, PSCI, TLB shootdowns |
 | `board.rs`, `dtb.rs`, `ram.rs` | the board's memory map and its device tree, guest RAM |

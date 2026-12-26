@@ -174,6 +174,7 @@ const CNT: u32 = 17;
 /// X0 to X30, then SP (`Gen::valid`): only code compiled with `Options::regs` uses them.
 const L_X: u32 = 18;
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const LOCALS: &[(u32, u8)] = &[(8, I64), (5, I32), (4, I64)];
 /// `LOCALS` for `Options::regs`.
 pub(crate) const LOCALS_REGS: &[(u32, u8)] = &[(8, I64), (5, I32), (4, I64), (32, I64)];

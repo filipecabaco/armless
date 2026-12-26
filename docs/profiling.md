@@ -192,3 +192,30 @@ literal, lane moves, widening shifts): compiled, none of them may call the inter
 results alone can't show it (the interpreter's are the same). `benchmark_guest_stays_compiled`
 (`tests/guest.rs`) runs the benchmark guest under the native JIT and checks what the JIT did:
 almost everything compiled, almost nothing interpreted, no failed compile.
+
+## Extenders
+
+Measured on 2026-12-26 on an Apple M5 Pro: programs started from cold in user mode, each with
+extenders learned only from the *other* programs of its language (medians of 5 runs, against
+none; 11 to 17 runs natively; an extender that has seen the very program it is timed on flatters itself).
+
+| | Node | Chrome 159 | native JIT |
+|---|---|---|---|
+| Python: nothing (startup) | −10% | −10% | −5% |
+| Python: a loop | −17% | −18% | 0% |
+| Python: JSON, regex, MD5 | −14% | −3% | −4% |
+| Python: asyncio, dataclasses | −8% | −8% | −3% |
+| Node: nothing (startup) | −27% | | |
+| Node: a loop | −16% | | |
+| Node: JSON | −9% | | |
+| Node: SHA-256, gzip | −16% | | |
+
+Learned in user mode and used in a Linux guest (a snapshot of the same Python at its prompt), the
+loop and JSON were 6% faster, about as much as such runs vary.
+
+Natively an extender adds only the 8 entry points nearest to the one that got hot: hot code waits for
+Cranelift, and with 32 the loop was 6% slower than with none, with 160 12%.
+
+What did not pay: compiling a known page sooner than others. When first run, or after a quarter
+of the usual count, Python's startup got up to 14% slower, for pages that this run never made
+worth it. The gain is in compiling a page whole, not early.

@@ -717,3 +717,54 @@ test("compiled pages go on in one another, unless jit_link is off", async () => 
   assert.ok(entries.true * 20 < entries.false, `entries into compiled code: ${JSON.stringify(entries)}`);
   assert.ok(entries.undefined * 20 < entries.false, `entries into compiled code: ${JSON.stringify(entries)}`);
 });
+
+/** Runs /bin/calls to its end: its machine, stopped */
+async function run_calls(options) {
+  const vm = new Armless({
+    wasm, memory_mb: 64, autostart: false, jit_threshold: 4096, filesystem: filesystem({ calls: calls_prog() }),
+    user: { argv: ["/bin/calls"] }, ...options,
+  });
+  await vm.ready;
+  const stopped = new Promise((r) => vm.on("stop", r));
+  vm.run();
+  assert.equal((await stopped).code, 15_000_000);
+  return vm;
+}
+
+test("an extender learned on one machine knows its code on another, wherever it is there", async () => {
+  const known = (vm) => vm.exports.armless_jit_stat(7);
+  const first = await run_calls({});
+  assert.equal(known(first), 0);
+  const learned = first.extender("calls");
+  first.destroy();
+  // Other RAM and arguments, so other addresses; as bytes, and next to one that knows nothing of it
+  const other = new Armless({ wasm, memory_mb: 64, autostart: false });
+  await other.ready;
+  const empty = other.extender("nothing");
+  other.destroy();
+  const vm = await run_calls({ memory_mb: 96, extenders: [empty, learned], user: { argv: ["/bin/calls", "x".repeat(9000)] } });
+  assert.ok(known(vm) > 0, "no page was known");
+  vm.destroy();
+  // Nothing to compile without the JIT
+  const off = await run_calls({ jit: false, extenders: [learned] });
+  assert.equal(known(off), 0);
+  off.destroy();
+});
+
+test("an extender that can't be had or read is a warning, and the others still count", async () => {
+  const first = await run_calls({});
+  const learned = first.extender("calls");
+  first.destroy();
+  const { warn } = console, warnings = [];
+  console.warn = (m) => warnings.push(m);
+  try {
+    const vm = await run_calls({ extenders: ["/nowhere/python.ext", new Uint8Array([1, 2, 3]), learned] });
+    assert.ok(vm.exports.armless_jit_stat(7) > 0);
+    vm.destroy();
+  } finally {
+    console.warn = warn;
+  }
+  assert.equal(warnings.length, 2, warnings.join("\n"));
+  assert.match(warnings[0], /extender: .*nowhere/);
+  assert.match(warnings[1], /not an extender/);
+});

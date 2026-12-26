@@ -138,6 +138,7 @@ vm.on("stop", ({ reason, code }) => console.log(reason, code)); // "exit", 0
 | `jit`, `jit_threshold` | the wasm JIT on or off (default on) and how often a block runs before it is compiled (default 2048) |
 | `jit_link` | whether compiled pages go on in one another by WebAssembly tail calls, instead of returning to the run loop: by default where the browser has them (Chrome 112, Firefox 121, Safari 18.2), except Safari 27.0 to 27.2, which could crash on them |
 | `jit_profile` | with `initial_state` and one CPU: a JIT profile (URL or bytes) of an earlier run of the same snapshot, from `vm.jit_profile()` or natively from `Runner::jit_profile`. Its code compiles in the background once the machine runs, instead of when it gets hot; a page that holds other code now is skipped |
+| `extenders` | extenders (URLs or bytes), from `vm.extender(name)` or natively from `--learn`: what earlier runs of a program (a kernel, a language's runtime) got compiled, known by what its code pages hold. Unlike a `jit_profile`, one works in any machine that runs the same build of the program, with or without a snapshot and on any number of CPUs, and several go together. One that can't be loaded is only a warning |
 | `autostart` | run as soon as it is set up (default true); otherwise call `run()` |
 | `debug` | off by default. On, the machine samples its memory every few seconds and where it moves (loaded, restored, a save), keeps the last 400 in `vm.debug.samples` and emits them as `memory` events; see `memory_report()` |
 
@@ -196,6 +197,8 @@ connections nobody accepts, and no tunnel takes, are refused.
 
 ### Calls
 
+- JIT: `jit_profile()` returns what this machine compiled, for the `jit_profile` option;
+  `extender(name)` the same as an extender, for `extenders`. Both on one CPU.
 - Input: `console_input(data)`, `console_resize(cols, rows)`, `serial_input(data)`.
 - Files: `provide_blob(name, data)` to preload a blob, `has_blob(name)`.
 - `connect(port)`: a connection into a server in the guest.
@@ -328,6 +331,12 @@ depend on it too) links no Cranelift).
   a machine compiled and ran, `jit::profile::merge` combines the profiles of many runs, and
   `Runner::jit_prewarm` compiles a profile's pages as soon as a machine restored from the
   same snapshot starts. A page that holds other code than when it was profiled is skipped.
+- **Extenders.** What runs of a program compiled, for any machine that runs the same build of it
+  (`extender.rs`). The first time a page gets hot, an extender that knows what it holds adds the
+  entry points earlier runs used, so that the page is compiled whole instead of a module at a
+  time. `armless-exec --learn python.ext ...` makes one or adds to it, `--extender python.ext`
+  uses it (`armless-run` has both, for a kernel and what runs on it), and `Vm::extend` takes them
+  in Rust. They are data and only a hint: a wrong one costs time, never a wrong result.
 - **Hardware backends.** `ARMLESS_HV=1` with the `hypervisor` feature runs the CPUs on the
   host's own cores where Hypervisor.framework (Apple silicon) or `/dev/kvm` (Linux arm64) is
   available, and falls back to the interpreter and JIT otherwise. See

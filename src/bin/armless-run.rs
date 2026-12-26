@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use armless::dev::{DeviceConfig, Event};
+use armless::extender::Extender;
 use armless::native::{HostOptions, NativeHost};
 use armless::runner::{self, Runner, Stopped};
 use armless::vm::{BootError, Config};
@@ -46,6 +47,9 @@ fn usage() -> ! {
                        (then stop), rather than at the timeout
   --restore FILE       start from a snapshot (made with the same -m, --smp and devices)
                        instead of booting
+  --extender FILE      compile what the guest runs as FILE knows it
+                       (repeatable; with ARMLESS_JIT=native)
+  --learn FILE         when the guest stops, add the code it compiled to the extender FILE
   --stats              print instruction count, speed and what the JIT did at exit
   --stats-json FILE    write the same as JSON to FILE (for scripts: bench/run.exs)
   --fallbacks          count, by opcode, the instructions compiled code hands back to the
@@ -92,6 +96,22 @@ fn die(msg: impl std::fmt::Display) -> ! {
     std::process::exit(1)
 }
 
+fn read_extender(file: &str) -> Extender {
+    Extender::read(&read_file(file)).unwrap_or_else(|e| die(format!("{file}: {e}")))
+}
+
+/// Adds what a run compiled to the extender in `file`, a new one named after the file if there is none.
+fn write_learned(file: &std::path::Path, pages: &[armless::jit::profile::Page]) {
+    let name = file.file_stem().unwrap_or_default().to_string_lossy();
+    let mut e = Extender::from_profile(&name, pages);
+    if file.exists() {
+        let new = std::mem::replace(&mut e, read_extender(&file.to_string_lossy()));
+        e.merge(&new);
+    }
+    std::fs::write(file, e.write()).unwrap_or_else(|e| die(format!("{}: {e}", file.display())));
+    eprintln!("armless-run: {} knows {} pages", file.display(), e.code.len());
+}
+
 fn main() {
     let mut kernel = None;
     let mut initrd = None;
@@ -117,6 +137,8 @@ fn main() {
     let mut stats = false;
     let mut stats_json: Option<PathBuf> = None;
     let mut fallbacks = false;
+    let mut extenders: Vec<String> = Vec::new();
+    let mut learn: Option<PathBuf> = None;
     let mut ncpus = 1usize;
 
     let mut args = std::env::args().skip(1);
@@ -155,6 +177,8 @@ fn main() {
             "--stats" => stats = true,
             "--stats-json" => stats_json = Some(PathBuf::from(val())),
             "--fallbacks" => fallbacks = true,
+            "--extender" => extenders.push(val()),
+            "--learn" => learn = Some(PathBuf::from(val())),
             "--smp" => ncpus = parse_num(&val()) as usize,
             _ => usage(),
         }
@@ -179,6 +203,9 @@ fn main() {
             c.jit.helper_hist.get_or_insert_with(Default::default);
         }
     }
+
+    let extenders: Vec<Extender> = extenders.iter().map(|f| read_extender(f)).collect();
+    vm.extend(&extenders);
 
     let mut blobs = None;
     if let Some(dir) = &fs_dir {
@@ -336,6 +363,9 @@ fn main() {
     };
     // Let the host thread print the last output.
     std::thread::sleep(Duration::from_millis(50));
+    if let Some(file) = &learn {
+        write_learned(file, &runner.jit_profile());
+    }
     if stats || stats_json.is_some() || fallbacks {
         let secs = start.elapsed().as_secs_f64();
         let n = runner.insn_count();

@@ -623,6 +623,22 @@ struct FsBoot {
 }
 
 impl<P: Platform> Vm<P> {
+    /// Has every CPU's JIT compile the pages `extenders` know with all the code they know in them, on
+    /// top of the ones given before.
+    pub fn extend(&mut self, extenders: &[crate::extender::Extender]) {
+        let mut known = (*self.cpus[0].jit.known).clone();
+        for (&hash, entries) in extenders.iter().flat_map(|e| &e.code) {
+            let all: &mut Vec<u16> = known.entry(hash).or_default();
+            all.extend_from_slice(entries);
+            all.sort_unstable();
+            all.dedup();
+        }
+        let known = Arc::new(known);
+        for c in &mut self.cpus {
+            c.jit.known = known.clone();
+        }
+    }
+
     /// `platform(i)` makes CPU `i`'s platform; `clock` is the wall clock in
     /// seconds (for file timestamps).
     pub fn new(
