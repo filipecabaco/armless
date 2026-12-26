@@ -1,12 +1,14 @@
 #!/usr/bin/env node
-// armless.js in a real Chrome, headless: what tests/js/run-bare.mjs and boot.mjs do under Node. The page
-// (chrome.html) runs each machine and sends back how it ended, so this needs Chrome and nothing else.
+// armless.js in a real browser: what tests/js/run-bare.mjs and boot.mjs do under Node. The page (browser.html)
+// runs each machine and sends back how it ended, so this needs the browser and nothing else.
 //
-//   node tests/js/chrome.mjs GUEST_DIR                     the self-test guest (guest/build.sh's OUT) in each
+//   node tests/js/browser.mjs GUEST_DIR                    the self-test guest (guest/build.sh's OUT) in each
 //                                                          form of compiled code, a user-mode program, the benchmark
-//   node tests/js/chrome.mjs --boot KERNEL INITRD [--expect TEXT]    boot Linux, with 1 and 2 CPUs
+//   node tests/js/browser.mjs --boot KERNEL INITRD [--expect TEXT]    boot Linux, with 1 and 2 CPUs
 //
-// Needs build/armless.wasm and build/armless-smp.wasm (build-wasm.sh). CHROME is the browser's program.
+// --browser is chrome (the default), firefox or safari: the first two headless, with a profile of their own;
+// Safari in a tab of the user's, which stays open. BROWSER_PROGRAM is the browser's program, if it isn't where
+// it usually is. Needs build/armless.wasm and build/armless-smp.wasm (build-wasm.sh).
 import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
@@ -18,6 +20,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
 const args = process.argv.slice(2);
 const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args.splice(i, 2)[1] : undefined; };
 const expect = opt("--expect") ?? "";
+const browser = opt("--browser") ?? "chrome";
 const boot = args[0] === "--boot" && args.shift();
 const LIMIT_MS = 10 * 60_000;
 
@@ -46,10 +49,13 @@ if (boot) {
     ["compiled", {}], ["compiled, jit_compact off", { jit_compact: false }], ["compiled, large_tlb off", { large_tlb: false }],
     ["compiled, low_memory off", { low_memory: false }], ["compiled, jit_merge off", { jit_merge: false }],
     ["compiled, jit_link off", { jit_link: false }],
+    ["compiled, linked by a loop", { jit_link: "loop", jit_refresh: true }],
   ]) add(`self-tests, ${name}`, { ...every, ...options }, (r) => passed(r) || compiled(r));
   add("self-tests, 2 CPUs", { ...suite, jit_threshold: 1, cpus: 2 }, passed);
-  for (const jit_compact of [true, false]) {
-    add(`exclusives in user mode, jit_compact ${jit_compact}`, { memory_mb: 64, jit_threshold: 64, jit_compact },
+  // (jit_link undefined: as the browser does best)
+  for (const jit_compact of [true, false]) for (const jit_link of [undefined, "loop"]) {
+    add(`exclusives in user mode, jit_compact ${jit_compact}${jit_link ? ", linked by a loop" : ""}`,
+      { memory_mb: 64, jit_threshold: 64, jit_compact, jit_link },
       (r) => compiled(r) || (r.stop.code !== 3_000_000 && JSON.stringify(r.stop)), true);
   }
   add("benchmark", { memory_mb: 512, boot: { raw: "/guest/bench.bin", addr: 0x200000 } },
@@ -86,27 +92,44 @@ const server = http.createServer(async (req, res) => {
 });
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 
-const known = [process.env.CHROME, "google-chrome", "google-chrome-stable", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"];
-const program = known.find((p) => p && spawnSync(p, ["--version"]).status === 0);
-if (!program) throw new Error("no Chrome: set CHROME to its program");
-console.log(spawnSync(program, ["--version"]).stdout.toString().trim());
-const profile = fs.mkdtempSync(path.join(os.tmpdir(), "armless-chrome-"));
-const chrome = spawn(program, [
-  "--headless=new", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-extensions",
-  "--disable-background-networking", "--disable-component-update", `http://127.0.0.1:${server.address().port}/tests/js/chrome.html`,
-], { stdio: ["ignore", "ignore", "pipe"] });
+const url = `http://127.0.0.1:${server.address().port}/tests/js/browser.html`;
+const profile = fs.mkdtempSync(path.join(os.tmpdir(), "armless-browser-"));
+const known = {
+  chrome: {
+    programs: ["google-chrome", "google-chrome-stable", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"],
+    args: [
+      "--headless=new", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-extensions",
+      "--disable-background-networking", "--disable-component-update", url,
+    ],
+  },
+  firefox: {
+    programs: ["firefox", "/Applications/Firefox.app/Contents/MacOS/firefox"],
+    args: ["--headless", "--no-remote", "--profile", profile, url],
+  },
+  // `open` has Safari show the page, and waits (-W) until Safari ends
+  safari: { programs: ["/usr/bin/open"], args: ["-W", "-a", "Safari", url] },
+}[browser];
+if (!known) throw new Error(`no browser ${browser}: chrome, firefox or safari`);
+const runs = (p) => (path.isAbsolute(p) ? fs.existsSync(p) : spawnSync(p, ["--version"]).status === 0);
+const program = process.env.BROWSER_PROGRAM ?? known.programs.find(runs);
+if (!program) throw new Error(`no ${browser}: set BROWSER_PROGRAM to its program`);
+const child = spawn(program, known.args, { stdio: ["ignore", "ignore", "pipe"] });
 let log = "";
-chrome.stderr.on("data", (b) => (log += b));
-const gone = new Promise((r) => chrome.on("exit", (code) => r({ error: `Chrome ended by itself (${code})` })));
+child.stderr.on("data", (b) => (log += b));
+const gone = new Promise((r) => {
+  child.on("error", (e) => r({ error: String(e) }));
+  child.on("exit", (code) => r({ error: `${browser} ended by itself (${code})` }));
+});
 const late = new Promise((r) => setTimeout(r, LIMIT_MS, { error: `not finished after ${LIMIT_MS / 60_000} minutes` }).unref());
 
 const end = await Promise.race([finished, gone, late]);
-if (chrome.exitCode === null) {
-  chrome.kill();
+if (end.agent) console.log(end.agent);
+if (child.exitCode === null) {
+  child.kill();
   await gone;
 }
 server.close();
-// (Chrome's other processes end a little after it, and write there until then)
+// (The browser's other processes end a little after it, and write there until then)
 for (let i = 0; i < 20 && fs.existsSync(profile); i++) {
   try { fs.rmSync(profile, { recursive: true, force: true }); } catch { await new Promise((r) => setTimeout(r, 250)); }
 }

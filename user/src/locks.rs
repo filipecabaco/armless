@@ -246,11 +246,11 @@ impl Process {
         let Some(s) = base.checked_add(start) else {
             return v(-EOVERFLOW);
         };
-        // A negative length is the bytes before the start
+        // A negative length is the bytes before the start (saturated, it starts below 0 too)
         let (s, e) = match len {
             0 => (s, u64::MAX as i128),
             l if l > 0 => (s, s as i128 + l as i128),
-            l => (s + l, s as i128),
+            l => (s.saturating_add(l), s as i128),
         };
         if s < 0 {
             return v(-EINVAL);

@@ -257,6 +257,11 @@ impl Files {
         Ok(fd)
     }
 
+    /// Whether `install` has no descriptor to give
+    pub fn full(&self) -> bool {
+        self.fds.len() >= NOFILE as usize
+    }
+
     /// Descriptor `fd` refers to description `d` (closing what it referred to).
     pub fn put(&mut self, fd: i32, d: u32, cloexec: bool) {
         self.close(fd);

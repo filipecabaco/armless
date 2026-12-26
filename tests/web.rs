@@ -245,6 +245,76 @@ fn websocket_inside_tls() {
     assert!(p.closed);
 }
 
+/// What a client sends right before its close_notify counts, in one segment with it.
+#[test]
+fn a_websockets_last_message_comes_before_its_clients_close() {
+    let message = [0x81, 0x82, 0, 0, 0, 0, b'h', b'i'];
+    let close = [0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8]; // 1000
+    for (sent, expected) in [(message.to_vec(), 1006), ([message, close].concat(), 1000)] {
+        let mut p = Pair::new("ws.example.org", None);
+        p.client
+            .writer()
+            .write_all(b"GET / HTTP/1.1\r\nHost: ws.example.org\r\nUpgrade: websocket\r\nSec-WebSocket-Key: k\r\n\r\n")
+            .unwrap();
+        p.pump();
+        let out = p.web.ws_accept("");
+        p.take(out);
+        p.events.clear();
+        p.client.writer().write_all(&sent).unwrap();
+        p.client.send_close_notify();
+        p.pump();
+        assert!(
+            matches!(&p.events[..], [
+                Event::WsMessage { text: true, data, .. },
+                Event::WsClose { code, .. },
+            ] if data == b"hi" && *code == expected),
+            "{:?}",
+            p.events
+        );
+        assert!(p.closed);
+        assert!(p.web.guest_eof().events.is_empty(), "closed once");
+    }
+}
+
+/// A close_notify ends what the client sends, not what it reads (RFC 8446 6.1).
+#[test]
+fn a_request_right_before_its_clients_close_is_answered() {
+    let mut p = Pair::new("example.com", None);
+    exchange(&mut p, "/");
+    p.client
+        .writer()
+        .write_all(b"GET /last HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .unwrap();
+    p.client.send_close_notify();
+    p.pump();
+    assert!(
+        matches!(&p.events[..], [Event::HttpRequest { url, .. }] if url == "https://example.com/last"),
+        "{:?}",
+        p.events
+    );
+    assert!(!p.closed, "the answer is still to come");
+    // The FIN that follows changes nothing, nor does anything sent after the close_notify
+    let out = p.web.guest_eof();
+    p.take(out);
+    let out = p.web.from_guest(&[23, 3, 3, 0, 1, 0], Some(&mut p.keys), &mut p.rng);
+    p.take(out);
+    assert!(!p.closed);
+    let out = p.web.respond(200, "OK", &[h("Content-Length", "2")]);
+    p.take(out);
+    let out = p.web.body(b"ok");
+    p.take(out);
+    let out = p.web.end();
+    p.take(out);
+    assert!(p.plain.ends_with(b"\r\n\r\nok"), "{}", String::from_utf8_lossy(&p.plain));
+    assert!(p.closed);
+    // With nothing to answer, it closes at once
+    let mut p = Pair::new("example.com", None);
+    exchange(&mut p, "/");
+    p.client.send_close_notify();
+    p.pump();
+    assert!(p.closed && p.events.is_empty());
+}
+
 #[test]
 fn plain_http_chunked_and_expect() {
     let mut web = Web::new(7, false, "fallback.test".into());

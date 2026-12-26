@@ -638,6 +638,7 @@ impl Process {
             };
             let refs = child.take_refs();
             self.settle_refs(refs);
+            self.shm_fork();
             crate::mm::SharedMm::new(child)
         };
         let parent = &self.threads[cur].sig;

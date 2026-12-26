@@ -106,9 +106,12 @@ jobs:
           OUT="$RUNNER_TEMP/guest" sh guest/build.sh
           node tests/js/run-bare.mjs "$RUNNER_TEMP/guest/tests.bin" -m 512 --no-jit
           node tests/js/run-bare.mjs "$RUNNER_TEMP/guest/tests.bin" -m 512 --jit-threshold 1 --jit-sync
-      # The browser's own WebAssembly engine, isolation and workers: the Chrome of the runner's image
+      # The browsers' own WebAssembly engines, isolation and workers: those of the runner's image (Safari in
+      # the native job)
       - name: Bare-metal guest and user mode in Chrome (each form of compiled code)
-        run: node tests/js/chrome.mjs "$RUNNER_TEMP/guest"
+        run: node tests/js/browser.mjs "$RUNNER_TEMP/guest"
+      - name: Bare-metal guest and user mode in Firefox
+        run: node tests/js/browser.mjs --browser firefox "$RUNNER_TEMP/guest"
       # armless.js's user-mode API (argv and env, exec options, reap_orphans, user_asleep_ms) on
       # armless.wasm: the test makes its programs as machine code and its filesystem in memory
       - name: User mode through armless.js
@@ -195,7 +198,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build-linux
-          key: linux-${{ env.LINUX_VERSION }}-${{ hashFiles('tests/linux/armless_defconfig', 'tests/linux/init.c', 'tests/linux/mkcpio.py') }}
+          key: linux-${{ env.LINUX_VERSION }}-${{ hashFiles('tests/linux/armless_defconfig', 'tests/linux/build.sh', 'tests/linux/init.c', 'tests/linux/mkcpio.py') }}
       - name: Build kernel and initramfs
         if: steps.kcache.outputs.cache-hit != 'true'
         run: |
@@ -268,6 +271,18 @@ jobs:
         run: |
           sh build-wasm.sh
           SMP=1 sh build-wasm.sh
+      # For Safari, in the native job: the modules, and the guest of the self-tests and the benchmark
+      - name: Build the bare-metal guest
+        run: OUT="$PWD/build-guest" OBJCOPY=aarch64-linux-gnu-objcopy sh guest/build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: browser-guest
+          retention-days: 3
+          path: |
+            build/armless.wasm
+            build/armless-smp.wasm
+            build-guest/tests.bin
+            build-guest/bench.bin
       - name: Userspace through armless.js with the JIT matches qemu-aarch64
         run: |
           node tests/js/boot.mjs --cmdline "console=ttyS0 rdinit=/init quiet" \
@@ -280,7 +295,9 @@ jobs:
             exit 1
           fi
       - name: Linux in Chrome (1 and 2 CPUs)
-        run: node tests/js/chrome.mjs --boot build-linux/Image build-linux/rootfs.cpio --expect ARMLESS-USERSPACE-OK
+        run: node tests/js/browser.mjs --boot build-linux/Image build-linux/rootfs.cpio --expect ARMLESS-USERSPACE-OK
+      - name: Linux in Firefox (1 and 2 CPUs)
+        run: node tests/js/browser.mjs --browser firefox --boot build-linux/Image build-linux/rootfs.cpio --expect ARMLESS-USERSPACE-OK
       - name: The snowglobe flow through armless.js (1, 2 and 4 CPUs; HTTP over fetch, port forwarding)
         run: |
           for n in 1 2 4; do
@@ -326,6 +343,15 @@ jobs:
           else
             exit 1
           fi
+      - uses: actions/download-artifact@v8
+        if: runner.os == 'macOS'
+        with:
+          name: browser-guest
+      - name: Bare-metal guest, user mode and Linux in Safari
+        if: runner.os == 'macOS'
+        run: |
+          node tests/js/browser.mjs --browser safari build-guest
+          node tests/js/browser.mjs --browser safari --boot build-linux/Image build-linux/rootfs.cpio --expect ARMLESS-USERSPACE-OK
       # The arm64 job has these for Linux
       - name: Lints and unit tests with the hypervisor feature (Hypervisor.framework)
         if: runner.os == 'macOS'

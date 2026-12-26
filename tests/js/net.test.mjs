@@ -188,6 +188,18 @@ test("allow_private lets them through, and allow decides alone", async () => {
   }
 });
 
+test("a fetch that throws, or gives no response or one read already, fails the request alone", async () => {
+  const read = new Response("hi");
+  await read.text();
+  const fetches = [() => { throw new Error("no"); }, async () => undefined, async () => read];
+  for (const [i, fetch] of fetches.entries()) {
+    const { vm, calls } = relay({ fetch });
+    await vm._http(1, "GET", "http://93.184.215.14/", [], new Uint8Array());
+    assert.ok(failed(calls, 1), `fetch ${i}`);
+    assert.equal(vm._web.size, 0);
+  }
+});
+
 test("WebSockets are checked the same way", async () => {
   const { vm, calls, sockets } = relay();
   vm._websocket(1, "ws://127.0.0.1:9000/", []);

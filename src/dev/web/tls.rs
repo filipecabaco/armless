@@ -368,6 +368,8 @@ enum State {
     /// Waiting for the client's Finished
     Finished,
     Open,
+    /// The client has sent its close_notify: it sends no more, and can still be sent to
+    Ended,
     Closed,
 }
 
@@ -402,7 +404,9 @@ pub struct Received {
     pub out: Vec<u8>,
     /// Decrypted application data
     pub data: Vec<u8>,
-    /// The client closed (or the handshake failed): close the connection
+    /// The client has finished sending, after `data`
+    pub ended: bool,
+    /// The connection failed (or the client gave it up): close it
     pub closed: bool,
 }
 
@@ -438,6 +442,10 @@ impl Tls {
             r.closed = true;
             return r;
         }
+        // What follows a close_notify is ignored (RFC 8446 6.1)
+        if self.state == State::Ended {
+            return r;
+        }
         self.incoming.extend_from_slice(bytes);
         let mut keys = keys;
         while self.incoming.len() >= 5 {
@@ -458,6 +466,11 @@ impl Tls {
             }
             if self.state == State::Closed {
                 r.closed = true;
+                return r;
+            }
+            if self.state == State::Ended {
+                self.incoming = Vec::new();
+                r.ended = true;
                 return r;
             }
         }
@@ -541,6 +554,10 @@ impl Tls {
                 }
             },
             APPDATA if self.state == State::Open => r.data.extend_from_slice(content),
+            // close_notify, whatever its level
+            ALERT if self.state == State::Open && content.get(1) == Some(&0) => {
+                self.state = State::Ended;
+            },
             ALERT => self.state = State::Closed,
             // Post-handshake messages (tickets, key updates we don't ask for): ignored
             _ => {},

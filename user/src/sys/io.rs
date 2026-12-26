@@ -469,32 +469,25 @@ impl Process {
             return v(-EBADF);
         };
         let (off, whence) = (a[1] as i64, a[2]);
-        match d.kind {
-            Kind::File { ino, pos } => {
-                let size =
-                    self.fs(|fs| fs.get(ino).map_or(0, |i| i.size)).unwrap_or(0) as i64;
-                let new = match whence {
-                    0 => off,
-                    1 => (pos as i64).checked_add(off).unwrap_or(-1),
-                    2 => size.checked_add(off).unwrap_or(-1),
-                    _ => return v(-EINVAL),
-                };
-                if new < 0 {
-                    return v(-EINVAL);
-                }
-                if let Some(pos) = self.files.pos_mut(fd0) {
-                    *pos = new as u64;
-                }
-                v(new)
-            },
-            Kind::Dir { .. } | Kind::VDir { .. } | Kind::Mem { .. } if whence == 0 && off >= 0 => {
-                if let Some(pos) = self.files.pos_mut(fd0) {
-                    *pos = off as u64;
-                }
-                v(off)
-            },
-            Kind::Null | Kind::Zero | Kind::Random | Kind::Out => v(0),
-            _ => v(-ESPIPE),
+        // (A /proc file or a directory has no end to go from)
+        let (pos, end) = match d.kind {
+            Kind::File { ino, pos } => (pos, self.fs(|fs| fs.get(ino).map_or(0, |i| i.size)).or(Some(0))),
+            Kind::Dir { pos, .. } | Kind::VDir { pos, .. } | Kind::Mem { pos, .. } => (pos, None),
+            Kind::Null | Kind::Zero | Kind::Random | Kind::Out => return v(0),
+            _ => return v(-ESPIPE),
+        };
+        let new = match whence {
+            0 => Some(off),
+            1 => (pos as i64).checked_add(off),
+            2 => end.and_then(|end| (end as i64).checked_add(off)),
+            _ => None,
+        };
+        let Some(new) = new.filter(|&n| n >= 0) else {
+            return v(-EINVAL);
+        };
+        if let Some(pos) = self.files.pos_mut(fd0) {
+            *pos = new as u64;
         }
+        v(new)
     }
 }

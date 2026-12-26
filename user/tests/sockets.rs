@@ -1000,3 +1000,55 @@ fn a_read_of_a_pipe_is_not_waiting_for_input() {
     assert!(matches!(status, Status::Idle(_)), "{status:?}");
     assert!(!proc.waiting_for_input(), "a pipe is not the terminal");
 }
+
+#[test]
+fn accept_with_no_descriptor_left_keeps_the_connection() {
+    let mut vm = machine();
+    let mut p = Prog::default();
+    p.put(0x200, &sa_in([127, 0, 0, 1], 9000)).put(0x300, b"hello");
+    p.sys(198, &[I(2), I(1), I(0)]).expect(3);
+    p.sys(200, &[I(3), D(0x200), I(16)]).expect(0);
+    p.sys(201, &[I(3), I(4)]).expect(0);
+    p.sys(198, &[I(2), I(1), I(0)]).expect(4);
+    p.sys(203, &[I(4), D(0x200), I(16)]).expect(0);
+    p.sys(64, &[I(4), D(0x300), I(5)]).expect(5);
+    // for (;;) if (dup(1) < 0) break;
+    let top = p.code.len();
+    p.sys(23, &[I(1)]);
+    let back = top as i64 - p.code.len() as i64;
+    p.code.push(0xb6f8_0000 | ((back as u32) & 0x3fff) << 5); // tbz x0, #63, top
+    p.expect(-24); // EMFILE
+    p.sys(202, &[I(3), I(0), I(0)]).expect(-24);
+    p.sys(57, &[I(100)]).expect(0);
+    p.sys(202, &[I(3), I(0), I(0)]).expect(100);
+    p.sys(63, &[I(100), D(0x340), I(5)]).expect(5);
+    p.out(0x340, 5);
+    // It says so before it waits for one
+    p.sys(202, &[I(3), I(0), I(0)]).expect(-24);
+    let mut p = start(&mut vm, p);
+    let (out, status) = run(&mut p, &mut vm);
+    ok(&status);
+    assert_eq!(out, b"hello");
+}
+
+#[test]
+fn a_udp_socket_connected_to_af_unspec_has_no_peer() {
+    let mut vm = machine();
+    let mut p = Prog::default();
+    p.put(0x200, &sa_in([127, 0, 0, 1], 9000)).put(0x220, &[0; 16]).put(0x300, b"x");
+    p.put(0x430, &16u32.to_le_bytes());
+    p.sys(198, &[I(2), I(2), I(0)]).expect(3);
+    p.sys(200, &[I(3), D(0x200), I(16)]).expect(0);
+    p.sys(198, &[I(2), I(2), I(0)]).expect(4);
+    p.sys(203, &[I(4), D(0x200), I(16)]).expect(0);
+    p.sys(205, &[I(4), D(0x440), D(0x430)]).expect(0); // getpeername
+    p.sys(203, &[I(4), D(0x220), I(16)]).expect(0);
+    p.sys(205, &[I(4), D(0x440), D(0x430)]).expect(-107); // ENOTCONN
+    p.sys(206, &[I(4), D(0x300), I(1), I(0), I(0), I(0)]).expect(-89); // EDESTADDRREQ
+    p.sys(206, &[I(4), D(0x300), I(1), I(0), D(0x200), I(16)]).expect(1);
+    // And may be given another
+    p.sys(203, &[I(4), D(0x200), I(16)]).expect(0);
+    p.sys(64, &[I(4), D(0x300), I(1)]).expect(1);
+    let mut p = start(&mut vm, p);
+    ok(&run(&mut p, &mut vm).1);
+}

@@ -57,7 +57,13 @@
   }
 
   (async () => {
-    const got = await download();
+    let got;
+    try {
+      got = await download();
+    } catch (e) {
+      for (const root of [page, second]) ArmlessMachine.fail(root, `could not download what it needs: ${e.message || e}`);
+      return;
+    }
     const [u, k] = await Promise.all([
       run("u", page, () => ({
         cpus: 1,

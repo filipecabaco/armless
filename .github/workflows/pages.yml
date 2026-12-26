@@ -29,6 +29,7 @@ on:
     paths:
       - "site/**"
       - "docs/**"
+      - "tests/fs/**"
       - "tests/linux/**"
       - "src/**"
       - "user/**"

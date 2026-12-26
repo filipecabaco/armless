@@ -241,6 +241,45 @@ fn response_bodies_are_read_however_they_are_framed() {
 }
 
 #[test]
+fn a_chunked_body_cut_short_is_an_error() {
+    let read = |reply: &'static [u8]| {
+        let (port, _) = server(reply);
+        let mut r = local()
+            .request("GET", &format!("http://127.0.0.1:{port}/"), &[], &[])
+            .unwrap();
+        let mut got = Vec::new();
+        let end = r.body.read_to_end(&mut got).map_err(|e| e.kind());
+        (got, end.map(|_| ()))
+    };
+    macro_rules! chunked {
+        ($body:literal) => {
+            concat!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", $body).as_bytes()
+        };
+    }
+    let cut = Err(io::ErrorKind::UnexpectedEof);
+    for (what, reply, got) in [
+        ("in a chunk", chunked!("5\r\nabc"), "abc"),
+        ("after a chunk's data", chunked!("3\r\nabc"), "abc"),
+        ("before a size", chunked!("3\r\nabc\r\n"), "abc"),
+        ("before any size", chunked!(""), ""),
+        ("in a size", chunked!("3\r\nabc\r\n1"), "abc"),
+        ("in a size that is 0 so far", chunked!("3\r\nabc\r\n0"), "abc"),
+        ("in a trailer", chunked!("3\r\nabc\r\n0\r\nX-T: 1"), "abc"),
+        ("between trailers", chunked!("3\r\nabc\r\n0\r\nX-T: 1\r\n"), "abc"),
+    ] {
+        assert_eq!(read(reply), (got.as_bytes().to_vec(), cut), "{what}");
+    }
+    // The last chunk is there: whole, with or without the empty line after it
+    for reply in [
+        chunked!("3\r\nabc\r\n0\r\n\r\n"),
+        chunked!("3\r\nabc\r\n0\r\n"),
+        chunked!("3\r\nabc\r\n0\r\nX-T: 1\r\n\r\n"),
+    ] {
+        assert_eq!(read(reply), (b"abc".to_vec(), Ok(())));
+    }
+}
+
+#[test]
 fn plain_http_through_a_proxy_uses_the_absolute_target_and_its_credentials() {
     let (port, got) = server(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nvia");
     let e = Egress {

@@ -74,6 +74,15 @@ test("a tunnel's data is consumed as its WebSocket sends it", async () => {
   assert.deepEqual(consumed, [[5, 2000], [5, 1000]]);
 });
 
+test("a tunnel whose URL can't be made is refused, whether its function throws or rejects", async () => {
+  const no_token = () => { throw new Error("no token"); };
+  const { vm, calls } = machine({ tunnels: [{ port: 5432, url: no_token }, { port: 5433, url: async () => no_token() }] });
+  open(vm, 5, "db.example", 5432);
+  open(vm, 6, "db.example", 5433);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(calls, [["armless_tcp_refuse", 5], ["armless_tcp_refuse", 6]]);
+});
+
 test("a restore ends the page's connections, and nothing late reaches a new one of the same id", async () => {
   const sockets = [];
   class FakeSocket {

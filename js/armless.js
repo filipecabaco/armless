@@ -1497,7 +1497,7 @@
         case "stop":
           if (!this.stopped && !this.destroyed) {
             this.exports.armless_smp_stop();
-            this._stopped(msg.result);
+            this._stopped(msg.result, { pc: msg.pc });
           }
           break;
       }
@@ -1992,6 +1992,8 @@
           // A range of the server's bytes, not the browser's cache's (RANGE_CACHE)
           ...(h.has("range") ? { cache: RANGE_CACHE } : {}),
         });
+        // (The `fetch` option may be anyone's)
+        if (!response) throw new Error("no response");
       } catch (err) {
         return fail(`the browser could not fetch ${target} (the server must allow CORS): ${err}`);
       }
@@ -2035,8 +2037,8 @@
       this._http_respond(id, response.status || 200, response.statusText || "OK", pairs);
       this._settle();
       if (response.body) {
-        const reader = response.body.getReader();
         try {
+          const reader = response.body.getReader(); // (throws when it has been read already)
           for (;;) {
             const { value, done } = await reader.read();
             if (done) break;
@@ -2059,7 +2061,7 @@
     _tunnel(conn, url) {
       conn.hold();
       // A function gives each connection its own URL (a fresh access token, say)
-      Promise.resolve(typeof url === "function" ? url({ host: conn.host, port: conn.port }) : url).then(
+      Promise.resolve().then(() => (typeof url === "function" ? url({ host: conn.host, port: conn.port }) : url)).then(
         (u) => this._tunnel_open(conn, u),
         () => { conn.refuse(); this._poke(); },
       );

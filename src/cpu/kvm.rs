@@ -9,6 +9,7 @@
 use super::hw::{Backend, HwVcpu, Reg};
 use super::*;
 use crate::sysreg::{self as sr};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -110,6 +111,8 @@ fn new_vm() -> Result<(i32, usize), String> {
     if kvm < 0 {
         return Err(format!("/dev/kvm: {}", std::io::Error::last_os_error()));
     }
+    // SAFETY: just opened, and owned here alone; a VM keeps what it needs of it
+    let _close = unsafe { OwnedFd::from_raw_fd(kvm) };
     let e = |what: &str, r: std::io::Error| format!("{what}: {r}");
     if ioctl(kvm, KVM_GET_API_VERSION, 0).map_err(|r| e("KVM_GET_API_VERSION", r))? != 12 {
         return Err("KVM API version is not 12".into());
@@ -128,6 +131,8 @@ fn new_vm() -> Result<(i32, usize), String> {
 #[allow(unsafe_code)]
 pub fn delivers_irq_line() -> Result<bool, String> {
     let (vm, run_size) = new_vm()?;
+    // SAFETY: closes the probe's VM fd, which nothing uses after
+    let close = |fd| unsafe { libc::close(fd) };
     // Page-aligned, as KVM wants guest memory
     // SAFETY: a private anonymous mapping, unmapped below
     let mem = unsafe {
@@ -141,7 +146,9 @@ pub fn delivers_irq_line() -> Result<bool, String> {
         )
     };
     if mem == libc::MAP_FAILED {
-        return Err(format!("probe memory: {}", std::io::Error::last_os_error()));
+        let e = std::io::Error::last_os_error();
+        close(vm);
+        return Err(format!("probe memory: {e}"));
     }
     // SAFETY: the 64 KiB just mapped, as words
     let code = unsafe { std::slice::from_raw_parts_mut(mem as *mut u32, 0x4000) };
@@ -169,8 +176,6 @@ pub fn delivers_irq_line() -> Result<bool, String> {
         memory_size: 0x10000,
         userspace_addr: mem as u64,
     };
-    // SAFETY: closes the probe's VM fd, which nothing uses after
-    let close = |fd| unsafe { libc::close(fd) };
     let result = (|| {
         ioctl(vm, KVM_SET_USER_MEMORY_REGION, &r as *const Region as u64)
             .map_err(|e| format!("probe memory: {e}"))?;

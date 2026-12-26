@@ -4,13 +4,15 @@
 //!
 //! A segment belongs to the machine, as the filesystem does: it has frames of its own (zero, made
 //! at its first attach), every attach maps those same frames as a shared area, and fork shares
-//! them as any MAP_SHARED area. IPC_RMID lets go of the segment's own hold on them once nothing
-//! is attached by shmat (the areas still mapped keep theirs).
+//! them as any MAP_SHARED area. Where it is attached is the address space's (`Mm::shm`): a fork
+//! copies the attaches, processes that share the space share them, and they end with it. IPC_RMID
+//! lets go of the segment's own hold on its frames once nothing is attached (the areas still mapped
+//! keep theirs).
 
 use std::collections::BTreeMap;
 
 use crate::errno::{EACCES, EEXIST, EFAULT, EINVAL, ENOENT, ENOMEM, ENOSPC, EPERM};
-use crate::mm::{PROT_READ, PROT_WRITE, VA_END};
+use crate::mm::{Frames, SharedMm, PROT_READ, PROT_WRITE, VA_END};
 use crate::ser::{R, W};
 use crate::{page_up, Process, Ret, PAGE};
 
@@ -48,7 +50,7 @@ struct Segment {
     cgid: u32,
     cpid: i64,
     lpid: i64,
-    /// Attaches made by shmat and not undone by shmdt
+    /// Its attaches in every address space
     nattch: u64,
     /// IPC_RMID: it goes once nothing is attached
     removed: bool,
@@ -59,17 +61,22 @@ struct Segment {
     ctime: u64,
 }
 
-/// The machine's segments, and where each process attached them.
+/// Where an address space has segments attached: address -> (segment, length)
+pub(crate) type Attached = BTreeMap<u64, (i32, u64)>;
+
+/// An attach in a process state: (pid, address, segment, length)
+type Attach = (i64, u64, i32, u64);
+
+/// The machine's segments.
 #[derive(Default)]
 pub(crate) struct Shm {
     segs: BTreeMap<i32, Segment>,
     next: i32,
-    /// (pid, address) -> (segment, length)
-    attached: BTreeMap<(i64, u64), (i32, u64)>,
 }
 
 impl Shm {
-    pub(crate) fn save(&self, w: &mut W) {
+    /// The segments, then the attaches
+    pub(crate) fn save(&self, attached: &[Attach], w: &mut W) {
         w.u(self.next as u64);
         w.u(self.segs.len() as u64);
         for (&id, s) in &self.segs {
@@ -86,8 +93,8 @@ impl Shm {
                 w.u(f);
             }
         }
-        w.u(self.attached.len() as u64);
-        for (&(pid, at), &(id, len)) in &self.attached {
+        w.u(attached.len() as u64);
+        for &(pid, at, id, len) in attached {
             for v in [pid as u64, at, id as u64, len] {
                 w.u(v);
             }
@@ -99,7 +106,8 @@ impl Shm {
         self.segs.values().flat_map(|s| s.frames.iter().copied())
     }
 
-    pub(crate) fn load(r: &mut R) -> Result<Shm, String> {
+    /// What `save` wrote: the segments, attached nowhere yet, and the attaches for `attach_all`
+    pub(crate) fn load(r: &mut R) -> Result<(Shm, Vec<Attach>), String> {
         let mut shm = Shm {
             next: r.u()? as i32,
             ..Shm::default()
@@ -136,11 +144,30 @@ impl Shm {
             }
             shm.segs.insert(id, s);
         }
+        let mut attached = Vec::new();
         for _ in 0..r.u()? {
-            let (pid, at, id, len) = (r.u()? as i64, r.u()?, r.u()? as i32, r.u()?);
-            shm.attached.insert((pid, at), (id, len));
+            attached.push((r.u()? as i64, r.u()?, r.u()? as i32, r.u()?));
         }
-        Ok(shm)
+        Ok((shm, attached))
+    }
+
+    /// Puts the attaches of a state in its spaces. An older state has only those a process made
+    /// itself, some of them gone since, and counts of them: a space has an attach when pages of the
+    /// segment are mapped in its place, whichever process it is listed for.
+    pub(crate) fn attach_all(&mut self, attached: &[Attach], spaces: &[SharedMm], f: &Frames) {
+        self.segs.values_mut().for_each(|s| s.nattch = 0);
+        for &(_, at, id, len) in attached {
+            let Some(s) = self.segs.get_mut(&id).filter(|s| page_up(s.size) == len && at.is_multiple_of(PAGE)) else {
+                continue;
+            };
+            for m in spaces {
+                let mut m = m.borrow_mut();
+                if !m.shm.contains_key(&at) && m.maps_any(f, at, &s.frames) {
+                    m.shm.insert(at, (id, len));
+                    s.nattch += 1;
+                }
+            }
+        }
     }
 }
 
@@ -258,24 +285,53 @@ impl Process {
         s.nattch += 1;
         s.atime = now;
         s.lpid = pid;
-        self.shm.attached.insert((pid, at), (id, len));
+        let over = self.p.mm.borrow_mut().shm.insert(at, (id, len));
+        // (One it replaced, with SHM_REMAP)
+        self.shm_detach(over);
         v(at as i64)
     }
 
     /// shmdt(addr)
     pub(crate) fn sys_shmdt(&mut self, addr: u64) -> Ret {
-        let Some((id, len)) = self.shm.attached.remove(&(self.p.pid, addr)) else {
+        let gone = self.p.mm.borrow_mut().shm.remove(&addr);
+        let Some((_, len)) = gone else {
             return Ret::Val(-EINVAL);
         };
         let _ = self.sys_munmap(addr, len);
-        let (now, pid) = (self.now_secs(), self.p.pid);
-        if let Some(s) = self.shm.segs.get_mut(&id) {
-            s.nattch = s.nattch.saturating_sub(1);
-            s.dtime = now;
-            s.lpid = pid;
-        }
-        self.shm_reap(id);
+        self.shm_detach(gone);
         Ret::Val(0)
+    }
+
+    /// A fork by the process that runs copied its address space: its attaches count again.
+    pub(crate) fn shm_fork(&mut self) {
+        let (now, pid) = (self.now_secs(), self.p.pid);
+        for (id, _) in self.p.mm.borrow().shm.values() {
+            if let Some(s) = self.shm.segs.get_mut(id) {
+                s.nattch += 1;
+                s.atime = now;
+                s.lpid = pid;
+            }
+        }
+    }
+
+    /// These attaches of the process that runs are gone, and the removed segments they held with
+    /// them.
+    pub(crate) fn shm_detach(&mut self, attached: impl IntoIterator<Item = (i32, u64)>) {
+        let (now, pid) = (self.now_secs(), self.p.pid);
+        for (id, _) in attached {
+            if let Some(s) = self.shm.segs.get_mut(&id) {
+                s.nattch = s.nattch.saturating_sub(1);
+                s.dtime = now;
+                s.lpid = pid;
+            }
+            self.shm_reap(id);
+        }
+    }
+
+    /// The removed segments nothing has attached go.
+    pub(crate) fn shm_reap_all(&mut self) {
+        let ids: Vec<i32> = self.shm.segs.keys().copied().collect();
+        ids.into_iter().for_each(|id| self.shm_reap(id));
     }
 
     /// shmctl(id, cmd, buf)
@@ -385,8 +441,8 @@ mod tests {
             },
         );
         let mut w = W(Vec::new());
-        shm.save(&mut w);
-        Shm::load(&mut R(&w.0))
+        shm.save(&[], &mut w);
+        Shm::load(&mut R(&w.0)).map(|(shm, _)| shm)
     }
 
     #[test]

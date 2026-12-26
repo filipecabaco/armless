@@ -330,6 +330,8 @@ pub(crate) struct Mm {
     per_file: BTreeMap<Ino, u64>,
     /// Areas were taken away: a file may have none left (`drop_unused`)
     cut_some: bool,
+    /// The System V segments attached here (shm.rs)
+    pub shm: crate::shm::Attached,
     /// References to take (true) or give back, for the filesystem (`Process::settle`)
     refs: Vec<(Ino, bool)>,
     /// Pages of this space that have a frame mapped, and the most it ever had: what /proc and
@@ -389,6 +391,7 @@ impl Mm {
             free: BTreeMap::new(),
             per_file: BTreeMap::new(),
             cut_some: false,
+            shm: BTreeMap::new(),
             refs: Vec::new(),
             rss: Cell::new(0),
             hwm: Cell::new(0),
@@ -558,6 +561,12 @@ impl Mm {
             }
         }
         out
+    }
+
+    /// Whether any of `frames` is mapped where it is when they are mapped at `at`
+    pub(crate) fn maps_any(&self, f: &Frames, at: u64, frames: &[u64]) -> bool {
+        let end = at.saturating_add(frames.len() as u64 * PAGE);
+        self.leaves(f, at, end).iter().any(|&(va, _, d)| frames.get(((va - at) / PAGE) as usize) == Some(&(d & ADDR)))
     }
 
     // ------------------------------------------------------------ areas
@@ -964,6 +973,7 @@ impl Mm {
             free: self.free.clone(),
             per_file: self.per_file.clone(),
             cut_some: self.cut_some,
+            shm: self.shm.clone(),
             refs: self.per_file.keys().map(|&i| (i, true)).collect(),
             ..Mm::husk()
         };

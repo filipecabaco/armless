@@ -108,14 +108,15 @@ impl Process {
 
     /// timerfd_settime(fd, flags, new, old): struct itimerspec { interval, value }
     pub(crate) fn sys_timerfd_settime(&mut self, fd: i32, flags: u64, new: u64, old: u64) -> Ret {
+        let (every, value) = match (self.timespec(new), self.timespec(new.wrapping_add(16))) {
+            (Ok(every), Ok(value)) => (every, value),
+            (Err(e), _) | (_, Err(e)) => return Ret::Val(e),
+        };
         if flags & !(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) != 0 {
             return Ret::Val(-EINVAL);
         }
         let Some(t) = self.timerfd(fd) else {
             return Ret::Val(if self.files.get(fd).is_some() { -EINVAL } else { -EBADF });
-        };
-        let (Some(every), Some(value)) = (self.timespec_checked(new), self.timespec_checked(new.wrapping_add(16))) else {
-            return Ret::Val(-EINVAL);
         };
         if old != 0 && !self.put_timerfd_spec(old, &t) {
             return Ret::Val(-EFAULT);
@@ -202,12 +203,6 @@ impl Process {
         if let Some(Desc { kind: Kind::TimerFd(t), .. }) = self.files.get_mut(fd) {
             *t = timer;
         }
-    }
-
-    /// A struct timespec at `at`, if it is one (nanoseconds below a second, seconds not negative)
-    fn timespec_checked(&self, at: u64) -> Option<Duration> {
-        let (s, ns) = (self.u64_at(at)? as i64, self.u64_at(at.wrapping_add(8))? as i64);
-        (s >= 0 && (0..1_000_000_000).contains(&ns)).then(|| Duration::new(s as u64, ns as u32))
     }
 
     /// struct itimerspec { interval, value } of `t` at `at` (a value of at least 1 ns while it

@@ -34,6 +34,7 @@ use crate::host::Instant;
 use crate::ser::{R, W};
 use crate::{Process, Ret};
 
+const AF_UNSPEC: u16 = 0;
 const AF_UNIX: u16 = 1;
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
@@ -1580,6 +1581,10 @@ impl Process {
         if flags & !((O_NONBLOCK | files::O_CLOEXEC) as u64) != 0 {
             return e(EINVAL);
         }
+        // A descriptor first: with none, the connection stays queued
+        if self.files.full() {
+            return e(EMFILE);
+        }
         let nonblock = self.nonblock(fd);
         let board = self.board.clone();
         let net = &mut self.files.net;
@@ -1650,6 +1655,11 @@ impl Process {
             s.bc = false;
             let err = std::mem::take(&mut s.err);
             return Ret::Val(-err);
+        }
+        if s.ty == SOCK_DGRAM && sa[..2] == AF_UNSPEC.to_le_bytes() {
+            // It is connected to nothing any more
+            (s.peer_name, s.peer, s.connected) = (Vec::new(), None, false);
+            return Ret::Val(0);
         }
         let a = match parse(&sa) {
             Ok(a) => a,

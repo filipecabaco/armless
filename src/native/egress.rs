@@ -584,11 +584,44 @@ fn read_head(r: &mut BufReader<Conn>) -> io::Result<Head> {
     Err(io::Error::other("too many interim responses"))
 }
 
-/// `Transfer-Encoding: chunked`, decoded.
+/// `Transfer-Encoding: chunked`, decoded. A stream that ends before the last chunk, or in what
+/// follows it, is an error: the body is cut short.
 struct Chunked {
     r: BufReader<Conn>,
     left: usize,
     done: bool,
+}
+
+impl Chunked {
+    /// The next line: None if the stream ends before it.
+    fn line(&mut self) -> io::Result<Option<String>> {
+        let mut line = String::new();
+        if read_line(&mut self.r, &mut line)? == 0 {
+            return Ok(None);
+        }
+        if !line.ends_with('\n') {
+            return Err(cut_short());
+        }
+        Ok(Some(line))
+    }
+
+    /// What follows the last chunk: trailers (ignored), then an empty line. A server that closes
+    /// instead of sending any of it has still sent the whole body.
+    fn trailers(&mut self) -> io::Result<()> {
+        let mut next = self.line()?;
+        for _ in 0..=MAX_HEADERS {
+            match next {
+                None => return Ok(()),
+                Some(l) if l.trim().is_empty() => return Ok(()),
+                Some(_) => next = Some(self.line()?.ok_or_else(cut_short)?),
+            }
+        }
+        Err(io::Error::other("too many trailers"))
+    }
+}
+
+fn cut_short() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "the body was cut short")
 }
 
 impl Read for Chunked {
@@ -597,15 +630,14 @@ impl Read for Chunked {
             return Ok(0);
         }
         if self.left == 0 {
-            let mut line = String::new();
-            read_line(&mut self.r, &mut line)?;
+            let mut line = self.line()?.ok_or_else(cut_short)?;
             if line.trim().is_empty() {
-                line.clear();
-                read_line(&mut self.r, &mut line)?;
+                line = self.line()?.ok_or_else(cut_short)?;
             }
             let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or("0"), 16)
                 .map_err(|_| io::Error::other("bad chunk size"))?;
             if size == 0 {
+                self.trailers()?;
                 self.done = true;
                 return Ok(0);
             }
@@ -613,8 +645,8 @@ impl Read for Chunked {
         }
         let max = out.len().min(self.left);
         let n = self.r.read(&mut out[..max])?;
-        if n == 0 {
-            self.done = true;
+        if n == 0 && max > 0 {
+            return Err(cut_short());
         }
         self.left -= n;
         if self.left == 0 {
