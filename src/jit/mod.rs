@@ -23,6 +23,7 @@ pub mod profile;
 pub(crate) mod wasm;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::board::Host;
 use crate::cpu::{Cpu, Event, Exit, Res, StopReason};
@@ -34,6 +35,10 @@ pub const SLOTS: u32 = 4096;
 const MAX_BLOCK: usize = 96;
 /// Entries per page module; more get no module of their own.
 const MAX_ENTRIES: usize = 192;
+/// The most entries an extender adds to a page's first module, the nearest to the one that got hot. In
+/// the browser, near all that fit: the rest is for what this run gets hot. Natively, few: hot code waits
+/// for Cranelift, which takes far longer (a Python loop ran 6% slower with 32, 12% with 160).
+const KNOWN_ENTRIES: usize = if cfg!(target_arch = "wasm32") { 160 } else { 8 };
 /// Instructions a module may run before it returns to the run loop.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 const CHAIN_BUDGET: u64 = 0x400;
@@ -189,6 +194,11 @@ pub struct Jit {
     slot_used: Vec<bool>,
     /// The profile's pages that a flush for want of room dropped (`flush_for_room`), by page key.
     flushed: HashMap<u64, profile::Page>,
+    /// The code extenders know (`Vm::extend`): the entries worth compiling of a page, by the hash of
+    /// what it holds. The CPUs share it.
+    pub(crate) known: Arc<HashMap<u64, Vec<u16>>>,
+    /// Statistics: pages compiled with what an extender knew of them.
+    pub known_compiled: u64,
     /// Whether each slot compiling is a profile's, still waiting behind code needed now.
     slot_later: Vec<bool>,
     lookup_key: Vec<u64>,
@@ -312,6 +322,8 @@ impl Jit {
             slot_used: vec![false; SLOTS as usize],
             slot_later: vec![false; SLOTS as usize],
             flushed: HashMap::new(),
+            known: Arc::default(),
+            known_compiled: 0,
             lookup_key: vec![u64::MAX; LOOKUP],
             lookup_slot: vec![0; LOOKUP],
             jc: Vec::new(),
@@ -777,6 +789,19 @@ impl<H: Host> Cpu<H> {
         if info.covered() >= MAX_ENTRIES {
             // The page has as many compiled entries as it may: further ones stay interpreted.
             return Compile::Declined;
+        }
+        // The first module of a page an extender knows has the entries it knows of, instead of one
+        // module after another as each gets hot. (Compiling the page sooner than others as well made
+        // short programs slower.)
+        let first = info.covered() == 0 && !self.jit.prewarming && !self.jit.known.is_empty();
+        let hash = if first { self.jit_page_hash(page_key) } else { None };
+        let info = self.jit.pages.entry(page_key).or_default();
+        if let Some(known) = hash.and_then(|h| self.jit.known.get(&h)) {
+            self.jit.known_compiled += 1;
+            let mut known = known.clone();
+            known.sort_by_key(|e| e.abs_diff(off));
+            known.truncate(KNOWN_ENTRIES);
+            info.warm.splice(0..0, known);
         }
         // A page with a module (or one on the way) gets another for this entry and the warm ones
         // no module has; else the page's module is (re)compiled with them all, and with the
@@ -1609,6 +1634,46 @@ mod tests {
         assert!(!ops.is_null());
         // SAFETY: `ops` is the ops of the page at CODE, a live slot of 1024 ops or more.
         unsafe { (*ops).cnt as u32 }
+    }
+
+    /// The entries compiling once the entry at word `at` of a page of branches to themselves got hot,
+    /// and the pages compiled with what an extender knew. The extender knows `known` of the page, or,
+    /// if `other`, of one that differs in a word.
+    fn compiling(at: u64, known: &[u16], other: bool) -> (Vec<u16>, u64) {
+        let mut c = Cpu::new(4 << 20, Takes);
+        c.jit.enabled = true;
+        c.jit.threshold = THRESHOLD;
+        for w in 0..1024 {
+            c.mem.write(CODE + 4 * w, &0x1400_0000u32.to_le_bytes());
+        }
+        let key = page_of(Jit::key(CODE, c.el, c.spsel));
+        let hash = c.jit_page_hash(key).unwrap();
+        c.jit.known = Arc::new(HashMap::from([(hash, known.to_vec())]));
+        if other {
+            c.mem.write(CODE + 0xffc, &0xd503_201fu32.to_le_bytes());
+        }
+        c.pc = CODE + 4 * at;
+        for _ in 0..THRESHOLD {
+            assert!(!c.jit.pages.get(&key).is_some_and(|i| i.compiling.is_some()), "compiled early");
+            assert!(matches!(c.jit_step(1), JitStep::NotCompiled));
+        }
+        (c.jit.pages[&key].compiling_entries.clone(), c.jit.known_compiled)
+    }
+
+    #[test]
+    fn a_page_an_extender_knows_is_compiled_with_every_entry_it_knows() {
+        assert_eq!(compiling(3, &[0, 20, 36], false), (vec![0, 12, 20, 36], 1));
+        assert_eq!(compiling(3, &[0, 20, 36], true), (vec![12], 0));
+    }
+
+    /// An extender can name more entries than a page's first module should have: it gets the nearest.
+    #[test]
+    fn of_many_known_entries_the_nearest_are_compiled() {
+        let all: Vec<u16> = (0..1000).map(|w| w * 4).collect();
+        let (entries, _) = compiling(1010, &all, false);
+        assert_eq!(entries.len(), KNOWN_ENTRIES + 1);
+        let nearest = 1000 - KNOWN_ENTRIES as u16..1000;
+        assert_eq!(entries, nearest.chain([1010]).map(|w| w * 4).collect::<Vec<_>>());
     }
 
     /// The count of an entry is in the predecoded slot, shared by every context that runs the code, so a

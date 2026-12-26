@@ -12,7 +12,7 @@ Where to look to change something, and which tests say it still works. Each modu
 | A floating-point instruction | `fp.rs` (checked against the host's FPU: `fp/host_fpu.rs`) |
 | An AES/SHA/CRC instruction | `crypto.rs` |
 | How the interpreter runs a page | `predecode.rs` (decode to ops), `cpu/interp.rs` (the loop) |
-| The JIT | `jit/gen.rs` (to wasm; FP in `jit/gen/fp.rs`), `jit/native.rs` (Cranelift, natively), `jit/wasm.rs` (the emitter), `jit/profile.rs` |
+| The JIT | `jit/gen.rs` (to wasm; FP in `jit/gen/fp.rs`), `jit/native.rs` (Cranelift, natively), `jit/wasm.rs` (the emitter), `jit/profile.rs`, and what earlier runs of a program teach it: `extender.rs` |
 | Address translation, the TLB | `mmu.rs`, the fast TLB in `cpu.rs` |
 | Exceptions, PSTATE, the CPU's run loop | `cpu.rs` |
 | Interrupts, several CPUs | `gic.rs`, `smp.rs` |

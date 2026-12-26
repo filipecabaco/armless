@@ -31,6 +31,7 @@ pub mod cpu;
 pub(crate) mod crypto;
 pub mod dev;
 pub(crate) mod dtb;
+pub mod extender;
 pub(crate) mod fp;
 pub(crate) mod gic;
 #[cfg(target_arch = "wasm32")]

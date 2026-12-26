@@ -72,3 +72,50 @@ fn a_restore_goes_on_by_the_age_of_process_bin() {
     assert_eq!(out.stdout, b"w");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What a run compiled (`--learn`) is known to the next (`--extender`), and learned on top of by it.
+#[test]
+fn an_extender_is_learned_and_used() {
+    // A loop of 20 million passes, then "w"
+    let mut p = Prog::default();
+    p.li(11, 20_000_000);
+    p.code.extend([0xf100_056b, 0x54ff_ffe1]); // subs x11, x11, #1; b.ne back 1
+    p.out(0x380, 1);
+    p.put(0x380, b"w");
+    let dir = std::env::temp_dir().join(format!("armless-exec-extender-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |f: &str| dir.join(f).to_str().unwrap().to_string();
+    let (elf, ext) = (path("prog"), path("loop.ext"));
+    std::fs::write(&elf, p.elf()).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_armless-exec"))
+            .env("ARMLESS_JIT", "native")
+            .args(["-m", "128"])
+            .args(args)
+            .arg(&elf)
+            .output()
+            .unwrap();
+        (out.status.success(), out.stdout, String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let read = || armless::extender::Extender::read(&std::fs::read(&ext).unwrap()).unwrap();
+
+    let (ok, stdout, err) = run(&["--learn", &ext]);
+    assert!(ok, "{err}");
+    assert_eq!(stdout, b"w");
+    let learned = read();
+    assert_eq!(learned.name, "loop");
+    // (no native JIT for this host: nothing is compiled)
+    if cfg!(feature = "native-jit") && !err.contains("knows 0 pages") {
+        assert_eq!(learned.code.len(), 1, "{err}");
+    }
+    let (ok, stdout, err) = run(&["--extender", &ext, "--learn", &ext]);
+    assert!(ok, "{err}");
+    assert_eq!(stdout, b"w");
+    assert!(learned.code.keys().all(|k| read().code.contains_key(k)));
+
+    // One that isn't an extender is an error that names it
+    let (ok, _, err) = run(&["--extender", &elf]);
+    assert!(!ok);
+    assert!(err.contains(&elf) && err.contains("not an extender"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

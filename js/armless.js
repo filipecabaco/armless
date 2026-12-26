@@ -621,6 +621,8 @@
       }
       const src = smp ? (o.wasm_smp || String(o.wasm || "armless.wasm").replace(/armless\.wasm$/, "armless-smp.wasm")) :
         (o.wasm || "armless.wasm");
+      // (small files, wanted before anything gets hot)
+      const extenders = Promise.allSettled((o.jit && o.extenders || []).map((x) => load(x.url ?? x)));
       this.module = await compile(src);
       if (this.destroyed) return this;
       this.table = new WebAssembly.Table({ element: "anyfunc", initial: TABLE_SIZE });
@@ -682,6 +684,18 @@
       // Testing aid: every block is compiled before it first runs
       if (o.jit_sync) e.armless_jit_sync(1);
       this._jit_pending = new Set();
+      // The machine is as right without them: one that can't be had or read only costs its head start
+      for (const { value, reason } of await extenders) {
+        if (this.destroyed) return this;
+        try {
+          if (!value) throw reason;
+          this._with_bytes(value, (p, n) => {
+            if (e.armless_extend(p, n) < 0) throw new Error(this._error());
+          });
+        } catch (err) {
+          console.warn("armless: extender: " + (err && err.message || err));
+        }
+      }
       if (smp) e.armless_smp_host_cores(typeof navigator !== "undefined" && navigator.hardwareConcurrency || 0);
       if (smp && o.smp_policy != null) this.set_smp_policy(o.smp_policy);
 
@@ -1701,6 +1715,17 @@
     jit_profile() {
       if (this.cpus > 1) throw new Error("armless: a JIT profile takes a machine with one CPU");
       const n = this.exports.armless_jit_profile();
+      return new Uint8Array(this.memory.buffer, this.exports.armless_buf() >>> 0, n).slice();
+    }
+
+    /**
+     * An extender called `name` of what this machine compiled and ran, for the `extenders` option of any
+     * machine that runs the same programs. One CPU only.
+     */
+    extender(name = "") {
+      if (this.cpus > 1) throw new Error("armless: an extender is made on a machine with one CPU");
+      let n = 0;
+      this._with_bytes(utf8.encode(name), (p, len) => (n = this.exports.armless_extender(p, len)));
       return new Uint8Array(this.memory.buffer, this.exports.armless_buf() >>> 0, n).slice();
     }
 

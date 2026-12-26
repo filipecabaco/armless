@@ -1172,6 +1172,36 @@ pub extern "C" fn armless_jit_profile() -> u32 {
     out(crate::jit::profile::write(&cpu().jit_profile()))
 }
 
+/// Have every CPU compile what an extender (`extender::Extender::write`) knows (`Vm::extend`), on top
+/// of the ones given before. Returns the pages it knows, or -1.
+///
+/// # Safety
+/// `ptr` must reference `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn armless_extend(ptr: u32, len: u32) -> i32 {
+    match crate::extender::Extender::read(slice(ptr, len)) {
+        Ok(e) => {
+            vm().extend(std::slice::from_ref(&e));
+            e.code.len() as i32
+        },
+        Err(e) => {
+            set_error(e);
+            -1
+        },
+    }
+}
+
+/// An extender of what this CPU compiled and ran, called what the bytes at `ptr` say (at
+/// `armless_buf`, its length returned).
+///
+/// # Safety
+/// `ptr` must reference `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn armless_extender(ptr: u32, len: u32) -> u32 {
+    let name = String::from_utf8_lossy(slice(ptr, len));
+    out(crate::extender::Extender::from_profile(&name, &cpu().jit_profile()).write())
+}
+
 /// Testing aid: return from armless_run after each JIT compile request.
 #[no_mangle]
 pub extern "C" fn armless_jit_sync(on: u32) {
@@ -1189,6 +1219,7 @@ pub extern "C" fn armless_jit_stat(which: u32) -> f64 {
         4 => j.page_invalidations,
         5 => j.block_insns,
         6 => j.helper_interps,
+        7 => j.known_compiled,
         _ => j.block_runs,
     }) as f64
 }
