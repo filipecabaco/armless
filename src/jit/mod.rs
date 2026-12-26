@@ -1295,6 +1295,7 @@ impl<H: Host> Cpu<H> {
             write_tag: a(f.write_tag_ptr()),
             write_base: a(f.write_base_ptr()),
             jc_entries: self.jit.jc_entries(),
+            fast_mask: self.fast[el as usize & 1].mask(),
             jc: self.jit.jc.get(Jit::jc_context(el, spsel) * self.jit.jc_entries()..).filter(|j| !j.is_empty()).map_or(0, |j| a(j.as_ptr() as *const u8)),
             banks: (self.mem.end() > crate::board::HIGH_RAM_BASE) as u64,
         }

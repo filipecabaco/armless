@@ -256,7 +256,7 @@ fn refresh() {
 /// build-wasm.sh makes larger by as much (`-zstack-size`), so nothing else is there. WebAssembly's load
 /// instructions take a constant address, and V8 has an arm64 instruction for one below 32 KiB (an x64 one anywhere),
 /// where it takes three for one past that: 0.3 s of the 1.5 of a Postgres query.
-const LOW: std::ops::Range<usize> = 1024..192 << 10;
+const LOW: std::ops::Range<usize> = 1024..320 << 10;
 /// Where the CPUs go, and one CPU's fast table (`FastTlb`), which only has to start below 32 KiB.
 pub const LOW_CPUS: usize = LOW.start;
 pub const LOW_TABLE: usize = 28 << 10;

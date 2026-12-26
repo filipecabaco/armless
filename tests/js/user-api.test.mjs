@@ -794,6 +794,23 @@ test("compiled code finds the registers in the low memory, unless low_memory is 
   }
 });
 
+test("compiled code looks pages up in a table of 8192, unless large_tlb is off", async () => {
+  const p = new Prog();
+  p.put(0x100, new Uint8Array(8));
+  p.arg(1, D(0x100));
+  p.li(11, 100_000);
+  p.li(0, 7);
+  p.code.push(0xf9400022, 0xf100056b, 0x54ffffc1); // ldr x2, [x1]; subs x11, x11, #1; b.ne back 2
+  const files = filesystem({ calls: p.exit_x0().elf() });
+  // i32.const (entries - 1); i32.and; i32.const 5; i32.shl
+  const lookup = (last) => Buffer.from([0x41, 0xff, last, 0x71, 0x41, 5, 0x74]);
+  for (const large_tlb of [undefined, true, false]) {
+    const seen = await compiled_bytes(async () => (await run_calls({ large_tlb, jit_threshold: 64, filesystem: files }, 7)).destroy());
+    const has = (last) => seen.some((b) => b.includes(lookup(last)));
+    assert.deepEqual([has(0x3f), has(0x1f)], [large_tlb !== false, large_tlb === false], `large_tlb: ${large_tlb}`);
+  }
+});
+
 test("code on more pages than predecode_mb keeps is never compiled; the default keeps 64 MiB", async () => {
   const p = new Prog(), pages = 1700, rounds = 100; // 24 MiB: 1535 pages
   for (let i = 0; i < pages; i++) p.put(0x100 + i * 0x1000, new Uint8Array(new Uint32Array([0x91000400, 0xd65f03c0]).buffer));

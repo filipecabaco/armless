@@ -31,8 +31,8 @@ clang -c -Wall --target=wasm32 -O3 -nostdlib -fvisibility=hidden $cflags \
     -ffunction-sections -fdata-sections -DZSTDLIB_VISIBILITY="" \
     -o "$root/build/$name-zstd.o" "$root/lib/zstd/zstddeclib.c"
 
-# 1 MiB of stack, and below it the 192 KiB that src/heap.rs keeps for the CPUs (LOW)
-stack="-zstack-size=1245184"
+# 1 MiB of stack, and below it the 320 KiB that src/heap.rs keeps for the CPUs (LOW)
+stack="-zstack-size=1376256"
 
 cd "$here"
 if [ "${SMP:-0}" = 1 ]; then

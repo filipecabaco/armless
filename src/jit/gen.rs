@@ -82,6 +82,8 @@ pub struct Layout {
     pub jc: u64,
     /// Its entries, a power of two.
     pub jc_entries: usize,
+    /// Value: the slots of the fast TLB in use, less one (`FastTlb::mask`).
+    pub fast_mask: usize,
 }
 
 /// The entry for `pc` of a jump cache of `entries` (a power of two): 16 bytes each, the PC (u64::MAX:
@@ -1117,13 +1119,13 @@ impl Gen<'_> {
         self.below_4g(tags);
     }
 
-    /// Push tag[idx] (sets IDX, idx = (VA >> 12) % FAST_ENTRIES) and the page of the access's last byte.
+    /// Push tag[idx] (sets IDX, idx = (VA >> 12) & fast_mask) and the page of the access's last byte.
     fn tlb_compare(&mut self, tags: u64, size: u32) {
         self.c.get(VA);
         self.c.i64c(12);
         self.c.i64_shr_u();
         self.c.i32_wrap_i64();
-        self.c.i32c(crate::cpu::FAST_ENTRIES as i32 - 1);
+        self.c.i32c(self.l.fast_mask as i32);
         self.c.i32_and();
         self.c.i32c(std::mem::size_of::<crate::cpu::FastPage>().trailing_zeros() as i32);
         self.c.i32_shl();

@@ -112,7 +112,7 @@ impl<H: Host> Cpu<H> {
         let off = va & 0xfff;
         if off + 32 <= 0x1000 && self.excl_armed == 0 {
             let f = &self.fast[self.el as usize];
-            let i = (va >> 12) as usize & (FAST_ENTRIES - 1);
+            let i = f.index(va >> 12);
             if f.pages[i].write_tag == va >> 12 {
                 let a = crate::ram::fast_page(f.pages[i].write_base) + off;
                 let words = [v1 as u64, (v1 >> 64) as u64, v2 as u64, (v2 >> 64) as u64];

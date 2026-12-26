@@ -262,6 +262,7 @@
       jit_imports.armless_jit_flags = exports.armless_jit_flags;
       if (!msg.jit_large_tables) exports.armless_jit_large_tables(0);
       if (!msg.jit_hints) exports.armless_jit_hints(0);
+      if (!msg.large_tlb) exports.armless_large_tlb(0);
       exports.armless_jit_link(msg.jit_link ? 1 : 0);
       exports.armless_jit_merge(msg.jit_merge ? 1 : 0);
       exports.armless_jit_config(msg.jit ? 1 : 0, msg.jit_threshold | 0);
@@ -673,6 +674,7 @@
       if (e.armless_create(o.memory_mb, this.cpus, flags, mac) !== 0) throw new Error("armless: " + this._error());
       if (o.jit_large_tables === false) e.armless_jit_large_tables(0);
       if (o.jit_hints === false) e.armless_jit_hints(0);
+      if (o.large_tlb === false) e.armless_large_tlb(0);
       e.armless_jit_link(o.jit && jit_links(o.jit_link) ? 1 : 0);
       e.armless_jit_merge(o.jit_merge === false ? 0 : 1);
       e.armless_jit_config(o.jit ? 1 : 0, o.jit_threshold | 0);
@@ -1401,6 +1403,7 @@
           jit_merge: this.options.jit_merge !== false,
           jit_large_tables: this.options.jit_large_tables !== false,
           jit_hints: this.options.jit_hints !== false,
+          large_tlb: this.options.large_tlb !== false,
           banks: this._banks || null,
         });
       }
