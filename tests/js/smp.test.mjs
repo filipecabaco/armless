@@ -37,3 +37,75 @@ test("stop says where the CPU that stopped was", { skip: !fs.existsSync(wasm_smp
   assert.equal(stop.reason, "halt");
   assert.equal(stop.pc.toString(16), (BASE + 0x24).toString(16));
 });
+
+// Both CPUs, 200,000 times each: take a lock (x19), add one to a count beside it with plain loads and stores, release
+// it; then a store-exclusive after a store of its own to the same place, which must fail, and one after a store
+// elsewhere, which must not. In the end CPU 0 checks the count: hlt #1 at 0xc0, or #2 at 0xc4 where anything is wrong
+const LOCKS = new Uint32Array([
+  0xd2a00433, // mov x19, #0x210000
+  0xd53800b4, // mrs x20, MPIDR_EL1
+  0x92401e94, // and x20, x20, #0xff
+  0xb50000f4, // cbnz x20, 0x28 <work>
+  0xd2800060, // mov x0, #0x3
+  0xf2b88000, // movk x0, #0xc400, lsl #16
+  0xd2800021, // mov x1, #0x1
+  0xd2a00402, // mov x2, #0x200000
+  0xd2800003, // mov x3, #0x0
+  0xd4000002, // hvc #0
+  0xd281a815, // mov x21, #0xd40
+  0xf2a00075, // movk x21, #0x3, lsl #16
+  0x52800025, // mov w5, #0x1
+  0x885ffe66, // ldaxr w6, [x19]
+  0x35ffffe6, // cbnz w6, 0x34 <take>
+  0x88077e65, // stxr w7, w5, [x19]
+  0x35ffffa7, // cbnz w7, 0x34 <take>
+  0xf9402268, // ldr x8, [x19, #0x40]
+  0x91000508, // add x8, x8, #0x1
+  0xf9002268, // str x8, [x19, #0x40]
+  0x889ffe7f, // stlr wzr, [x19]
+  0x91020269, // add x9, x19, #0x80
+  0x8b141929, // add x9, x9, x20, lsl #6
+  0xc85f7d2a, // ldxr x10, [x9]
+  0x9100054b, // add x11, x10, #0x1
+  0xf900012b, // str x11, [x9]
+  0xc80c7d2a, // stxr w12, x10, [x9]
+  0x340002cc, // cbz w12, 0xc4 <bad>
+  0xc85f7d2a, // ldxr x10, [x9]
+  0xf900812a, // str x10, [x9, #0x100]
+  0xc80c7d2a, // stxr w12, x10, [x9]
+  0x3500024c, // cbnz w12, 0xc4 <bad>
+  0xf10006b5, // subs x21, x21, #0x1
+  0x54fffd61, // b.ne 0x30 <again>
+  0x91080269, // add x9, x19, #0x200
+  0xc85f7d2a, // ldxr x10, [x9]
+  0x9100054a, // add x10, x10, #0x1
+  0xc80c7d2a, // stxr w12, x10, [x9]
+  0x35ffffac, // cbnz w12, 0x8c <one>
+  0xb5000174, // cbnz x20, 0xc8 <sleep>
+  0xc8dffd2a, // ldar x10, [x9]
+  0xf100095f, // cmp x10, #0x2
+  0x54ffffc1, // b.ne 0xa0 <both>
+  0xf9402268, // ldr x8, [x19, #0x40]
+  0xd2835015, // mov x21, #0x1a80
+  0xf2a000d5, // movk x21, #0x6, lsl #16
+  0xeb15011f, // cmp x8, x21
+  0x54000041, // b.ne 0xc4 <bad>
+  0xd4400020, // hlt #0x1
+  0xd4400040, // hlt #0x2
+  0xd503207f, // wfi
+  0x17ffffff, // b 0xc8 <sleep>
+]);
+
+test("a lock keeps two CPUs apart, and stores between exclusives count, with jit_smp_stores and without", { skip: !fs.existsSync(wasm_smp) && "no build/armless-smp.wasm" }, async () => {
+  for (const o of [{}, { jit_smp_stores: false }, { long_runs: false }, { jit_compact: false }, { jit: false }]) {
+    const vm = new Armless({
+      wasm_smp, memory_mb: 64, cpus: 2, console: false, jit_threshold: 16, boot: { raw: new Uint8Array(LOCKS.buffer), addr: BASE }, ...o,
+    });
+    const stop = await new Promise((resolve, reject) => {
+      vm.on("stop", resolve);
+      vm.ready.catch(reject);
+    });
+    vm.destroy();
+    assert.deepEqual([stop.reason, stop.pc.toString(16)], ["halt", (BASE + 0xc0).toString(16)], JSON.stringify(o));
+  }
+});

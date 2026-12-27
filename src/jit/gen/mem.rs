@@ -159,9 +159,9 @@ impl Gen<'_> {
     fn tlb_probe_unarmed(&mut self, table: FastTable, size: u32) {
         let l = *self.l;
         self.tlb_compare(table, size);
-        // With one CPU the monitor may stay armed over its own plain stores: whatever makes another thread run
+        // The monitor may stay armed over the CPU's own plain stores: whatever makes another thread run on it
         // clears it, and a store-exclusive compares what is there with what the load-exclusive saw.
-        if !self.compact() || l.smp != 0 {
+        if !self.compact() || (l.smp != 0 && !self.options.smp_stores) {
             self.c.i32c(0);
             self.c.i32_load8_u(l.excl_armed);
             self.c.i64_extend_i32_u();
@@ -407,7 +407,7 @@ impl Gen<'_> {
             return self.ldr_literal(insn);
         }
         if insn & 0xbe00_0000 == 0x0c00_0000 {
-            return self.ld1_st1(insn);
+            return self.ld_st_multiple(insn);
         }
         if bit(insn, 26) {
             return self.fp_guarded(insn, |g| {
@@ -759,9 +759,71 @@ impl Gen<'_> {
         }
     }
 
-    /// LD1 and ST1: of one to four whole registers, of one lane, and LD1R; with and without post-index.
+    /// Push the vector whose byte b is byte `from(b).1` of register `regs[from(b).0]`, of up to four.
+    fn gather(&mut self, regs: &[u32], from: impl Fn(u8) -> (u8, u8)) {
+        let vreg = self.l.vreg;
+        let half = |g: &mut Self, first: u8| {
+            for r in [first, (first + 1).min(regs.len() as u8 - 1)] {
+                g.c.i32c(0);
+                g.c.v128_load(vreg + 16 * regs[r as usize] as u64);
+            }
+            g.c.i8x16_shuffle(std::array::from_fn(|b| match from(b as u8) {
+                (r, at) if r / 2 == first / 2 => (r % 2) * 16 + at,
+                _ => 0,
+            }));
+        };
+        half(self, 0);
+        if regs.len() > 2 {
+            half(self, 2);
+            self.c.i8x16_shuffle(std::array::from_fn(|b| b as u8 + 16 * (from(b as u8).0 / 2)));
+        }
+    }
+
+    /// The registers hold what LD2, LD3 or LD4 found in memory, in order: give each its elements.
+    fn deinterleave(&mut self, regs: &[u32], size: u32, q: bool) {
+        let (n, e, w) = (regs.len() as u8, 1u8 << size, if q { 16u8 } else { 8 });
+        let vreg = self.l.vreg;
+        // All of them are worked out before the first is written
+        for k in 0..n {
+            self.c.i32c(0);
+            self.gather(regs, |b| {
+                let b = b % w;
+                let at = (b / e * n + k) * e + b % e;
+                (at / w, at % w)
+            });
+            if !q {
+                self.c.v128c(u64::MAX as u128);
+                self.c.simd(0x4e); // and
+            }
+        }
+        for &r in regs.iter().rev() {
+            self.c.v128_store(vreg + 16 * r as u64);
+        }
+    }
+
+    /// ST2, ST3, ST4 to memory at VA, whose entry in `table` is at IDX.
+    fn st_interleaved(&mut self, table: FastTable, regs: &[u32], size: u32, q: bool) {
+        let (n, e, w) = (regs.len() as u8, 1u8 << size, if q { 16u8 } else { 8 });
+        let mem = self.data_addr(table);
+        self.c.set(IDX);
+        for j in 0..n {
+            self.c.get(IDX);
+            self.gather(regs, |b| {
+                let at = j * w + b % w;
+                (at / e % n, at / e / n * e + at % e)
+            });
+            let to = mem + (j * w) as u64;
+            if q {
+                self.c.v128_store(to);
+            } else {
+                self.c.v128_store_lane(3, 0, to);
+            }
+        }
+    }
+
+    /// LD1 to LD4 and ST1 to ST4 of whole registers, LD1 and ST1 of one lane, and LD1R; with and without post-index.
     /// Where the fast table doesn't serve them the interpreter does the instruction.
-    fn ld1_st1(&mut self, insn: u32) -> bool {
+    fn ld_st_multiple(&mut self, insn: u32) -> bool {
         let q = bit(insn, 30);
         let (single, post) = (bit(insn, 24), bit(insn, 23));
         let load = bit(insn, 22);
@@ -773,6 +835,7 @@ impl Gen<'_> {
         let regs: Vec<u32>;
         // Of a lane: the log2 of its size, and which it is
         let mut lane = None;
+        let mut interleaved = false;
         let bytes;
         if single {
             let (scale, s) = (field(insn, 14, 2), bit(insn, 12) as u32);
@@ -796,6 +859,11 @@ impl Gen<'_> {
                 0b1010 => 2,
                 0b0110 => 3,
                 0b0010 => 4,
+                0b1000 | 0b0100 | 0b0000 if size != 3 || q => {
+                    // LD2, LD3, LD4 and their stores
+                    interleaved = true;
+                    4 - field(insn, 14, 2)
+                },
                 _ => return false,
             };
             regs = (0..n).map(|i| (rt + i) & 31).collect();
@@ -819,6 +887,11 @@ impl Gen<'_> {
             }
             g.c.if_hint(EMPTY, true);
             match lane {
+                None if interleaved && load => {
+                    g.q_moves(table, &regs, if q { 16 } else { 8 }, true);
+                    g.deinterleave(&regs, size, q);
+                },
+                None if interleaved => g.st_interleaved(table, &regs, size, q),
                 None => g.q_moves(table, &regs, if q { 16 } else { 8 }, load),
                 Some((size, index)) => {
                     let mem = g.data_addr(table);

@@ -62,6 +62,7 @@ const FAMILIES = {
   sha: () => pick([() => 0x5e000000 | rnd(7) << 12 | regs(), () => 0x5e280800 | rnd(3) << 12 | two(), () => 0xce608000 | rnd(3) << 10 | regs(), () => 0xcec08000 | two()])(),
   pmull: () => 0x0ee0e000 | q() | regs(),
   aes: () => 0x4e284800 | rnd(4) << 12 | two(),
+  ldst_n: () => { const s = rnd(4); return 0x0c000000 | (s === 3 ? 1 << 30 : q()) | rnd(2) << 22 | pick([8, 4, 0]) << 12 | s << 10 | pick([0, 0x9f0000, 0x940000]) | base() | v(); },
   ldst1: () => 0x0c000000 | q() | rnd(2) << 22 | pick([7, 10, 6, 2]) << 12 | rnd(4) << 10 | pick([0, 0x9f0000, 0x940000]) | base() | v(),
   lane: () => { const s = rnd(4), post = pick([0, 0x9f0000, 0x940000]), i = rnd(16 >> s) << s; return 0x0d000000 | (i >> 3) << 30 | rnd(2) << 22 | post | Math.min(s, 2) << 14 | (s === 3 ? 1 << 10 : (i >> 2 & 1) << 12 | (i & 3) << 10) | base() | v(); },
   replicate: () => 0x0d40c000 | q() | rnd(4) << 10 | pick([0, 0x9f0000, 0x940000]) | base() | v(),

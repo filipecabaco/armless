@@ -795,6 +795,16 @@ test("compiled code finds the registers in the low memory, unless low_memory is 
   }
 });
 
+test("compiled code returns to the run loop a quarter as often, unless long_runs is off", async () => {
+  const entries = {};
+  for (const long_runs of [undefined, true, false]) {
+    const vm = await run_calls({ long_runs, jit_threshold: 64 });
+    entries[long_runs] = vm.exports.armless_jit_stat(2);
+    vm.destroy();
+  }
+  for (const on of [undefined, true]) assert.ok(entries[on] * 3 < entries.false, `entries into compiled code: ${JSON.stringify(entries)}`);
+});
+
 test("compiled code has vector instructions, unless jit_simd is off", async () => {
   const p = new Prog();
   p.li(11, 1_000_000);

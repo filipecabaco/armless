@@ -158,13 +158,18 @@ time in the interpreter, were slower than OpenSSL without them. In Node on Linux
 | base64, there and back | 8 | 36 | 3,792 |
 | UTF-8 decoded | 10 | 194 | 2,743 |
 
-The base64 of V8 also uses LD3, ST4 and the like, which the interpreter still does. The compiled atomics tried
+The base64 of V8 also uses LD3, ST4 and the like; compiled too, later the same day, it went from 35 to 111. The compiled atomics tried
 with it (LDXR, CAS, LDADD... on several CPUs) made a loop on a lock twice as fast and real programs 0 to 4%,
 so they were left out.
 
 What did not pay: `wasm-opt -O3` on armless.wasm; fusing a compare with its branch while still storing
 the flags; a lower `jit_threshold` in the browser (2048 is about 5% faster than 1024 on JSON and
-regular expressions, and 8% on starting Python); a larger `CHAIN_BUDGET` (3%, for later interrupts).
+regular expressions, and 8% on starting Python).
+
+The run loop in the browser looked at the clock every 1024 instructions, near a million calls to JavaScript a
+second. Every 4096, with compiled code running as long, took about 8% off Postgres and Python (2026-12-27);
+16384 took off no more, and fewer looks at the clock alone, half of it. 1 ms timers in Node came as late as
+before. Longer runs of compiled code alone, tried earlier, had cost 3%.
 
 `armless-exec` runs the interpreter unless `ARMLESS_JIT=native` is set: compare with that.
 

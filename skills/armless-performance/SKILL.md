@@ -1,6 +1,6 @@
 ---
 name: armless-performance
-description: Use when armless is slow, when choosing or tuning its speed options (jit_threshold, jit_link, jit_merge, jit_refresh, jit_compact, jit_simd, jit_sqrt, large_tlb, write_filter, low_memory, jit_profile, extenders), when comparing it across browsers or versions, or when changing its JIT, interpreter or memory code for speed. Covers which lever to try first, measuring fairly, and what a change must prove. For a snowglobe site use snowglobe-tuning.
+description: Use when armless is slow, when choosing or tuning its speed options (jit_threshold, jit_link, jit_merge, jit_refresh, jit_compact, jit_simd, jit_sqrt, jit_smp_stores, long_runs, large_tlb, write_filter, low_memory, jit_profile, extenders), when comparing it across browsers or versions, or when changing its JIT, interpreter or memory code for speed. Covers which lever to try first, measuring fairly, and what a change must prove. For a snowglobe site use snowglobe-tuning.
 ---
 
 # armless and speed
@@ -20,7 +20,7 @@ In the order it pays:
 | `jit_threshold` | The one that depends on the program: 512 to 8192 (default 2048). Lower compiles sooner and more, higher less. |
 | `jit_link` | `"loop"` or `false`, to compare or to work around a browser. Don't force `true`: Safari 27.0 to 27.2 can crash on it; the default knows. |
 | `jit_refresh` | On by default in Firefox only, which needs it. |
-| `jit_merge`, `jit_compact`, `jit_simd`, `jit_sqrt`, `jit_hints`, `jit_large_tables`, `large_tlb`, `write_filter`, `low_memory` | On by default and better on. Turn one off to find out whether it causes a problem. |
+| `jit_merge`, `jit_compact`, `jit_simd`, `jit_sqrt`, `jit_smp_stores`, `long_runs`, `jit_hints`, `jit_large_tables`, `large_tlb`, `write_filter`, `low_memory` | On by default and better on. Turn one off to find out whether it causes a problem. |
 
 What each does is in the Readme's options. None of them changes what the guest computes: if one does, that is a bug to report, with the option that shows it.
 
