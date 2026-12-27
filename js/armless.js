@@ -380,6 +380,8 @@
       compact: o.jit_compact !== false,
       simd: o.jit_simd !== false && has_simd(),
       sqrt: o.jit_sqrt !== false,
+      smp_stores: o.jit_smp_stores !== false,
+      long_runs: o.long_runs !== false,
       large_tlb: o.large_tlb !== false,
       write_filter: o.write_filter !== false,
     };
@@ -399,6 +401,8 @@
     if (!settings.compact) exports.armless_jit_compact(0);
     if (!settings.simd) exports.armless_jit_simd(0);
     if (!settings.sqrt) exports.armless_jit_sqrt(0);
+    if (!settings.smp_stores) exports.armless_jit_smp_stores(0);
+    if (!settings.long_runs) exports.armless_long_runs(0);
     if (!settings.large_tlb) exports.armless_large_tlb(0);
     if (!settings.write_filter) exports.armless_write_filter(0);
     exports.armless_jit_link(settings.link);

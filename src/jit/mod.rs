@@ -39,9 +39,6 @@ const MAX_ENTRIES: usize = 192;
 /// the browser, near all that fit: the rest is for what this run gets hot. Natively, few: hot code waits
 /// for Cranelift, which takes far longer (a Python loop ran 6% slower with 32, 12% with 160).
 const KNOWN_ENTRIES: usize = if cfg!(target_arch = "wasm32") { 160 } else { 8 };
-/// Instructions a module may run before it returns to the run loop.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-const CHAIN_BUDGET: u64 = 0x400;
 /// Extra modules a page gets (see `PageInfo::extra`) before its own module is compiled again with
 /// all their entries, so that they chain to one another again. None with `Jit::merge`.
 const CONSOLIDATE: usize = 3;
@@ -234,6 +231,9 @@ pub struct Jit {
     /// Whether modules say which branches are rare (WebAssembly's branch hints), so that the browser keeps
     /// the slow paths out of the way of the others.
     pub hints: bool,
+    /// Instructions compiled code may run, from module to module, before it returns to the run loop
+    /// (`Cpu::set_long_runs`).
+    pub chain: u64,
     /// Whether the lookup table and the jump caches have their larger sizes (`set_large_tables`).
     large_tables: bool,
     /// Compiles are a profile's (`jit_prewarm`), so they wait for the ones code needs now.
@@ -369,8 +369,10 @@ impl Jit {
                 compact: cfg!(target_arch = "wasm32"),
                 simd: cfg!(target_arch = "wasm32"),
                 sqrt: cfg!(target_arch = "wasm32"),
+                smp_stores: cfg!(target_arch = "wasm32"),
                 no_tail_calls: false,
             },
+            chain: crate::cpu::RUN,
             enabled: false,
             sync_compile: false,
             yielded: false,
@@ -1338,7 +1340,7 @@ impl<H: Host> Cpu<H> {
     #[allow(unsafe_code)]
     fn jit_run(&mut self, slot: u32, budget: u64) -> JitStep {
         let before = self.insn_count;
-        self.jit_limit = before.wrapping_add(budget.clamp(1, CHAIN_BUDGET));
+        self.jit_limit = before.wrapping_add(budget.clamp(1, self.jit.chain));
         let pc = self.pc;
         #[cfg(target_arch = "wasm32")]
         {

@@ -1146,6 +1146,19 @@ pub extern "C" fn armless_jit_sqrt(on: u32) {
     cpu().jit.options.sqrt = on != 0;
 }
 
+/// Whether, with several CPUs, stores in the modules compiled from now on leave the exclusive monitor alone
+/// (`gen::Options::smp_stores`). On until turned off.
+#[no_mangle]
+pub extern "C" fn armless_jit_smp_stores(on: u32) {
+    cpu().jit.options.smp_stores = on != 0;
+}
+
+/// Whether the CPU looks at the clock every 4096 instructions or 1024 (`Cpu::set_long_runs`). On until turned off.
+#[no_mangle]
+pub extern "C" fn armless_long_runs(on: u32) {
+    cpu().set_long_runs(on != 0);
+}
+
 /// Whether the CPU looks for a physical page in its table of pages only if it was written since the table was last
 /// empty (`FastTlb::set_write_filter`). On until turned off.
 #[no_mangle]

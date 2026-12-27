@@ -49,10 +49,12 @@ if (boot) {
     ["compiled", {}], ["compiled, jit_compact off", { jit_compact: false }], ["compiled, large_tlb off", { large_tlb: false }],
     ["compiled, low_memory off", { low_memory: false }], ["compiled, jit_merge off", { jit_merge: false }],
     ["compiled, jit_link off", { jit_link: false }], ["compiled, jit_simd off", { jit_simd: false }],
+    ["compiled, long_runs off", { long_runs: false }],
     ["compiled, jit_sqrt and write_filter off", { jit_sqrt: false, write_filter: false }],
     ["compiled, linked by a loop", { jit_link: "loop", jit_refresh: true }],
   ]) add(`self-tests, ${name}`, { ...every, ...options }, (r) => passed(r) || compiled(r));
   add("self-tests, 2 CPUs", { ...suite, jit_threshold: 1, cpus: 2 }, passed);
+  add("self-tests, 2 CPUs, jit_smp_stores off", { ...suite, jit_threshold: 1, cpus: 2, jit_smp_stores: false }, passed);
   // (jit_link undefined: as the browser does best)
   for (const jit_compact of [true, false]) for (const jit_link of [undefined, "loop"]) {
     add(`exclusives in user mode, jit_compact ${jit_compact}${jit_link ? ", linked by a loop" : ""}`,
