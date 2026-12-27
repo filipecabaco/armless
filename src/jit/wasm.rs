@@ -142,6 +142,50 @@ impl Code {
     pub fn atomic_fence(&mut self) {
         self.b.extend_from_slice(&[0xfe, 0x03, 0x00]);
     }
+    /// A vector instruction (0xfd prefix) without immediates.
+    pub fn simd(&mut self, op: u32) {
+        self.b.push(0xfd);
+        leb_u(&mut self.b, op as u64);
+    }
+    pub fn simd_lane(&mut self, op: u32, lane: u8) {
+        self.simd(op);
+        self.b.push(lane);
+    }
+    pub fn v128c(&mut self, v: u128) {
+        self.simd(0x0c);
+        self.b.extend_from_slice(&v.to_le_bytes());
+    }
+    pub fn i8x16_shuffle(&mut self, lanes: [u8; 16]) {
+        self.simd(0x0d);
+        self.b.extend_from_slice(&lanes);
+    }
+    fn simd_mem(&mut self, op: u32, align: u32, off: u64) {
+        self.simd(op);
+        leb_u(&mut self.b, align as u64);
+        leb_u(&mut self.b, off);
+    }
+    pub fn v128_load(&mut self, off: u64) {
+        self.simd_mem(0x00, 3, off)
+    }
+    pub fn v128_load64_zero(&mut self, off: u64) {
+        self.simd_mem(0x5d, 0, off)
+    }
+    pub fn v128_store(&mut self, off: u64) {
+        self.simd_mem(0x0b, 3, off)
+    }
+    /// 1 << `size` bytes, in every lane of that size
+    pub fn v128_load_splat(&mut self, size: u32, off: u64) {
+        self.simd_mem(0x07 + size, 0, off)
+    }
+    /// 1 << `size` bytes into, or out of, a lane of the vector on the stack
+    pub fn v128_load_lane(&mut self, size: u32, lane: u8, off: u64) {
+        self.simd_mem(0x54 + size, 0, off);
+        self.b.push(lane);
+    }
+    pub fn v128_store_lane(&mut self, size: u32, lane: u8, off: u64) {
+        self.simd_mem(0x58 + size, 0, off);
+        self.b.push(lane);
+    }
     pub fn select(&mut self) {
         self.b.push(0x1b);
     }
@@ -494,6 +538,9 @@ impl Code {
     }
     pub fn f32_trunc(&mut self) {
         self.op(0x8f)
+    }
+    pub fn f64_sqrt(&mut self) {
+        self.b.push(0x9f);
     }
     pub fn f32_sqrt(&mut self) {
         self.op(0x91)

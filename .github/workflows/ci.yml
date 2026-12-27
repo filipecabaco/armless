@@ -116,6 +116,9 @@ jobs:
       # armless.wasm: the test makes its programs as machine code and its filesystem in memory
       - name: User mode through armless.js
         run: node --test 'tests/js/*.test.mjs'
+      # Random programs of SIMD and crypto instructions leave the same compiled (jit_simd on and off) as interpreted
+      - name: SIMD instructions, compiled against interpreted
+        run: node tests/js/simd-fuzz.mjs 100
       # armless-gpu.js on a real WebGPU: Dawn (the webgpu package) on lavapipe, which has the
       # shader-f16 llama.cpp's WebGPU backend needs (Chromium's SwiftShader doesn't)
       - name: armless-gpu.js on Dawn

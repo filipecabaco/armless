@@ -27,7 +27,7 @@ const fn sbox() -> ([u8; 256], [u8; 256]) {
     (fwd, inv)
 }
 
-const SBOX: ([u8; 256], [u8; 256]) = sbox();
+static SBOX: ([u8; 256], [u8; 256]) = sbox();
 
 fn bytes(v: u128) -> [u8; 16] {
     v.to_le_bytes()
@@ -85,9 +85,48 @@ fn mix(v: u128, m: [u8; 4]) -> u128 {
     u128::from_le_bytes(r)
 }
 
+/// Every byte times 2 in AES's field.
+fn double(v: u128) -> u128 {
+    const TOPS: u128 = u128::from_le_bytes([0x80; 16]);
+    let top = (v & TOPS) >> 7;
+    ((v & !TOPS) << 1) ^ (top << 4 | top << 3 | top << 1 | top)
+}
+
+/// Every column (32 bits) rotated right by `n` bits.
+fn turn(v: u128, n: u32) -> u128 {
+    let low = u32::MAX >> n;
+    let each = |x: u32| x as u128 | (x as u128) << 32 | (x as u128) << 64 | (x as u128) << 96;
+    (v >> n & each(low)) | (v << (32 - n) & each(!low))
+}
+
 /// AESMC: MixColumns.
 pub fn aesmc(v: u128) -> u128 {
-    mix(v, [2, 3, 1, 1])
+    // 2a + 3b + c + d, for b, c, d the bytes that follow in the column
+    let next = turn(v, 8);
+    double(v ^ next) ^ next ^ turn(v ^ next, 16)
+}
+
+/// SubBytes and MixColumns of a byte at the top of its column.
+static ROUND: [u32; 256] = {
+    let mut t = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        let s = SBOX.0[i] as u32;
+        let s2 = (s << 1) ^ if s & 0x80 != 0 { 0x11b } else { 0 };
+        t[i] = s2 | s << 8 | s << 16 | (s2 ^ s) << 24;
+        i += 1;
+    }
+    t
+};
+
+/// AESE and then AESMC: a round.
+pub fn aes_round(state: u128, key: u128) -> u128 {
+    let v = state ^ key;
+    let (lo, hi) = (v as u64, (v >> 64) as u64);
+    let w = [lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32];
+    let t = |x: u32, row: u32| ROUND[(x >> (8 * row) & 0xff) as usize].rotate_left(8 * row);
+    let c = |i: usize| (t(w[i], 0) ^ t(w[(i + 1) % 4], 1) ^ t(w[(i + 2) % 4], 2) ^ t(w[(i + 3) % 4], 3)) as u64;
+    (c(0) | c(1) << 32) as u128 | ((c(2) | c(3) << 32) as u128) << 64
 }
 
 /// AESIMC: InvMixColumns.
@@ -97,6 +136,35 @@ pub fn aesimc(v: u128) -> u128 {
 
 fn lane(v: u128, e: u32) -> u32 {
     (v >> (32 * e)) as u32
+}
+
+/// The four lanes, taken by halves (WebAssembly's shifts of 128 bits by a variable are a function's).
+#[inline(always)]
+fn to_lanes(v: u128) -> [u32; 4] {
+    let (l, h) = (v as u64, (v >> 64) as u64);
+    [l as u32, (l >> 32) as u32, h as u32, (h >> 32) as u32]
+}
+
+#[inline(always)]
+fn of_lanes(l: [u32; 4]) -> u128 {
+    let half = |a: u32, b: u32| a as u64 | (b as u64) << 32;
+    half(l[0], l[1]) as u128 | (half(l[2], l[3]) as u128) << 64
+}
+
+/// The product of two polynomials over GF(2), of 64 bits each: by 4 bits of `b` at a time.
+pub fn clmul64(a: u64, b: u64) -> u128 {
+    let (mut l, mut h) = ([0u64; 16], [0u64; 16]);
+    (l[1], h[1]) = (a, 0);
+    for i in 1..8 {
+        (l[2 * i], h[2 * i]) = (l[i] << 1, h[i] << 1 | l[i] >> 63);
+        (l[2 * i + 1], h[2 * i + 1]) = (l[2 * i] ^ a, h[2 * i]);
+    }
+    let (mut lo, mut hi) = (0u64, 0u64);
+    for i in (0..16).rev() {
+        let n = (b >> (4 * i)) as usize & 15;
+        (lo, hi) = (lo << 4 ^ l[n], (hi << 4 | lo >> 60) ^ h[n]);
+    }
+    lo as u128 | (hi as u128) << 64
 }
 
 fn lanes(l: [u32; 4]) -> u128 {
@@ -119,22 +187,20 @@ fn parity(x: u32, y: u32, z: u32) -> u32 {
 
 /// SHA1C (op 0), SHA1P (1), SHA1M (2): four rounds on hash state `x` with `e` and words `w`.
 pub fn sha1_rounds(op: u32, x: u128, e: u32, w: u128) -> u128 {
-    let f = [choose, parity, majority][op as usize];
-    let (mut x, mut y) = (x, e);
-    for i in 0..4 {
-        let t = f(lane(x, 1), lane(x, 2), lane(x, 3));
-        y = y
-            .wrapping_add(lane(x, 0).rotate_left(5))
-            .wrapping_add(t)
-            .wrapping_add(lane(w, i));
-        let b = (lane(x, 1).rotate_left(30) as u128) << 32;
-        x = (x & !(0xffff_ffffu128 << 32)) | b;
-        // <Y, X> = ROL(Y:X, 32)
-        let top = lane(x, 3);
-        x = (x << 32) | y as u128;
-        y = top;
+    #[inline(always)]
+    fn rounds(f: impl Fn(u32, u32, u32) -> u32, x: u128, e: u32, w: u128) -> u128 {
+        let ([mut a, mut b, mut c, mut d], mut e) = (to_lanes(x), e);
+        for w in to_lanes(w) {
+            let t = e.wrapping_add(a.rotate_left(5)).wrapping_add(f(b, c, d)).wrapping_add(w);
+            (a, b, c, d, e) = (t, a, b.rotate_left(30), c, d);
+        }
+        of_lanes([a, b, c, d])
     }
-    x
+    match op {
+        0 => rounds(choose, x, e, w),
+        1 => rounds(parity, x, e, w),
+        _ => rounds(majority, x, e, w),
+    }
 }
 
 /// SHA1H: the fixed rotate.
@@ -150,74 +216,54 @@ pub fn sha1su0(d: u128, n: u128, m: u128) -> u128 {
 
 /// SHA1SU1: second half of the message schedule update.
 pub fn sha1su1(d: u128, n: u128) -> u128 {
-    let t = d ^ (n >> 32);
-    let w0 = lane(t, 0).rotate_left(1);
-    let w1 = lane(t, 1).rotate_left(1);
-    let w2 = lane(t, 2).rotate_left(1);
-    let w3 = lane(t, 3).rotate_left(1) ^ lane(t, 0).rotate_left(2);
-    lanes([w0, w1, w2, w3])
+    let (d, n) = (to_lanes(d), to_lanes(n));
+    let t = [d[0] ^ n[1], d[1] ^ n[2], d[2] ^ n[3], d[3]];
+    let r = t.map(|x| x.rotate_left(1));
+    of_lanes([r[0], r[1], r[2], r[3] ^ t[0].rotate_left(2)])
+}
+
+/// Four rounds of SHA-256 on ABCD and EFGH.
+pub fn sha256_rounds(x: u128, y: u128, w: u128) -> (u128, u128) {
+    let [mut a, mut b, mut c, mut d] = to_lanes(x);
+    let [mut e, mut f, mut g, mut h] = to_lanes(y);
+    for w in to_lanes(w) {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let t = h.wrapping_add(s1).wrapping_add(choose(e, f, g)).wrapping_add(w);
+        let u = t.wrapping_add(s0).wrapping_add(majority(a, b, c));
+        (a, b, c, d, e, f, g, h) = (u, a, b, c, d.wrapping_add(t), e, f, g);
+    }
+    (of_lanes([a, b, c, d]), of_lanes([e, f, g, h]))
 }
 
 /// SHA256H (`part1`) and SHA256H2: four rounds; returns the new X or Y half.
 pub fn sha256_hash(x: u128, y: u128, w: u128, part1: bool) -> u128 {
-    let (mut x, mut y) = (x, y);
-    for e in 0..4 {
-        let chs = choose(lane(y, 0), lane(y, 1), lane(y, 2));
-        let maj = majority(lane(x, 0), lane(x, 1), lane(x, 2));
-        let y0 = lane(y, 0);
-        let sigma1 = y0.rotate_right(6) ^ y0.rotate_right(11) ^ y0.rotate_right(25);
-        let t = lane(y, 3)
-            .wrapping_add(sigma1)
-            .wrapping_add(chs)
-            .wrapping_add(lane(w, e));
-        let x3 = t.wrapping_add(lane(x, 3));
-        let x0 = lane(x, 0);
-        let sigma0 = x0.rotate_right(2) ^ x0.rotate_right(13) ^ x0.rotate_right(22);
-        let y3 = t.wrapping_add(sigma0).wrapping_add(maj);
-        x = (x & !(0xffff_ffffu128 << 96)) | ((x3 as u128) << 96);
-        y = (y & !(0xffff_ffffu128 << 96)) | ((y3 as u128) << 96);
-        // <Y, X> = ROL(Y:X, 32)
-        let (xt, yt) = (lane(x, 3), lane(y, 3));
-        x = (x << 32) | yt as u128;
-        y = (y << 32) | xt as u128;
-    }
-    if part1 {
-        x
-    } else {
-        y
-    }
+    let (x, y) = sha256_rounds(x, y, w);
+    if part1 { x } else { y }
 }
 
 /// SHA256SU0.
 pub fn sha256su0(d: u128, n: u128) -> u128 {
-    let t = ((n as u32 as u128) << 96) | (d >> 32);
-    let mut r = [0u32; 4];
-    for (e, out) in r.iter_mut().enumerate() {
-        let x = lane(t, e as u32);
-        let s = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
-        *out = s.wrapping_add(lane(d, e as u32));
-    }
-    lanes(r)
+    let (d, n) = (to_lanes(d), to_lanes(n));
+    let s = |x: u32| x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+    let t = [s(d[1]), s(d[2]), s(d[3]), s(n[0])];
+    of_lanes([
+        d[0].wrapping_add(t[0]),
+        d[1].wrapping_add(t[1]),
+        d[2].wrapping_add(t[2]),
+        d[3].wrapping_add(t[3]),
+    ])
 }
 
 /// SHA256SU1.
 pub fn sha256su1(d: u128, n: u128, m: u128) -> u128 {
-    let t0 = ((m as u32 as u128) << 96) | (n >> 32);
-    let mut r = [0u32; 4];
-    let sigma = |x: u32| x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10);
-    for (e, out) in r[..2].iter_mut().enumerate() {
-        let x = lane(m, e as u32 + 2);
-        *out = sigma(x)
-            .wrapping_add(lane(d, e as u32))
-            .wrapping_add(lane(t0, e as u32));
-    }
-    for e in 2..4 {
-        let x = r[e - 2];
-        r[e] = sigma(x)
-            .wrapping_add(lane(d, e as u32))
-            .wrapping_add(lane(t0, e as u32));
-    }
-    lanes(r)
+    let (d, n, m) = (to_lanes(d), to_lanes(n), to_lanes(m));
+    let s = |x: u32| x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10);
+    let a = s(m[2]).wrapping_add(d[0]).wrapping_add(n[1]);
+    let b = s(m[3]).wrapping_add(d[1]).wrapping_add(n[2]);
+    let e = s(a).wrapping_add(d[2]).wrapping_add(n[3]);
+    let f = s(b).wrapping_add(d[3]).wrapping_add(m[0]);
+    of_lanes([a, b, e, f])
 }
 
 /// SM3 P1, the message permutation.

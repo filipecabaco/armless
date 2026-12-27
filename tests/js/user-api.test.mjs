@@ -795,6 +795,58 @@ test("compiled code finds the registers in the low memory, unless low_memory is 
   }
 });
 
+test("compiled code has vector instructions, unless jit_simd is off", async () => {
+  const p = new Prog();
+  p.li(11, 1_000_000);
+  p.li(0, 7);
+  p.code.push(0x4ea18400, 0xf100056b, 0x54ffffc1); // add v0.4s, v0.4s, v1.4s; subs x11, x11, #1; b.ne back 2
+  const files = filesystem({ calls: p.exit_x0().elf() }), add = Buffer.from([0xfd, 0xae, 0x01]);
+  for (const jit_simd of [undefined, true, false]) {
+    const seen = await compiled_bytes(async () => (await run_calls({ jit_simd, jit_threshold: 64, filesystem: files }, 7)).destroy());
+    assert.equal(seen.some((b) => b.includes(add)), jit_simd !== false, `jit_simd: ${jit_simd}`);
+  }
+});
+
+test("a compiled square root and its flags are the interpreter's, with jit_sqrt and without", async () => {
+  const p = new Prog();
+  // Exact ones, before anything was inexact; then inexact, and what is no ordinary number
+  const values = [4, 0, -0, 2, 9, 1e-310, 1e300, 0.1, -1, NaN, Infinity, -Infinity, 5e-324, 2.2250738585072014e-308, 3];
+  p.put(0x100, new Uint8Array(new Float64Array(values).buffer));
+  p.li(11, 200_000);
+  p.li(0, 0);
+  const round = p.code.length;
+  p.li(1, DATA + 0x100n);
+  p.li(2, values.length);
+  p.code.push(0xd51b443f); // msr fpsr, xzr
+  p.code.push(
+    0xfc408420, // ldr d0, [x1], #8
+    0x1e61c001, // fsqrt d1, d0
+    0x9e660023, // fmov x3, d1
+    0xd53b4424, // mrs x4, fpsr
+    0xcac01c60, // eor x0, x3, x0, ror #7
+    0x8b000080, // add x0, x4, x0
+    0xf1000442, // subs x2, x2, #1
+    0x54ffff21, // b.ne back 7
+    0xf100056b, // subs x11, x11, #1
+  );
+  p.code.push((0x54000001 | ((round - p.code.length) & 0x7ffff) << 5) >>> 0); // b.ne round
+  p.code.push(0xcac08000, 0x92405c00); // eor x0, x0, x0, ror #32; and x0, x0, #0xffffff
+  const files = filesystem({ calls: p.exit_x0().elf() }), sqrt = Buffer.from([0xbf, 0x9f]); // f64.reinterpret_i64; f64.sqrt
+  const codes = [];
+  for (const o of [{ jit: false }, {}, { jit_sqrt: true }, { jit_sqrt: false }, { jit_simd: false }]) {
+    const seen = await compiled_bytes(async () => {
+      const vm = new Armless({ wasm, memory_mb: 64, autostart: false, jit_threshold: 64, filesystem: files, user: { argv: ["/bin/calls"] }, ...o });
+      await vm.ready;
+      const stopped = new Promise((r) => vm.on("stop", r));
+      vm.run();
+      codes.push((await stopped).code);
+      vm.destroy();
+    });
+    assert.equal(seen.some((b) => b.includes(sqrt)), o.jit !== false && o.jit_sqrt !== false, JSON.stringify(o));
+  }
+  assert.ok(codes[0] > 0 && codes.every((c) => c === codes[0]), codes.join());
+});
+
 test("compiled code looks pages up in a table of 8192, unless large_tlb is off", async () => {
   const p = new Prog();
   p.put(0x100, new Uint8Array(8));

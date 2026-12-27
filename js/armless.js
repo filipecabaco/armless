@@ -362,6 +362,11 @@
     };
   }
 
+  /** Whether WebAssembly has vector instructions here: a module with one is valid */
+  function has_simd() {
+    return WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]));
+  }
+
   /** What the options say about compiling, for `jit_table` and `jit_setup`: the page's CPU and each worker's */
   function jit_settings(o) {
     return {
@@ -373,7 +378,10 @@
       large_tables: o.jit_large_tables !== false,
       hints: o.jit_hints !== false,
       compact: o.jit_compact !== false,
+      simd: o.jit_simd !== false && has_simd(),
+      sqrt: o.jit_sqrt !== false,
       large_tlb: o.large_tlb !== false,
+      write_filter: o.write_filter !== false,
     };
   }
 
@@ -382,14 +390,17 @@
    * (Also in the workers' source: it uses nothing around it.)
    */
   function jit_setup(exports, imports, settings) {
-    for (const name of ["read", "write", "flags", "interp", "fp3"]) {
+    for (const name of ["read", "write", "flags", "interp", "fp3", "crypto"]) {
       imports["armless_jit_" + name] = exports["armless_jit_" + name];
     }
     // (on unless turned off)
     if (!settings.large_tables) exports.armless_jit_large_tables(0);
     if (!settings.hints) exports.armless_jit_hints(0);
     if (!settings.compact) exports.armless_jit_compact(0);
+    if (!settings.simd) exports.armless_jit_simd(0);
+    if (!settings.sqrt) exports.armless_jit_sqrt(0);
     if (!settings.large_tlb) exports.armless_large_tlb(0);
+    if (!settings.write_filter) exports.armless_write_filter(0);
     exports.armless_jit_link(settings.link);
     exports.armless_jit_merge(settings.merge ? 1 : 0);
     exports.armless_jit_config(settings.on ? 1 : 0, settings.threshold);

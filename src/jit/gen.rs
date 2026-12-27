@@ -24,6 +24,7 @@
 mod fp;
 mod mem;
 mod simd;
+mod vector;
 
 use super::wasm::{Code, FuncType, Import, BLOCK_TYPE, EMPTY, I32, I64};
 use crate::bits::{bit, decode_bit_masks, field, sext};
@@ -123,6 +124,7 @@ const H_WRITE: u32 = 1;
 const H_INTERP: u32 = 2;
 const H_FP3: u32 = 3;
 const H_FLAGS: u32 = 4;
+const H_CRYPTO: u32 = 5;
 
 pub fn imports() -> Vec<Import> {
     vec![
@@ -158,6 +160,13 @@ pub fn imports() -> Vec<Import> {
             name: "armless_jit_flags",
             ty: FuncType {
                 params: vec![I32, I64, I64, I64],
+                results: vec![],
+            },
+        },
+        Import {
+            name: "armless_jit_crypto",
+            ty: FuncType {
+                params: vec![I32],
                 results: vec![],
             },
         },
@@ -208,6 +217,10 @@ pub struct Options {
     pub regs: bool,
     /// Fewer machine instructions a guest instruction, for the browser: see `Gen::compact`.
     pub compact: bool,
+    /// SIMD instructions as WebAssembly's (`gen::vector`), which the native JIT does not read.
+    pub simd: bool,
+    /// Double-precision square roots inline, for the browser (`Gen::fp_sqrt_double`).
+    pub sqrt: bool,
     /// Return the next module's table index to who called (`Cpu::jit_run`, which calls it) where there would be
     /// a tail call.
     pub no_tail_calls: bool,
@@ -402,6 +415,8 @@ struct Gen<'a> {
     /// What set the flags last, while a condition can be worked out from F0 to F2.
     fused: Option<Fused>,
     flags: Flags,
+    /// This block made sure that SIMD&FP may be used (`Gen::fp_checked`).
+    fp_ok: bool,
 }
 
 /// A point in the code to go back to (`Gen::rewind`), when what was emitted since is no use.
@@ -412,6 +427,7 @@ struct Mark {
     valid: u32,
     fused: Option<Fused>,
     flags: Flags,
+    fp_ok: bool,
 }
 
 impl Gen<'_> {
@@ -422,6 +438,7 @@ impl Gen<'_> {
             valid: self.valid,
             fused: self.fused,
             flags: self.flags,
+            fp_ok: self.fp_ok,
         }
     }
 
@@ -431,6 +448,7 @@ impl Gen<'_> {
         self.valid = m.valid;
         self.fused = m.fused;
         self.flags = m.flags;
+        self.fp_ok = m.fp_ok;
     }
 
     /// Push register `i` (31: SP), whose field is at `addr`.
@@ -1078,6 +1096,9 @@ impl Gen<'_> {
 
     /// Translate one instruction. Returns false if it needs the interpreter.
     fn insn(&mut self, insn: u32) -> bool {
+        if insn >> 24 == 0xd5 {
+            self.fp_ok = false; // (it may write CPACR_EL1)
+        }
         match (insn >> 25) & 0xf {
             0b1000 | 0b1001 => {
                 let start = self.mark();
@@ -2186,6 +2207,7 @@ pub fn translate_page_code(
         base: 0,
         fused: None,
         flags: Flags::Either,
+        fp_ok: false,
     };
     // loop $top { block $miss { block $e[N-1] ... { block $e0 { br_table } e0 } ... } miss }
     g.c.loop_(EMPTY);
@@ -2227,6 +2249,7 @@ pub fn translate_page_code(
         g.depth_top = n_entries - i as u32 + 1;
         g.nest = 0;
         g.valid = 0;
+        g.fp_ok = false;
         (g.fused, g.flags) = (None, Flags::Either);
         g.base = g.c.depth;
         translate_block(&mut g);

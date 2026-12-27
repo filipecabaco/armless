@@ -360,6 +360,9 @@ impl Gen<'_> {
             if insn & 0xffe0_ec00 == 0x1e60_2800 {
                 return self.fp_add_double(insn, rd, rn, rm);
             }
+            if insn & 0xffff_fc00 == 0x1e61_c000 && self.options.sqrt {
+                return self.fp_sqrt_double(insn, rd, rn);
+            }
             return self.fp_double_sticky(insn, rd, rn, rm);
         }
         match insn & 0xffff_fc00 {
@@ -609,6 +612,23 @@ impl Gen<'_> {
         self.c.i32_and();
         self.c.i32_eqz();
         self.c.i32_and();
+        self.c.i32_or();
+        self.fp_split(insn, |g| g.fp_result(rd, T3, None));
+        true
+    }
+
+    /// FSQRT (double), on the terms of `fp_double_sticky`.
+    fn fp_sqrt_double(&mut self, insn: u32, rd: u32, rn: u32) -> bool {
+        self.fload(rn, true, T0);
+        self.fget(T0, true);
+        self.c.f64_sqrt();
+        self.fset(T3, true);
+        self.fpcr_unusual();
+        self.ixc_clear();
+        self.c.i32_or();
+        self.special(T0, true);
+        self.c.i32_or();
+        self.special(T3, true); // a negative operand gives a NaN
         self.c.i32_or();
         self.fp_split(insn, |g| g.fp_result(rd, T3, None));
         true

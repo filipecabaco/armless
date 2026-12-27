@@ -30,13 +30,33 @@ impl Gen<'_> {
     /// The common integer SIMD&FP instructions, inline. The rest, and any
     /// access CPACR_EL1 traps, go to the interpreter.
     pub(super) fn simd(&mut self, insn: u32) -> bool {
-        self.fp_guarded(insn, |g| g.simd_ops(insn))
+        self.fp_guarded(insn, |g| {
+            if g.options.simd {
+                let start = g.mark();
+                if g.vector(insn) {
+                    return true;
+                }
+                g.rewind(start);
+            }
+            g.simd_ops(insn)
+        })
     }
 
     /// `f`'s translation of a SIMD&FP instruction, run when CPACR_EL1 lets this EL use SIMD&FP;
     /// otherwise the interpreter takes the instruction (and its trap). False if `f` has none.
     pub(super) fn fp_guarded(&mut self, insn: u32, f: impl FnOnce(&mut Self) -> bool) -> bool {
         let start = self.mark();
+        if self.options.simd {
+            self.fp_checked(insn);
+            if !f(self) {
+                self.rewind(start);
+                return false;
+            }
+            if flag_use(insn) == FlagUse::Sets {
+                self.flags_in_memory();
+            }
+            return true;
+        }
         // FPEN allows EL0 and EL1 (3), or only EL1 (1)
         let fpen = if self.l.el == 0 { 3 } else { 1 };
         self.c.i32c(0);

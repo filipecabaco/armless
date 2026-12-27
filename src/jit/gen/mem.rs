@@ -406,6 +406,9 @@ impl Gen<'_> {
         if insn & 0x3b00_0000 == 0x1800_0000 {
             return self.ldr_literal(insn);
         }
+        if insn & 0xbe00_0000 == 0x0c00_0000 {
+            return self.ld1_st1(insn);
+        }
         if bit(insn, 26) {
             return self.fp_guarded(insn, |g| {
                 if insn & 0x3800_0000 == 0x2800_0000 {
@@ -684,6 +687,187 @@ impl Gen<'_> {
         }
     }
 
+    /// Load, or store, the 16-byte registers `regs` at VA, one after the other: with one look at the fast table where
+    /// they are on a page of it, else in halves on the slow path. VA is left as it was, for the writeback.
+    fn q_ldst(&mut self, regs: &[u32], load: bool) {
+        let l = *self.l;
+        let table = if load { l.read } else { l.write };
+        let bytes = 16 * regs.len() as u32;
+        if load {
+            self.tlb_probe(table, bytes);
+        } else {
+            self.tlb_probe_unarmed(table, bytes);
+        }
+        self.c.if_hint(EMPTY, true);
+        self.q_moves(table, regs, 16, load);
+        self.c.else_();
+        for half in 0..2 * regs.len() as u32 {
+            let r = regs[half as usize / 2];
+            if half != 0 {
+                self.va_add(8);
+            }
+            self.c.get(VA);
+            self.c.i32c(8);
+            if load {
+                self.c.call(H_READ);
+                self.c.set(T2);
+                self.check_pending();
+                self.vst(r, half & 1, |g| g.c.get(T2));
+            } else {
+                self.vld(r, half & 1);
+                self.c.call(H_WRITE);
+                self.check_pending();
+            }
+        }
+        self.va_add(8 - bytes as i64);
+        self.c.end();
+    }
+
+    /// The registers `regs`, `size` bytes of each (16, or 8 and the rest zero), moved between memory at VA, whose
+    /// entry in `table` is at IDX, and the CPU.
+    fn q_moves(&mut self, table: FastTable, regs: &[u32], size: u32, load: bool) {
+        let mem = self.data_addr(table);
+        self.c.set(IDX);
+        for (i, &r) in regs.iter().enumerate() {
+            let at = mem + (i as u32 * size) as u64;
+            let reg = self.l.vreg + 16 * r as u64;
+            match (load, size) {
+                (true, 16) => {
+                    self.c.i32c(0);
+                    self.c.get(IDX);
+                    self.c.v128_load(at);
+                    self.c.v128_store(reg);
+                },
+                (true, _) => {
+                    self.c.i32c(0);
+                    self.c.get(IDX);
+                    self.c.v128_load64_zero(at);
+                    self.c.v128_store(reg);
+                },
+                (false, 16) => {
+                    self.c.get(IDX);
+                    self.c.i32c(0);
+                    self.c.v128_load(reg);
+                    self.c.v128_store(at);
+                },
+                (false, _) => {
+                    self.c.get(IDX);
+                    self.vld(r, 0);
+                    self.c.i64_store(at);
+                },
+            }
+        }
+    }
+
+    /// LD1 and ST1: of one to four whole registers, of one lane, and LD1R; with and without post-index.
+    /// Where the fast table doesn't serve them the interpreter does the instruction.
+    fn ld1_st1(&mut self, insn: u32) -> bool {
+        let q = bit(insn, 30);
+        let (single, post) = (bit(insn, 24), bit(insn, 23));
+        let load = bit(insn, 22);
+        let (rm, rn, rt) = (field(insn, 16, 5), field(insn, 5, 5), insn & 31);
+        let (opcode, size) = (field(insn, 12, 4), field(insn, 10, 2));
+        if !self.options.simd || bit(insn, 31) || bit(insn, 21) || (!post && rm != 0) {
+            return false;
+        }
+        let regs: Vec<u32>;
+        // Of a lane: the log2 of its size, and which it is
+        let mut lane = None;
+        let bytes;
+        if single {
+            let (scale, s) = (field(insn, 14, 2), bit(insn, 12) as u32);
+            if bit(insn, 13) {
+                return false; // LD3, and the like
+            }
+            let index = (q as u32) << 3 | s << 2 | size;
+            lane = Some(match scale {
+                0 => (0, Some(index)),
+                1 if size & 1 == 0 => (1, Some(index >> 1)),
+                2 if size == 0 => (2, Some(index >> 2)),
+                2 if size == 1 && s == 0 => (3, Some(index >> 3)),
+                3 if load && s == 0 => (size, None),
+                _ => return false,
+            });
+            regs = vec![rt];
+            bytes = 1 << lane.map_or(0, |(size, _)| size);
+        } else {
+            let n = match opcode {
+                0b0111 => 1,
+                0b1010 => 2,
+                0b0110 => 3,
+                0b0010 => 4,
+                _ => return false,
+            };
+            regs = (0..n).map(|i| (rt + i) & 31).collect();
+            bytes = n * if q { 16 } else { 8 };
+        }
+        self.fp_guarded(insn, |g| {
+            let l = *g.l;
+            let table = if load { l.read } else { l.write };
+            g.xs(rn);
+            g.c.set(VA);
+            if post && rm != 31 {
+                g.xr(rm);
+                g.c.set(T1);
+            }
+            // The interpreter's way changes no register but these
+            let (valid, fused) = (g.valid & !(post as u32 * (1 << rn)), g.fused);
+            if load {
+                g.tlb_probe(table, bytes);
+            } else {
+                g.tlb_probe_unarmed(table, bytes);
+            }
+            g.c.if_hint(EMPTY, true);
+            match lane {
+                None => g.q_moves(table, &regs, if q { 16 } else { 8 }, load),
+                Some((size, index)) => {
+                    let mem = g.data_addr(table);
+                    g.c.set(IDX);
+                    let reg = l.vreg + 16 * rt as u64;
+                    if load {
+                        g.c.i32c(0);
+                    }
+                    g.c.get(IDX);
+                    match index {
+                        None => g.c.v128_load_splat(size, mem),
+                        Some(i) => {
+                            g.c.i32c(0);
+                            g.c.v128_load(reg);
+                            if load {
+                                g.c.v128_load_lane(size, i as u8, mem);
+                            } else {
+                                g.c.v128_store_lane(size, i as u8, mem);
+                            }
+                        },
+                    }
+                    if load {
+                        if index.is_none() && !q {
+                            g.c.v128c(u64::MAX as u128);
+                            g.c.simd(0x4e); // and
+                        }
+                        g.c.v128_store(reg);
+                    }
+                },
+            }
+            if post {
+                g.ws(rn, |g| {
+                    g.c.get(VA);
+                    if rm == 31 {
+                        g.c.i64c(bytes as i64);
+                    } else {
+                        g.c.get(T1);
+                    }
+                    g.c.i64_add();
+                });
+            }
+            g.c.else_();
+            g.interp(insn);
+            g.c.end();
+            (g.valid, g.fused) = (valid, fused);
+            true
+        })
+    }
+
     /// LDR / STR (immediate, unscaled, pre/post-index, register offset) of B, H, S, D and Q
     /// registers: bits moved between memory and a SIMD&FP register.
     fn fp_ldst_reg(&mut self, insn: u32) -> bool {
@@ -702,7 +886,9 @@ impl Gen<'_> {
         let Some(wb) = self.ldst_reg_addr(insn, size_log) else {
             return false;
         };
-        if load {
+        if size == 16 && self.options.simd {
+            self.q_ldst(&[rt], load);
+        } else if load {
             self.fp_load_vt(size, T2, T3);
             self.fp_set_vt(rt, size, T2, T3);
         } else {
@@ -738,7 +924,9 @@ impl Gen<'_> {
             self.c.i64_add();
         }
         self.c.set(VA);
-        if load {
+        if size == 16 && self.options.simd {
+            self.q_ldst(&[rt, rt2], load);
+        } else if load {
             self.fp_load_vt(size, T2, T3);
             self.va_add(size as i64);
             self.fp_load_vt(size, T4, T0);

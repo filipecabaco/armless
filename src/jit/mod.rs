@@ -367,6 +367,8 @@ impl Jit {
                 native: !cfg!(target_arch = "wasm32"),
                 regs: cfg!(target_arch = "wasm32"),
                 compact: cfg!(target_arch = "wasm32"),
+                simd: cfg!(target_arch = "wasm32"),
+                sqrt: cfg!(target_arch = "wasm32"),
                 no_tail_calls: false,
             },
             enabled: false,
@@ -1472,6 +1474,44 @@ impl<H: Host> Cpu<H> {
         let r = crate::advsimd::fp3_helper(&mut st, op, x, y, d).unwrap_or(0);
         self.sys.fpsr = fpsr;
         r
+    }
+
+    /// The AES instructions, for a block: `op` has Vd in bits 0 to 4, Vn in 5 to 9, and which one above
+    /// (`gen::vector`): AESE, AESD, AESMC, AESIMC, or AESE and AESMC, AESD and AESIMC, of its result.
+    #[inline(always)]
+    pub fn jit_helper_crypto(&mut self, op: u32) {
+        use crate::crypto::*;
+        let (m, tmp) = (self.vreg[(op >> 10 & 31) as usize], (op >> 15 & 31) as usize);
+        let (d, n) = (self.vreg[(op & 31) as usize], self.vreg[(op >> 5 & 31) as usize]);
+        self.vreg[(op & 31) as usize] = match op >> 20 {
+            0 => aese(d, n),
+            1 => aesd(d, n),
+            2 => aesmc(n),
+            3 => aesimc(n),
+            4 => aes_round(d, n),
+            5 => aesimc(aesd(d, n)),
+            op @ 6..=8 => sha1_rounds(op - 6, d, n as u32, m),
+            9 => sha1su0(d, n, m),
+            10 => sha256_hash(d, n, m, true),
+            11 => sha256_hash(n, d, m, false),
+            12 => sha256su1(d, n, m),
+            13 => sha1h(n as u32) as u128,
+            14 => sha1su1(d, n),
+            15 => sha256su0(d, n),
+            16 => sha512h(d, n, m),
+            17 => sha512h2(d, n, m),
+            18 => sha512su1(d, n, m),
+            19 => sha512su0(d, n),
+            20 => clmul64(n as u64, m as u64),
+            21 => clmul64((n >> 64) as u64, (m >> 64) as u64),
+            // SHA256H and the SHA256H2 after it, whose Vn is what this one's Vd was: one call for both
+            _ => {
+                let was = self.vreg[tmp];
+                let (x, y) = sha256_rounds(d, n, m);
+                self.vreg[(op >> 5 & 31) as usize] = if was == d { y } else { sha256_hash(was, n, m, false) };
+                x
+            },
+        };
     }
 
     /// Work out the flags a block kept in locals (`gen::flags_of`), where it leaves.
