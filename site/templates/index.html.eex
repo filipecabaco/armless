@@ -48,6 +48,20 @@
     <p><a href="/examples">All examples</a></p>
   </section>
 
+  <section class="band speed" id="speed" aria-labelledby="speed-h">
+    <h2 id="speed-h">Compiled as it runs</h2>
+    <p>Hot arm64 code becomes WebAssembly, SIMD included, and a restored machine compiles what it needs before you ask. The same commands on the last two releases, in Chrome:</p>
+    <table class="score">
+      <thead><tr><th scope="col">two CPUs, less is better</th><th scope="col">0.39.1</th><th scope="col">0.40.0</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Supabase, adding three notes</th><td>866 ms</td><td>617 ms</td></tr>
+        <tr><th scope="row">Supabase, searching them</th><td>707 ms</td><td>487 ms</td></tr>
+        <tr><th scope="row">Java, matching 60,000 strings</th><td>1,609 ms</td><td>1,124 ms</td></tr>
+      </tbody>
+    </table>
+    <p><a href="/docs/speed">How fast it is, and how to make a machine faster</a></p>
+  </section>
+
   <section class="embed" id="embed" aria-labelledby="embed-h">
     <h2 id="embed-h">Embed it</h2>
     <pre tabindex="0"><code><%= @embed %></code></pre>

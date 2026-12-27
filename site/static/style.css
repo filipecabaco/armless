@@ -140,6 +140,11 @@ svg .peak { fill: none; stroke: var(--faint); stroke-width: 1.25; stroke-dasharr
 .embed h2, .band h2 { margin: 0 0 1.2rem; font-size: 1.125rem; font-weight: 700; letter-spacing: -0.01em; }
 .embed pre { max-width: 58rem; }
 .embed p, .band > p { margin: 1.2rem 0 0; font-size: 0.875rem; }
+.band + .band { padding-top: 0; }
+.speed > p:first-of-type { margin: 0 0 1.2rem; max-width: 70ch; color: var(--muted); }
+.speed .score { max-width: 58rem; }
+.speed .score tbody th { width: 50%; }
+.speed .score td { width: 25%; }
 
 /* ===== Examples: one page each, and the list of them ===== */
 .eyebrow { margin: 0 0 1rem; font-size: 0.8125rem; color: var(--faint); }
