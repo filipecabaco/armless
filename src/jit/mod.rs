@@ -231,9 +231,6 @@ pub struct Jit {
     /// Whether modules say which branches are rare (WebAssembly's branch hints), so that the browser keeps
     /// the slow paths out of the way of the others.
     pub hints: bool,
-    /// Instructions compiled code may run, from module to module, before it returns to the run loop
-    /// (`Cpu::set_long_runs`).
-    pub chain: u64,
     /// Whether the lookup table and the jump caches have their larger sizes (`set_large_tables`).
     large_tables: bool,
     /// Compiles are a profile's (`jit_prewarm`), so they wait for the ones code needs now.
@@ -372,7 +369,6 @@ impl Jit {
                 smp_stores: cfg!(target_arch = "wasm32"),
                 no_tail_calls: false,
             },
-            chain: crate::cpu::RUN,
             enabled: false,
             sync_compile: false,
             yielded: false,
@@ -1340,7 +1336,7 @@ impl<H: Host> Cpu<H> {
     #[allow(unsafe_code)]
     fn jit_run(&mut self, slot: u32, budget: u64) -> JitStep {
         let before = self.insn_count;
-        self.jit_limit = before.wrapping_add(budget.clamp(1, self.jit.chain));
+        self.jit_limit = before.wrapping_add(budget.clamp(1, self.run_length()));
         let pc = self.pc;
         #[cfg(target_arch = "wasm32")]
         {

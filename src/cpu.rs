@@ -222,8 +222,9 @@ pub struct Cpu<H: Host> {
     /// Exclusive monitor: armed (non-zero) by a load-exclusive of physical
     /// address `excl_addr`. Plain fields so JIT-generated code can use them.
     pub(crate) excl_armed: u8,
-    /// Instructions between looks at the clock for the timers, in `run` (`set_long_runs`).
-    poll: u64,
+    /// See `run_length`. (Not natively, where it never changes: with it system calls took 3% longer.)
+    #[cfg(any(target_arch = "wasm32", feature = "wasm-api"))]
+    run_length: u64,
     pub(crate) excl_addr: u64,
     /// What the load saw: a store-exclusive succeeds only if memory still holds it.
     pub(crate) excl_value: u64,
@@ -300,8 +301,9 @@ const CHUNK: usize = FAST_ENTRIES / 64;
 const PAGE_RUN: u64 = 256;
 /// Instructions between two looks at the clock, and the most that compiled code runs before it returns. In the browser
 /// the clock is a call to JavaScript, so it is looked at less often: every few microseconds.
-pub(crate) const RUN: u64 = if cfg!(target_arch = "wasm32") { LONG_RUN } else { SHORT_RUN };
+const RUN: u64 = if cfg!(target_arch = "wasm32") { LONG_RUN } else { SHORT_RUN };
 const SHORT_RUN: u64 = 0x400;
+#[cfg_attr(not(any(target_arch = "wasm32", feature = "wasm-api")), allow(dead_code))]
 const LONG_RUN: u64 = 0x1000;
 
 /// The fast-table slots that may hold an entry: the `filled` ones while there are at most
@@ -642,7 +644,8 @@ impl<H: Host> Cpu<H> {
             tlb: Tlb::new(),
             fast: [FastTlb::new(), FastTlb::new()],
             excl_armed: 0,
-            poll: RUN,
+            #[cfg(any(target_arch = "wasm32", feature = "wasm-api"))]
+            run_length: RUN,
             excl_addr: 0,
             excl_value: 0,
             excl_value2: 0,
@@ -963,10 +966,18 @@ impl<H: Host> Cpu<H> {
     }
 
     /// Whether the clock is looked at every LONG_RUN instructions, and compiled code may run as many, or SHORT_RUN.
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[cfg(any(target_arch = "wasm32", feature = "wasm-api"))]
     pub(crate) fn set_long_runs(&mut self, on: bool) {
-        self.poll = if on { LONG_RUN } else { SHORT_RUN };
-        self.jit.chain = self.poll;
+        self.run_length = if on { LONG_RUN } else { SHORT_RUN };
+    }
+
+    /// Instructions between two looks at the clock, and the most compiled code runs before it returns.
+    #[inline(always)]
+    pub(crate) fn run_length(&self) -> u64 {
+        #[cfg(any(target_arch = "wasm32", feature = "wasm-api"))]
+        return self.run_length;
+        #[cfg(not(any(target_arch = "wasm32", feature = "wasm-api")))]
+        RUN
     }
 
     /// Host time at which the earliest armed timer will fire.
@@ -1059,7 +1070,7 @@ impl<H: Host> Cpu<H> {
                 match dispatched {
                     Some(Some(exit)) => return self.leave(exit),
                     Some(None) => {
-                        if executed - last_poll >= self.poll {
+                        if executed - last_poll >= self.run_length() {
                             last_poll = executed;
                             self.update_timers();
                         }
@@ -1070,7 +1081,7 @@ impl<H: Host> Cpu<H> {
             }
             // A run ends at the next timer poll too (`last_poll + 0x400`), as the straight-line runs of upstream do; a JIT
             // dispatch may have gone past it, and a run is at least one instruction, which `budget` still allows.
-            let limit = budget.min(last_poll + self.poll);
+            let limit = budget.min(last_poll + self.run_length());
             self.jit.last_ran_block = false;
             let (r, n) = self.step_page(pc, limit.saturating_sub(executed).clamp(1, PAGE_RUN));
             executed += n;
@@ -1092,7 +1103,7 @@ impl<H: Host> Cpu<H> {
                 Err(Event::Sync { .. }) => unreachable!("handled in step"),
             }
             // Poll the timer every so often; it is cheap but not free.
-            if executed - last_poll >= self.poll {
+            if executed - last_poll >= self.run_length() {
                 last_poll = executed;
                 self.update_timers();
             }
