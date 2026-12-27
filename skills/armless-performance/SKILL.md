@@ -11,7 +11,7 @@ In the order it pays:
 
 1. The newest release.
 2. User mode instead of a kernel, if it is one program: its system calls cost a tenth or less.
-3. With `initial_state` and one CPU, a `jit_profile` of a run like the real one (`vm.jit_profile()`): its code is compiled at the start.
+3. With `initial_state`, a `jit_profile` of a run like the real one (`await vm.jit_profile()`): its code is compiled at the start.
 4. `extenders` (`vm.extender(name)`, or `armless-run --learn`), for code that profile doesn't have, or with no snapshot. They know a program by its code: the same build of it only.
 5. The options below. The defaults are what measured best, so expect a few percent at most: tuned for two sites they gained 4% and nothing.
 

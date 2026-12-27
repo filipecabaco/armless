@@ -49,7 +49,10 @@
   // this many of its pages at a time
   const PREWARM_SLICE_MS = 4, PREWARM_PAGES = 4;
   // SMP control block (Int32Array over a SharedArrayBuffer)
-  const CTRL_PAUSE = 0, CTRL_PARKED = 1, CTRL_QUIT = 2, CTRL_EXITED = 3, CTRL_WORDS = 4;
+  const CTRL_PAUSE = 0, CTRL_PARKED = 1, CTRL_QUIT = 2, CTRL_EXITED = 3,
+    // The JIT profile the CPUs compile (`_give_profile`): where it is (0: none yet), its length, how many of them
+    // have yet to read it, and whether a restore made it another state's
+    CTRL_PROFILE = 4, CTRL_PROFILE_LEN = 5, CTRL_PROFILE_READERS = 6, CTRL_PROFILE_DROPPED = 7, CTRL_WORDS = 8;
   // What each vCPU worker's time went on (a Float64Array over a SharedArrayBuffer, STAT_WORDS a
   // CPU, each written by its worker alone): running the guest, waiting idle, letting the worker's
   // other tasks run (JIT compilations), slices run, idle waits, events posted to the page, times
@@ -265,6 +268,15 @@
       const mem32 = new Int32Array(memory.buffer);
       const wake = exports.armless_smp_wake_addr(index) >>> 2;
 
+      // Pages of the JIT profile this CPU has still to compile (-1: it has no profile yet)
+      let profile_left = -1, last_profile = 0;
+      // Compile some of it: until `until`, or `stop` says so
+      const prewarm = (until, stop) => {
+        do profile_left = exports.armless_jit_prewarm_some(1); while (profile_left > 0 && now() < until && !stop());
+        while (compiled.length) exports.armless_jit_ready(compiled.pop());
+        last_profile = now();
+      };
+
       let last_yield = now();
       for (;;) {
         if (Atomics.load(ctrl, 2)) break;
@@ -276,6 +288,16 @@
           Atomics.sub(ctrl, 1, 1);
           continue;
         }
+        if (profile_left < 0 && Atomics.load(ctrl, 4)) {
+          const ptr = Atomics.load(ctrl, 4), len = Atomics.load(ctrl, 5);
+          profile_left = exports.armless_jit_prewarm(ptr, len);
+          if (profile_left < 0) {
+            profile_left = 0;
+            post({ t: "log", msg: `armless: JIT profile: CPU ${index} can't read it` });
+          }
+          if (Atomics.sub(ctrl, 6, 1) === 1) exports.armless_free(ptr, len);
+        }
+        if (profile_left > 0 && Atomics.load(ctrl, 7)) profile_left = 0;
         jit_functions.refresh();
         const woken = Atomics.load(mem32, wake);
         const t0 = now();
@@ -288,11 +310,20 @@
           if (result === 1) {
             const w = exports.armless_wake_ms();
             const timeout = w < 0 ? 20 : Math.min(20, Math.max(0, w - t1));
-            if (timeout > 0) {
+            // Nothing to run: time for the profile, until there is
+            if (timeout > 0 && profile_left > 0) {
+              prewarm(t1 + timeout, () => Atomics.load(mem32, wake) !== woken);
+              stat[0] += now() - t1;
+            } else if (timeout > 0) {
               Atomics.wait(mem32, wake, woken, timeout);
               stat[1] += now() - t1;
               stat[4]++;
             }
+          }
+          // A CPU that is never idle compiles some of the profile now and then
+          if (result === 0 && profile_left > 0 && t1 - last_profile > 8) {
+            prewarm(t1 + 2, () => false);
+            stat[0] += now() - t1;
           }
           // Let JIT compilations under way complete now and then. Only then: a turn of the
           // worker's event loop costs well under a millisecond in Chrome but tens in Safari,
@@ -793,7 +824,7 @@
       if (user && !e.armless_user_exec) throw new Error("armless: this build has no user mode");
       if (o.initial_state) {
         // (fetched with the snapshot; the machine starts without waiting for it)
-        const profile = o.jit_profile && o.jit && !smp ? load(o.jit_profile.url ?? o.jit_profile) : null;
+        const profile = o.jit_profile && o.jit ? load(o.jit_profile.url ?? o.jit_profile) : null;
         profile?.catch(() => {});
         await this._restore(o.initial_state.url ?? o.initial_state);
         if (this.destroyed) return this;
@@ -1446,6 +1477,7 @@
       }
       this._ctrl = new Int32Array(new SharedArrayBuffer(CTRL_WORDS * 4));
       this._stats = new Float64Array(new SharedArrayBuffer(this.cpus * STAT_WORDS * 8));
+      this._give_profile();
       for (let i = 0; i < this.cpus; i++) {
         const stack = e.armless_alloc_aligned(STACK_SIZE, 16);
         const tls = e.armless_alloc_aligned(e.__tls_size.value, e.__tls_align.value);
@@ -1636,8 +1668,9 @@
         const was_partial = this._partial;
         try {
           // (the profile was of the state it was made with)
-          this._profile = null;
+          this._profile = this._profile_bytes = null;
           this._prewarm_left = 0;
+          if (this._ctrl) Atomics.store(this._ctrl, CTRL_PROFILE_DROPPED, 1);
           await this._restore(src);
           this._drop_connections();
           this._seed();
@@ -1731,6 +1764,10 @@
         const bytes = await profile;
         // (replaced since: a restore put another state in the machine)
         if (this.destroyed || this._profile !== profile) return;
+        if (this.cpus > 1) {
+          this._profile_bytes = bytes;
+          return this._give_profile();
+        }
         this._with_bytes(bytes, (p, n) => {
           const pages = this.exports.armless_jit_prewarm(p, n);
           if (pages < 0) throw new Error(this._error());
@@ -1740,6 +1777,17 @@
       } catch (err) {
         console.warn("armless: JIT profile: " + (err && err.message || err));
       }
+    }
+
+    // With several CPUs each compiles the profile itself, in its worker, mostly while it has nothing to run
+    _give_profile() {
+      const ctrl = this._ctrl, bytes = this._profile_bytes;
+      if (!ctrl || !bytes) return;
+      this._profile_bytes = null;
+      Atomics.store(ctrl, CTRL_PROFILE_LEN, bytes.length);
+      Atomics.store(ctrl, CTRL_PROFILE_READERS, this.cpus);
+      // (the last to read it frees it)
+      Atomics.store(ctrl, CTRL_PROFILE, this._copy_in(bytes));
     }
 
     _prewarm() {
@@ -1765,20 +1813,21 @@
 
     /**
      * The JIT profile of this machine: the code it compiled and ran since it was made or restored, for the
-     * `jit_profile` option of machines restored from the same snapshot. One CPU only.
+     * `jit_profile` option of machines restored from the same snapshot. A promise of it with several CPUs,
+     * which are held still for it.
      */
     jit_profile() {
-      if (this.cpus > 1) throw new Error("armless: a JIT profile takes a machine with one CPU");
-      return this._read_buf(this.exports.armless_jit_profile());
+      const take = () => this._read_buf(this.exports.armless_jit_profile());
+      return this.cpus > 1 ? this._exclusive(take) : take();
     }
 
     /**
      * An extender called `name` of what this machine compiled and ran, for the `extenders` option of any
-     * machine that runs the same programs. One CPU only.
+     * machine that runs the same programs. A promise of it with several CPUs, as `jit_profile()`.
      */
     extender(name = "") {
-      if (this.cpus > 1) throw new Error("armless: an extender is made on a machine with one CPU");
-      return this._read_buf(this._with_bytes(utf8.encode(name), (p, len) => this.exports.armless_extender(p, len)));
+      const take = () => this._read_buf(this._with_bytes(utf8.encode(name), (p, len) => this.exports.armless_extender(p, len)));
+      return this.cpus > 1 ? this._exclusive(take) : take();
     }
 
     _jit_compile(slot, ptr, len) {

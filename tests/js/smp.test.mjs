@@ -109,3 +109,54 @@ test("a lock keeps two CPUs apart, and stores between exclusives count, with jit
     assert.deepEqual([stop.reason, stop.pc.toString(16)], ["halt", (BASE + 0xc0).toString(16)], JSON.stringify(o));
   }
 });
+
+// Each CPU on a page of its own: a loop that ends, then one that doesn't. The first is over when the snapshot is made
+const LOOPS = new Uint32Array(0x3000 / 4);
+LOOPS.set([
+  0xd2800060, 0xf2b88000, // x0 = 0xc4000003, CPU_ON
+  0xd2800021, // x1 = 1, the CPU
+  0xd2a00402, 0x91400842, // x2 = BASE + 0x2000, where it starts
+  0xd2800003, 0xd4000002, // x3 = 0; hvc #0
+  0x140003f9, // b 0x1000
+]);
+for (const page of [0x1000, 0x2000]) {
+  LOOPS.set([
+    0xd2a00041, // mov x1, #0x20000
+    0xf1000421, // subs x1, x1, #1
+    0x54ffffe1, // b.ne 0x4
+    0x91000442, // add x2, x2, #1
+    0x17ffffff, // b 0xc
+  ], page / 4);
+}
+
+test("every CPU compiles the JIT profile of an earlier run, which several CPUs have too", { skip: !fs.existsSync(wasm_smp) && "no build/armless-smp.wasm" }, async () => {
+  const options = { wasm_smp, memory_mb: 64, cpus: 2, console: false };
+  // What the CPUs compiled and ran, once it is as long as `length` (or a second has gone by)
+  const profile_of = async (vm, length = Infinity) => {
+    let p;
+    for (const end = performance.now() + 1000; performance.now() < end;) {
+      p = (await vm.jit_profile()).slice();
+      if (p.length >= length) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    return p;
+  };
+  const first = new Armless({ ...options, boot: { raw: new Uint8Array(LOOPS.buffer), addr: BASE } });
+  await first.ready;
+  const jit_profile = await profile_of(first);
+  const extender = await first.extender("loops");
+  const initial_state = await first.save_state();
+  first.destroy();
+  assert.equal(new TextDecoder().decode(extender.subarray(0, 8)), "ARMEXT01");
+
+  const run = async (o, length) => {
+    const vm = new Armless({ ...options, initial_state, ...o });
+    await vm.ready;
+    const p = await profile_of(vm, length);
+    vm.destroy();
+    return p;
+  };
+  const [cold, warm] = [await run({}), await run({ jit_profile }, jit_profile.length)];
+  assert.ok(cold.length < jit_profile.length, "the first loops don't run again");
+  assert.deepEqual(warm, jit_profile);
+});
