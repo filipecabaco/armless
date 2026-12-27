@@ -313,15 +313,7 @@ impl Runner {
     /// The code every CPU has compiled (see `Cpu::jit_profile`), one entry per page.
     pub fn jit_profile(&self) -> Vec<crate::jit::profile::Page> {
         let p = self.pause();
-        let mut pages = Vec::new();
-        for c in &p.guards {
-            crate::jit::profile::merge(&mut pages, &c.jit_profile(), usize::MAX);
-        }
-        // Several CPUs compiling the same page is still one run
-        for page in &mut pages {
-            page.runs = 1;
-        }
-        pages
+        crate::jit::profile::of_cpus(p.guards.iter().map(|c| c.jit_profile()))
     }
 
     /// Drop every CPU's compiled code, as a restore does: what is compiled from here on is what

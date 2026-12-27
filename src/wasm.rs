@@ -1213,10 +1213,15 @@ pub extern "C" fn armless_jit_prewarm_some(pages: u32) -> u32 {
     })
 }
 
-/// The JIT profile of what this CPU compiled and ran (at `armless_buf`, its length returned).
+/// What every CPU compiled and ran, all of them held still.
+fn profile_of_run() -> Vec<crate::jit::profile::Page> {
+    crate::jit::profile::of_cpus(vm().cpus.iter().map(|c| c.jit_profile()))
+}
+
+/// The JIT profile of what the CPUs compiled and ran (at `armless_buf`, its length returned).
 #[no_mangle]
 pub extern "C" fn armless_jit_profile() -> u32 {
-    out(crate::jit::profile::write(&cpu().jit_profile()))
+    out(crate::jit::profile::write(&profile_of_run()))
 }
 
 /// Have every CPU compile what an extender (`extender::Extender::write`) knows (`Vm::extend`), on top
@@ -1238,7 +1243,7 @@ pub unsafe extern "C" fn armless_extend(ptr: u32, len: u32) -> i32 {
     }
 }
 
-/// An extender of what this CPU compiled and ran, called what the bytes at `ptr` say (at
+/// An extender of what the CPUs compiled and ran, called what the bytes at `ptr` say (at
 /// `armless_buf`, its length returned).
 ///
 /// # Safety
@@ -1246,7 +1251,7 @@ pub unsafe extern "C" fn armless_extend(ptr: u32, len: u32) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn armless_extender(ptr: u32, len: u32) -> u32 {
     let name = String::from_utf8_lossy(slice(ptr, len));
-    out(crate::extender::Extender::from_profile(&name, &cpu().jit_profile()).write())
+    out(crate::extender::Extender::from_profile(&name, &profile_of_run()).write())
 }
 
 /// Testing aid: return from armless_run after each JIT compile request.

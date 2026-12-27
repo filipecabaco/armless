@@ -152,7 +152,7 @@ vm.on("stop", ({ reason, code }) => console.log(reason, code)); // "exit", 0
 | `large_tlb` | whether the CPU's table of pages has 8192 entries instead of 4096 (default on). Off, two pages a program uses at once are more often in each other's way: the first run of a PL/pgSQL loop took 1.3 to 2 times as long |
 | `write_filter` | whether the CPU goes through its table of pages for one that new code was found in only if it was written since the table was last empty (default on). Off, Supabase's commands took up to a tenth longer |
 | `jit_large_tables` | whether compiled code is found through larger tables, 3.5 MB instead of 0.5 (default on). Off, the entries of a program with much compiled code push one another out more often |
-| `jit_profile` | with `initial_state` and one CPU: a JIT profile (URL or bytes) of an earlier run of the same snapshot, from `vm.jit_profile()` or natively from `Runner::jit_profile`. Its code compiles in the background once the machine runs, instead of when it gets hot; a page that holds other code now is skipped |
+| `jit_profile` | with `initial_state`: a JIT profile (URL or bytes) of an earlier run of the same snapshot, from `vm.jit_profile()` or natively from `Runner::jit_profile`. Its code compiles in the background once the machine runs, instead of when it gets hot: with several CPUs each compiles it, mostly while it has nothing to run. Commands that had been profiled took a tenth to a fifth less on sites with two CPUs (Supabase, Java, Elixir). A page that holds other code now is skipped |
 | `extenders` | extenders (URLs or bytes), from `vm.extender(name)` or natively from `--learn`: what earlier runs of a program (a kernel, a language's runtime) got compiled, known by what its code pages hold. Unlike a `jit_profile`, one works in any machine that runs the same build of the program, with or without a snapshot and on any number of CPUs, and several go together. One that can't be loaded is only a warning |
 | `autostart` | run as soon as it is set up (default true); otherwise call `run()` |
 | `debug` | off by default. On, the machine samples its memory every few seconds and where it moves (loaded, restored, a save), keeps the last 400 in `vm.debug.samples` and emits them as `memory` events; see `memory_report()` |
@@ -213,7 +213,7 @@ connections nobody accepts, and no tunnel takes, are refused.
 ### Calls
 
 - JIT: `jit_profile()` returns what this machine compiled, for the `jit_profile` option;
-  `extender(name)` the same as an extender, for `extenders`. Both on one CPU.
+  `extender(name)` the same as an extender, for `extenders`. With several CPUs both return a promise.
 - Input: `console_input(data)`, `console_resize(cols, rows)`, `serial_input(data)`.
 - Files: `provide_blob(name, data)` to preload a blob, `has_blob(name)`.
 - `connect(port)`: a connection into a server in the guest.

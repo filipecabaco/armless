@@ -44,6 +44,19 @@ pub fn merge(into: &mut Vec<Page>, new: &[Page], max: usize) {
     into.truncate(max);
 }
 
+/// The profile of one run on several CPUs, of what each of them compiled.
+pub fn of_cpus(cpus: impl Iterator<Item = Vec<Page>>) -> Vec<Page> {
+    let mut pages = Vec::new();
+    for c in cpus {
+        merge(&mut pages, &c, usize::MAX);
+    }
+    // Several CPUs compiling the same page is still one run
+    for page in &mut pages {
+        page.runs = 1;
+    }
+    pages
+}
+
 pub fn write(pages: &[Page]) -> Vec<u8> {
     let mut out = Vec::from(MAGIC.as_slice());
     for p in pages {
