@@ -534,7 +534,7 @@ impl<H: Host> Cpu<H> {
             // PMULL/PMULL2 (1Q), from the Cryptographic Extension
             let half = if q { 64 } else { 0 };
             let (a, b) = ((self.v(rn) >> half) as u64, (self.v(rm) >> half) as u64);
-            self.vreg[rd as usize] = poly_mul(a, b, 64);
+            self.vreg[rd as usize] = crate::crypto::clmul64(a, b);
             return Ok(());
         }
         let esize = 8u32 << size;

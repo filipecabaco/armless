@@ -144,6 +144,24 @@ better):
 | and flags worked out only where read, one TLB look per LDP/STP | 191 | 157 |
 | and branches ahead in a page without the dispatch | 170 | 145 |
 
+WebAssembly's vector instructions for the guest's, in the browser, were added on 2026-12-27, with functions of
+armless's for what WebAssembly has no instruction for (AES, SHA, PMULL). Before, the SHA instructions, one at a
+time in the interpreter, were slower than OpenSSL without them. In Node on Linux, in Chrome on an Apple M5 Pro
+(MB/s, more is better; Safari's engine is much the same):
+
+| | before | after | native |
+|---|---|---|---|
+| SHA-256 | 30 | 239 | 3,096 |
+| SHA-512 | 29 | 203 | 1,738 |
+| AES-128-GCM | 5 | 93 | 5,070 |
+| ChaCha20-Poly1305 | 8 | 80 | 1,981 |
+| base64, there and back | 8 | 36 | 3,792 |
+| UTF-8 decoded | 10 | 194 | 2,743 |
+
+The base64 of V8 also uses LD3, ST4 and the like, which the interpreter still does. The compiled atomics tried
+with it (LDXR, CAS, LDADD... on several CPUs) made a loop on a lock twice as fast and real programs 0 to 4%,
+so they were left out.
+
 What did not pay: `wasm-opt -O3` on armless.wasm; fusing a compare with its branch while still storing
 the flags; a lower `jit_threshold` in the browser (2048 is about 5% faster than 1024 on JSON and
 regular expressions, and 8% on starting Python); a larger `CHAIN_BUDGET` (3%, for later interrupts).

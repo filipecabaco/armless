@@ -14,6 +14,18 @@ fn sbox_values() {
     }
 }
 
+/// The faster forms against the definitions, over every byte in every place.
+#[test]
+fn aes_mix_columns_and_round() {
+    let mut x = 0x0123_4567_89ab_cdef_0f1e_2d3c_4b5a_6978u128;
+    for i in 0..4096u32 {
+        x = x.wrapping_mul(0xda94_2042_e4dd_58b5_a5a5_1234_9e37_79b9).rotate_left(29) ^ i as u128;
+        let v = if i < 256 { block([i as u8; 16]) } else { x };
+        assert_eq!(aesmc(v), mix(v, [2, 3, 1, 1]), "{v:x}");
+        assert_eq!(aes_round(v, x), mix(aese(v, x), [2, 3, 1, 1]), "{v:x}");
+    }
+}
+
 /// FIPS-197 appendix C.1 (AES-128), with the round structure ARMv8 code uses:
 /// AESE+AESMC for rounds 1..9, AESE and a final XOR for round 10.
 #[test]
@@ -599,5 +611,24 @@ fn the_instruction_words_reach_their_functions() {
     ] {
         assert!(c.execute(w).is_err(), "{w:#010x} is allocated");
         assert_eq!(c.vreg[4], before);
+    }
+}
+
+#[test]
+fn clmul64_is_the_sum_of_shifted_factors() {
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let slow = |a: u64, b: u64| (0..64).filter(|i| b >> i & 1 != 0).fold(0u128, |r, i| r ^ (a as u128) << i);
+    for (a, b) in [(u64::MAX, u64::MAX), (0, 5), (1 << 63, 1 << 63)] {
+        assert_eq!(clmul64(a, b), slow(a, b));
+    }
+    for _ in 0..1000 {
+        let (a, b) = (next(), next());
+        assert_eq!(clmul64(a, b), slow(a, b));
     }
 }

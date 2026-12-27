@@ -1065,6 +1065,12 @@ pub extern "C" fn armless_jit_flags(code: i32, x: i64, y: i64, r: i64) {
     cpu().jit_helper_flags(code, x as u64, y as u64, r as u64)
 }
 
+/// The AES and SHA instructions and PMULL, for a JIT block (`Cpu::jit_helper_crypto`).
+#[no_mangle]
+pub extern "C" fn armless_jit_crypto(op: i32) {
+    cpu().jit_helper_crypto(op as u32)
+}
+
 /// Interpret one instruction on behalf of a JIT block.
 #[no_mangle]
 pub extern "C" fn armless_jit_interp(insn: i32, pc: i64) -> i32 {
@@ -1124,6 +1130,27 @@ pub extern "C" fn armless_jit_hints(on: u32) {
 #[no_mangle]
 pub extern "C" fn armless_jit_compact(on: u32) {
     cpu().jit.options.compact = on != 0;
+}
+
+/// Whether the modules compiled from now on have WebAssembly's vector instructions (`gen::Options::simd`). On until
+/// turned off, as armless.js does where there are none.
+#[no_mangle]
+pub extern "C" fn armless_jit_simd(on: u32) {
+    cpu().jit.options.simd = on != 0;
+}
+
+/// Whether the modules compiled from now on have double-precision square roots (`gen::Options::sqrt`). On until turned
+/// off.
+#[no_mangle]
+pub extern "C" fn armless_jit_sqrt(on: u32) {
+    cpu().jit.options.sqrt = on != 0;
+}
+
+/// Whether the CPU looks for a physical page in its table of pages only if it was written since the table was last
+/// empty (`FastTlb::set_write_filter`). On until turned off.
+#[no_mangle]
+pub extern "C" fn armless_write_filter(on: u32) {
+    cpu().fast.iter_mut().for_each(|f| f.set_write_filter(on != 0));
 }
 
 /// Whether the CPU's table of pages has 8192 entries or 4096 (`FastTlb::set_large`). On until turned off, before

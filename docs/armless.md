@@ -226,7 +226,8 @@ With several CPUs, a store-exclusive succeeds if memory still holds what its loa
 read (a host compare-and-swap, as QEMU does), and the LSE atomics (CAS, SWP, LDADD...) are host
 compare-and-swap loops on guest RAM, so both are atomic against every other CPU. 128-bit pairs
 (STXP, CASP of X registers) are updated under one machine-wide lock. Unaligned atomics take an
-alignment fault; the JIT leaves atomics and the crypto instructions to the interpreter.
+alignment fault. The JITs leave atomics to the interpreter; the browser's calls armless for the AES
+and SHA instructions and PMULL (`jit_helper_crypto`), the native one leaves them to the interpreter too.
 
 For a snapshot every CPU is paused between instruction slices. A paused CPU counts
 as idle, so a running CPU waiting for TLB acknowledgements does not wait for it.

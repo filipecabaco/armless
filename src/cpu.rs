@@ -356,6 +356,11 @@ impl FastPage {
     }
 }
 
+/// `FastTlb::written` is kept: in the browser (and where it is tested), for native runs to be as they were.
+const WRITE_FILTER: bool = cfg!(any(target_arch = "wasm32", test));
+/// Words of `FastTlb::written`.
+const WRITTEN: usize = 64;
+
 /// Virtual page -> the RAM page it maps to, for pages known to be RAM
 /// with the needed permission at one exception level.
 pub(crate) struct FastTlb {
@@ -371,6 +376,10 @@ pub(crate) struct FastTlb {
     /// process uses cluster (text, heap, stack, libraries), so a flush after many fills still
     /// clears a few chunks, not the whole table.
     chunks: u64,
+    /// Physical pages with a write entry filled since the last flush, by a hash (`written_bit`).
+    written: [u64; WRITTEN],
+    /// Whether `forget_write_page` looks there first (`set_write_filter`); natively it never does.
+    write_filter: bool,
     /// See `mask()`.
     mask: usize,
     /// The linear-memory address of the RAM, in the browser.
@@ -392,6 +401,8 @@ impl FastTlb {
             code_bases: vec![0; CODE_ENTRIES],
             filled: Vec::with_capacity(FILLED_MAX + 1),
             chunks: 0,
+            written: [0; WRITTEN],
+            write_filter: true,
             mask: FAST_ENTRIES - 1,
             ram: 0,
         }
@@ -418,6 +429,12 @@ impl FastTlb {
         self.mask = if on { FAST_ENTRIES } else { SMALL_FAST_ENTRIES } - 1;
     }
 
+    /// Whether `forget_write_page` first asks `written`.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn set_write_filter(&mut self, on: bool) {
+        self.write_filter = on;
+    }
+
     /// See `FastPage::read_add`.
     #[inline(always)]
     fn add(&self, page: u64, base: u64) -> u32 {
@@ -440,6 +457,10 @@ impl FastTlb {
         let i = self.index(page);
         self.pages[i].write_tag = page_tag(page);
         self.pages[i].write_base = crate::ram::fast_base(base);
+        if WRITE_FILTER {
+            let (word, bit) = Self::written_bit(base);
+            self.written[word] |= bit;
+        }
         self.pages[i].write_add = self.add(page, base);
         self.filled(i);
     }
@@ -462,6 +483,9 @@ impl FastTlb {
         self.chunks = 0;
         self.code_page = u64::MAX;
         self.code_tag.fill(u64::MAX);
+        if WRITE_FILTER {
+            self.written = [0; WRITTEN];
+        }
     }
 
     /// Remove entries for the virtual page `page` (compared under `mask`).
@@ -484,8 +508,21 @@ impl FastTlb {
         }
     }
 
+    /// Where `written` has the physical page at `base` (and others).
+    #[inline(always)]
+    fn written_bit(base: u64) -> (usize, u64) {
+        let page = (base >> 12) as usize;
+        (page / 64 % WRITTEN, 1 << (page % 64))
+    }
+
     /// Remove write entries mapping to the physical page at `base`.
     pub(crate) fn forget_write_page(&mut self, base: u64) {
+        if WRITE_FILTER && self.write_filter {
+            let (word, bit) = Self::written_bit(base);
+            if self.written[word] & bit == 0 {
+                return; // no entry since the last flush was for it
+            }
+        }
         let base = crate::ram::fast_base(base);
         // Only filled slots can hold an entry
         each_filled(&self.filled, self.chunks, |i| {
@@ -2078,6 +2115,30 @@ mod fast_tlb_tests {
             for i in 0..size {
                 let slot = another_slot(i) as usize & (size - 1);
                 assert!(slot != i && slot != (i + 1) & (size - 1), "slot {i} of {size}");
+            }
+        }
+    }
+
+    /// A page written has its entries dropped, by the filter and without; one that wasn't keeps the others', and is
+    /// found again when it was written after a flush.
+    #[test]
+    fn a_written_page_is_forgotten_with_the_filter_and_without() {
+        for filter in [true, false] {
+            let mut f = FastTlb::new();
+            f.set_write_filter(filter);
+            let written = |f: &FastTlb, page: u64| f.pages[f.index(page)].write_tag == page_tag(page);
+            // 0x40_1000 and the page 4096 pages on have the same bit
+            let (a, b, c) = (0x4000_1000, 0x4100_1000, 0x4000_2000);
+            for round in 0..2 {
+                f.fill_write(5, a);
+                f.fill_write(6, a);
+                f.fill_write(7, c);
+                f.forget_write_page(b);
+                assert!(written(&f, 5) && written(&f, 6) && written(&f, 7), "{filter} {round}");
+                f.forget_write_page(a);
+                assert!(!written(&f, 5) && !written(&f, 6) && written(&f, 7), "{filter} {round}");
+                f.flush();
+                assert!(!written(&f, 7));
             }
         }
     }
