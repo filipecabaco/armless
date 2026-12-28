@@ -2,8 +2,8 @@ name: Site
 
 # Gathers the site's content (landing page, examples and docs) with site/build.exs and deploys it
 # to Fly (site/fly.toml: site/server.exs renders each page from its template and site/_out, and
-# sends the headers that make its pages cross-origin isolated). Every merge to main redeploys it: the docs are cut from Readme.md and
-# docs/, the footer carries the version from Cargo.toml, and the machines are put together afresh.
+# sends the headers that make its pages cross-origin isolated). Every merge to main redeploys it: the docs are Readme.md and
+# docs/ rendered, the footer carries the version from Cargo.toml, and the machines are put together afresh.
 #
 # The machines run armless as built from this commit: armless.wasm and armless-smp.wasm by
 # build-wasm.sh, and a native armless-run, which boots the guest and saves it for the examples

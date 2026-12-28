@@ -1,7 +1,7 @@
 # Where things are
 
-Where to look to change something, and which tests say it still works. Each module starts with a
-`//!` comment saying what it holds; this is the index of them.
+Which file to open to change something, and which tests cover it. Each module starts with a
+`//!` comment that says what it holds. This is the index.
 
 ## The machine (`src/`)
 

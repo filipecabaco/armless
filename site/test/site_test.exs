@@ -1,6 +1,6 @@
 #!/usr/bin/env elixir
 
-# Tests for the site: how site/build.exs cuts and links the docs, and that
+# Tests for the site: how site/build.exs renders and links the docs, and that
 # site/guest/trench.awk's CPUs together draw exactly the picture one CPU draws. That a full
 # build, as the server serves it, leaves no broken link or anchor is site/test/links_test.exs.
 #
@@ -41,14 +41,6 @@ defmodule SiteTest do
       assert readme["Two"] == "More."
       refute Map.has_key?(readme, "not a heading")
     end
-
-    test "a section on its own page has its ### headings promoted, outside code only" do
-      body = "### Options\n\ntext\n\n```md\n### keep\n```\n\n#### Deeper"
-      promoted = Site.Build.promote(body)
-      assert promoted =~ ~r/^## Options$/m
-      assert promoted =~ ~r/^### keep$/m
-      assert promoted =~ ~r/^### Deeper$/m
-    end
   end
 
   describe "headings" do
@@ -87,30 +79,45 @@ defmodule SiteTest do
       assert html =~ ~s(<code class="nw">--boot-fs</code>)
     end
 
-    test "the landing page's snippet is the README's browser example, escaped" do
+    test "code is highlighted by its language, and stays the same text" do
+      code = "let n = \"<x>\"; // y\n\nfn main() {}"
+
+      for info <- ["rust", "rust,no_run"] do
+        html = Site.Build.render("```#{info}\n#{code}\n```")
+        assert html =~ ~s(class="language-rust")
+        assert html =~ ~r/<span class="l-keyword[^"]*">fn</
+        # one thing to focus: the <pre>
+        assert length(String.split(html, "tabindex")) == 2
+        text = html |> String.replace(~r/<[^>]+>/, "") |> String.replace("&lt;", "<") |> String.replace("&gt;", ">") |> String.replace("&quot;", "\"")
+        assert String.trim_trailing(text) == code
+      end
+
+      refute Site.Build.render("```text\nfn main() {}\n```") =~ "l-keyword"
+    end
+
+    test "the landing page's snippet is the README's browser example, highlighted" do
       embed = Site.Build.embed(%{"Quick start" => "### Browser\n\n```html\n<script src=\"armless.js\"></script>\n```\n"})
-      assert embed == "&lt;script src=&quot;armless.js&quot;&gt;&lt;/script&gt;"
+      refute embed =~ ~r/<pre|<code/
+      assert embed =~ "l-tag"
+      assert String.replace(embed, ~r/<[^>]+>/, "") == "&lt;script src=&quot;armless.js&quot;&gt;&lt;/script&gt;"
     end
   end
 
   describe "links" do
     setup do
       page = %{slug: "index", dir: "", html: nil}
-      owners = %{"building" => "getting-started", "what-it-has" => "index"}
       files = %{"docs/armless.md" => "design"}
-      {:ok, page: page, owners: owners, files: files}
+      {:ok, page: page, files: files}
     end
 
-    test "an anchor on another page goes to that page", ctx do
-      page = %{ctx.page | html: ~s(<a href="#building">b</a><a href="#what-it-has">w</a>)}
-      out = Site.Build.rewrite_links(page, ctx.owners, ctx.files, Path.expand("../..", __DIR__))
-      assert out =~ ~s(href="/docs/getting-started#building")
-      assert out =~ ~s(href="#what-it-has")
+    test "an anchor on the page stays as it is", ctx do
+      page = %{ctx.page | html: ~s(<a href="#what-it-has">w</a>)}
+      assert Site.Build.rewrite_links(page, ctx.files, Path.expand("../..", __DIR__)) == page.html
     end
 
     test "a docs file becomes its page, a repository file goes to GitHub", ctx do
       page = %{ctx.page | html: ~s(<a href="docs/armless.md#snapshots">d</a><a href="LICENSE">l</a><a href="lib/zstd">z</a><a href="https://v86.example">x</a>)}
-      out = Site.Build.rewrite_links(page, ctx.owners, ctx.files, Path.expand("../..", __DIR__))
+      out = Site.Build.rewrite_links(page, ctx.files, Path.expand("../..", __DIR__))
       assert out =~ ~s(href="/docs/design#snapshots")
       assert out =~ ~s(href="https://github.com/filipecabaco/armless/blob/main/LICENSE")
       assert out =~ ~s(href="https://github.com/filipecabaco/armless/tree/main/lib/zstd")

@@ -2191,3 +2191,12 @@ const _: () = {
     const fn send<T: Send>() {}
     send::<Process>();
 };
+
+/// The Rust programs in the docs, compiled by `cargo test` so that they stay right.
+#[cfg(doctest)]
+mod docs {
+    #[doc = include_str!("../../docs/usage.md")]
+    struct Usage;
+    #[doc = include_str!("../../docs/native-api.md")]
+    struct NativeApi;
+}

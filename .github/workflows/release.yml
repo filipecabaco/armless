@@ -73,7 +73,7 @@ jobs:
         if: steps.version.outputs.tag
         run: |
           mkdir -p dist/armless-web
-          cp js/armless.js js/armless-gpu.js build/armless.wasm build/armless-smp.wasm LICENSE docs/armless.md docs/gpu.md dist/armless-web/
+          cp js/armless.js js/armless-gpu.js build/armless.wasm build/armless-smp.wasm LICENSE docs/usage.md docs/browser-api.md docs/armless.md docs/gpu.md dist/armless-web/
           tar -C dist -czf dist/armless-web.tar.gz armless-web
           ls -la dist/armless-web dist/armless-web.tar.gz
       - uses: actions/upload-artifact@v7
