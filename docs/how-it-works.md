@@ -5,13 +5,7 @@ explained here in a few lines. The [design notes](armless.md) have the details.
 
 ## The big picture
 
-```text
-  the guest       Linux and its programs, or one program in user mode
-  ─────────────────────────────────────────────────────────────────────
-  armless         CPUs · memory · console · files · network · snapshots
-  ─────────────────────────────────────────────────────────────────────
-  the host        a web page, or a native program: time, files, internet
-```
+![The guest, Linux and its programs or one program with no kernel, runs on armless: CPUs, memory, console, files, network and snapshots. armless sends the host events, and the host, a web page or a native program, sends answers when they are ready.](img/machine.svg)
 
 armless never waits for the host. When it needs something, such as a file or a web request, it puts an event in a queue and goes on. The host answers when it can. That is what lets the
 same machine live in a web page, where nothing may block.
@@ -22,6 +16,8 @@ The guest's instructions are for arm64, and a browser only runs WebAssembly. arm
 
 1. **It interprets.** New code is decoded once and run one instruction at a time. It starts at once, but it is slow.
 2. **It compiles.** Code that runs often is translated, a 4 KiB page at a time, to WebAssembly in a page or to the computer's own instructions natively. This is the JIT.
+
+![The guest's arm64 code is interpreted at once. A page that ran often is compiled, and then runs compiled, page after page. A rare instruction, or code the guest changed, goes back to the interpreter.](img/code.svg)
 
 Compiled pages go straight on in one another, without returning to the main loop. Rare instructions are left to the interpreter. If the guest changes code that was compiled, armless throws the
 compiled version away.
@@ -74,6 +70,8 @@ Other connections are up to the host. A page can carry them over a WebSocket tun
 
 A snapshot has the CPUs, the devices, the files the guest wrote, and every page of RAM that isn't all zeroes. It is the same format everywhere, so a machine saved on a server resumes in a
 browser. Files the guest didn't change are fetched again.
+
+![A native host boots the guest, gets it ready and saves it. The snapshot has the CPUs and devices, the RAM that isn't zero and the files the guest wrote. A page, another page and a native host each go on from there.](img/snapshot.svg)
 
 Every restore gets fresh randomness and tells Linux about it. Otherwise two copies of one snapshot would draw the same "random" keys.
 

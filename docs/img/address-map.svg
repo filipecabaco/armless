@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 300" width="720" height="300" font-family="'Space Mono', ui-monospace, Menlo, Consolas, monospace">
+  <title>The guest's physical addresses, from RAM at 0 to the rest of RAM above 4 GiB</title>
+  <rect width="720" height="300" fill="#0d0a07"/>
+  <text x="20" y="32" fill="#97928c" font-size="12" text-anchor="start">0x00_0000_0000</text>
+  <rect x="150" y="16" width="550" height="54" fill="#231f1b" stroke="#5a554f"/>
+  <text x="166" y="48" fill="#f7f2ec" font-size="13" text-anchor="start" font-weight="700">RAM</text>
+  <text x="684" y="48" fill="#b1aba5" font-size="12" text-anchor="end">at most 3 GiB</text>
+  <text x="20" y="92" fill="#97928c" font-size="12" text-anchor="start">0x00_E000_0000</text>
+  <rect x="150" y="76" width="550" height="40" fill="none" stroke="#5a554f"/>
+  <text x="166" y="101" fill="#f7f2ec" font-size="13" text-anchor="start" font-weight="700">PCI devices' memory</text>
+  <text x="684" y="101" fill="#b1aba5" font-size="12" text-anchor="end">console, files, network</text>
+  <text x="20" y="138" fill="#97928c" font-size="12" text-anchor="start">0x00_F000_0000</text>
+  <rect x="150" y="122" width="550" height="40" fill="none" stroke="#5a554f"/>
+  <text x="166" y="147" fill="#f7f2ec" font-size="13" text-anchor="start" font-weight="700">interrupts, serial port, clock</text>
+  <text x="684" y="147" fill="#b1aba5" font-size="12" text-anchor="end">GICv2, 16550, PL031</text>
+  <text x="20" y="184" fill="#97928c" font-size="12" text-anchor="start">0x00_F100_0000</text>
+  <rect x="150" y="168" width="550" height="40" fill="none" stroke="#5a554f"/>
+  <text x="166" y="193" fill="#f7f2ec" font-size="13" text-anchor="start" font-weight="700">PCI configuration</text>
+  <text x="684" y="193" fill="#b1aba5" font-size="12" text-anchor="end">bus 0</text>
+  <text x="20" y="230" fill="#97928c" font-size="12" text-anchor="start">0x01_0000_0000</text>
+  <rect x="150" y="214" width="550" height="54" fill="#231f1b" stroke="#5a554f"/>
+  <text x="166" y="246" fill="#f7f2ec" font-size="13" text-anchor="start" font-weight="700">the rest of RAM</text>
+  <text x="684" y="246" fill="#b1aba5" font-size="12" text-anchor="end">up to 63 GiB in all</text>
+  <text x="700" y="286" fill="#97928c" font-size="12" text-anchor="end">not to scale</text>
+</svg>

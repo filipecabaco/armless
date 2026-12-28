@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 226" width="720" height="226" font-family="'Space Mono', ui-monospace, Menlo, Consolas, monospace">
+  <title>Guest code is interpreted first, compiled once it is hot, and then runs compiled</title>
+  <rect width="720" height="226" fill="#0d0a07"/>
+  <rect x="20" y="40" width="142" height="76" fill="none" stroke="#5a554f"/>
+  <text x="91" y="74" fill="#f7f2ec" font-size="13" text-anchor="middle" font-weight="700">arm64 code</text>
+  <text x="91" y="92" fill="#b1aba5" font-size="12" text-anchor="middle">the guest's</text>
+  <path d="M162 78L199 78" fill="none" stroke="#b1aba5" stroke-width="1.5"/>
+  <path d="M192 74L199 78L192 82Z" fill="#b1aba5"/>
+  <rect x="199" y="40" width="142" height="76" fill="none" stroke="#5a554f"/>
+  <text x="270" y="65" fill="#f7f2ec" font-size="13" text-anchor="middle" font-weight="700">interpret</text>
+  <text x="270" y="83" fill="#b1aba5" font-size="12" text-anchor="middle">at once,</text>
+  <text x="270" y="101" fill="#b1aba5" font-size="12" text-anchor="middle">but slowly</text>
+  <path d="M341 78L378 78" fill="none" stroke="#b1aba5" stroke-width="1.5"/>
+  <path d="M371 74L378 78L371 82Z" fill="#b1aba5"/>
+  <text x="360" y="28" fill="#97928c" font-size="12" text-anchor="middle">ran often</text>
+  <path d="M360 34L360 68" fill="none" stroke="#5a554f" stroke-width="1.5"/>
+  <rect x="378" y="40" width="142" height="76" fill="none" stroke="#5a554f"/>
+  <text x="449" y="65" fill="#f7f2ec" font-size="13" text-anchor="middle" font-weight="700">compile</text>
+  <text x="449" y="83" fill="#b1aba5" font-size="12" text-anchor="middle">a 4 KiB page</text>
+  <text x="449" y="101" fill="#b1aba5" font-size="12" text-anchor="middle">at a time</text>
+  <path d="M520 78L557 78" fill="none" stroke="#b1aba5" stroke-width="1.5"/>
+  <path d="M550 74L557 78L550 82Z" fill="#b1aba5"/>
+  <rect x="557" y="40" width="143" height="76" fill="#231f1b" stroke="#b1aba5"/>
+  <text x="628.5" y="74" fill="#f7f2ec" font-size="13" text-anchor="middle" font-weight="700">run compiled</text>
+  <text x="628.5" y="92" fill="#b1aba5" font-size="12" text-anchor="middle">page after page</text>
+  <path d="M628 116L628 160L270 160L270 116" fill="none" stroke="#b1aba5" stroke-width="1.5"/>
+  <path d="M266 123L270 116L274 123Z" fill="#b1aba5"/>
+  <text x="449" y="180" fill="#97928c" font-size="12" text-anchor="middle">a rare instruction, or code the guest changed</text>
+  <text x="449" y="206" fill="#97928c" font-size="12" text-anchor="middle">compiled to WebAssembly in a page, to the CPU's own code natively</text>
+</svg>

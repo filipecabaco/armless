@@ -47,6 +47,8 @@ More: [examples](usage.md#run-one-program-with-no-kernel), the [`user` option](b
 
 The CPU runs the program at EL0, the level for ordinary programs. Every exception stops the CPU, a system call included. armless reads the call from the registers, answers it, and lets the program go on.
 
+![With a kernel, a system call goes to Linux, whose code is emulated too, and on to armless for a device: getppid takes 890 ns. In user mode it goes straight to armless: 164 ns.](img/syscall.svg)
+
 **Calls that wait.** A read with no input, a wait for a child or a file still being fetched parks its thread. The thread runs the call again when something changes. So a snapshot can be taken whatever the program is
 waiting for.
 
@@ -91,6 +93,8 @@ States saved by armless 0.14 and later still load.
 ## What it saves
 
 A Go program with eight goroutines, as a snowglobe site on macOS:
+
+<!-- chart: ; Less is better. -->
 
 | | user mode | a stripped Linux | Alpine's `linux-virt` |
 |---|---|---|---|

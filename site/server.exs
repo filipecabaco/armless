@@ -95,14 +95,15 @@ defmodule Site do
     html(conn, Templates.index(common(c) ++ [
       demo?: c.demo?,
       embed: c.embed,
+      landing: c.landing,
       machine: machine(c.demo?, "trench", "/bin/sh", @landing_caption, "metrics"),
-      examples: example_list(c.examples)
+      examples: example_list(c)
     ]))
   end)
 
   get("/examples", fn conn ->
     c = content()
-    html(conn, Templates.examples(common(c) ++ [list: example_list(c.examples)]))
+    html(conn, Templates.examples(common(c) ++ [list: example_list(c)]))
   end)
 
   get("/examples/:slug", fn conn ->
@@ -184,12 +185,13 @@ defmodule Site do
     )
   end
 
-  defp example_list(examples) do
+  # Each with a picture of its machine, taken from the running page (static/shots)
+  defp example_list(c) do
     items =
-      examples
+      c.examples
       |> Enum.with_index(1)
       |> Enum.map_join("\n", fn {ex, n} ->
-        ~s(<li><a href="/examples/#{ex.slug}"><span class="n">#{number(n)}</span><span class="t">#{h(ex.title)}</span><span class="d">#{h(ex.description)}</span></a></li>)
+        ~s(<li><a href="/examples/#{ex.slug}"><img src="/shots/#{ex.slug}.webp#{version_query(c)}" alt="" width="960" height="540" loading="lazy"><span class="n">#{number(n)}</span><span class="t">#{h(ex.title)}</span><span class="d">#{h(ex.description)}</span></a></li>)
       end)
 
     ~s(<ol class="examples">\n#{items}\n</ol>)

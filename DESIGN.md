@@ -24,9 +24,12 @@ Space Mono 400 and 700 for everything, including the console. Self-hosted subset
 
 ## Components
 
-- **Landing:** a short hero (headline, one sentence, two buttons), then the machine: the console and a memory pane in one thin-ruled box, a one-line caption, and the embed snippet. Everything else is in the docs.
+- **Landing:** a short hero (headline, one sentence, two buttons), then the machine: the console and a memory pane in one thin-ruled box, a one-line caption, pictures of the examples, the machine's diagram, a speed chart and the embed snippet. Everything else is in the docs.
 - **Machine pane:** from `vm.smp_report()` and `vm.memory_report()` once a second: instructions per second across all CPUs, the number of CPUs, JIT blocks, linear memory, one bar per CPU (its share of the busiest CPU's rate, solid text colour on raised), and a chart of the total over two minutes.
 - **Docs:** plain list of pages on the left (current page underlined), the page, "on this page" on the right from 76rem. Tables scroll inside a ruled region.
+- **Charts:** a table marked `<!-- chart: unit; caption -->` in `docs/` is drawn as bars by `site/build.exs`, with the table folded under it. Bars are told apart by brightness and by the name and value beside each, never by colour. Each group has its own scale, and says so.
+- **Diagrams:** `docs/img/*.svg`, 720 wide, in the colours above on their own dark ground so that they also read on GitHub. The site puts them into the page.
+- **Pictures of the examples:** `site/static/shots/<slug>.webp`, 16:9, real captures of the running example. `gpu` is the same program's output under `armless-exec --gpu` on an M5 Pro. Take a new one when an example changes.
 - **Buttons:** quiet until pointed at; primary is solid text colour. 44px tall on touch screens.
 - **Code blocks:** Space Mono like everything else, highlighted as the site is built (no script), with a quiet copy button (added by `site.js`; without JavaScript the text is still selectable). Short inline code never breaks mid-token.
 - **Console:** the guest boots and the page types `trench`, a script in the initramfs: one busybox awk per CPU draws every Nth row of a ray-cast trench run in place, a new run (seeded weave, panels, TIE fighters and bolts, ending in the exhaust port) every 120 frames. The status line says only what the page has seen happen (booting, starting, flying the trench on N CPUs, the shell is yours). Escape, then Tab, leaves the terminal; a polite live region reads the guest's last line to screen readers.
