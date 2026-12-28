@@ -1,0 +1,18 @@
+#version 450
+// Shared memory, a barrier on whose far side the group's first item sums, and an atomic
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { uint a[]; };
+layout(std430, binding = 1) buffer B { uint total; uint group[]; } b;
+shared uint half_done[64];
+uint at;
+void main() {
+  at = gl_LocalInvocationIndex;
+  half_done[at] = a[gl_GlobalInvocationID.x] + 1u;
+  barrier();
+  if (at == 0u) {
+    uint sum = 0u;
+    for (uint i = 0u; i < 64u; i++) sum += half_done[i];
+    b.group[gl_WorkGroupID.x] = sum;
+    atomicAdd(b.total, sum);
+  }
+}

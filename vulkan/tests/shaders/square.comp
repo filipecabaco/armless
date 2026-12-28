@@ -1,0 +1,11 @@
+#version 450
+// The size of a workgroup and a number, set as the pipeline is made; push constants
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint MUL = 1;
+layout(std430, binding = 0) readonly buffer A { uint a[]; };
+layout(std430, binding = 1) writeonly buffer B { uint b[]; };
+layout(push_constant) uniform P { uint n; uint add; } p;
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i < p.n) b[i] = a[i] * a[i] * MUL + p.add;
+}

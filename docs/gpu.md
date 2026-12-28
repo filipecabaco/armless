@@ -3,7 +3,8 @@
 A program in the guest can compute on the real GPU: the visitor's in a page, the computer's natively. It uses WebGPU compute shaders, which
 is what running a language model or a renderer needs.
 
-It doesn't cover drawing to a screen, and there is no Linux graphics driver. The guest's kernel needs no changes, and user mode works too.
+Programs that use Vulkan for compute run as they are, with [the Vulkan driver](#programs-that-use-vulkan). Drawing to a screen isn't covered. The guest's
+kernel needs no changes, and user mode works too.
 
 ## How it works
 
@@ -87,6 +88,30 @@ build/release/armless-gpu-server 127.0.0.1:7070 &
 build/release/armless-exec --net --allow-private \
   --tunnel gpu.internal:7070=tcp://127.0.0.1:7070 ./my-gpu-program
 ```
+
+## Programs that use Vulkan
+
+`vulkan/` is a Vulkan driver for the guest. An arm64 Linux program that computes with Vulkan finds a GPU as it would on any computer, and doesn't know whether a
+browser or a native host runs its shaders:
+
+```sh
+rustup target add aarch64-unknown-linux-musl
+sh vulkan/guest/build.sh path/to/root        # needs Zig; add gnu for a glibc guest such as Debian
+```
+
+This puts the driver and the file that names it into the guest's root folder. The guest also needs the Vulkan loader: `vulkan-loader` on Alpine, `libvulkan1` on
+Debian. Then turn the GPU on as above and run the program.
+
+llama.cpp from Alpine's packages, with nothing changed, gives the same text on the emulated CPU, on Metal and on WebGPU.
+
+What the driver has:
+
+- Vulkan 1.2's compute: storage and uniform buffers, push constants, specialization constants, copies, fills, fences and timeline semaphores.
+- 8-bit and 16-bit numbers in buffers. WGSL has none, so the driver rewrites the shader to use 32-bit words.
+- No images, no graphics pipelines and no windows. A program that asks for them is told they aren't supported.
+
+The driver turns SPIR-V shaders into WGSL with [naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga). `ARMLESS_VK_LOG=1` in the guest's environment prints the
+Vulkan functions a program asks for that the driver lacks, and `ARMLESS_VK_DUMP=1` prints each shader's WGSL.
 
 ## Write a guest program
 

@@ -125,6 +125,17 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/webgpu" --no-save --no-audit --no-fund webgpu@0.6.2
           WEBGPU_MODULE="$RUNNER_TEMP/webgpu/node_modules/webgpu/index.js" ARMLESS_GPU_TEST_REQUIRE=1 node --test tests/js/gpu.test.mjs
+      # The Vulkan driver's tests again (they ran on wgpu with the workspace's), now on WebGPU: Dawn
+      # refuses shaders wgpu takes
+      - name: Vulkan driver on Dawn
+        run: |
+          WEBGPU_MODULE="$RUNNER_TEMP/webgpu/node_modules/webgpu/index.js" node tests/js/gpu-server.mjs 7071 &
+          server=$!
+          trap 'kill $server' EXIT
+          up=
+          for _ in $(seq 50); do (echo > /dev/tcp/127.0.0.1/7071) 2>/dev/null && { up=1; break; }; sleep 0.2; done
+          [ -n "$up" ] || { echo "gpu-server.mjs did not come up"; exit 1; }
+          ARMLESS_GPU=127.0.0.1:7071 cargo test --release -p armless-vulkan --test driver
       - uses: actions/upload-artifact@v7
         with:
           name: armless-web
