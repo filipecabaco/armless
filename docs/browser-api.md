@@ -230,6 +230,16 @@ vm.on("tcp-connection", (conn) => {
 
 A slow receiver slows the guest down. armless doesn't pile up its data in the page.
 
+## The GPU
+
+`armless-gpu.js`, loaded after `armless.js`, gives the guest the visitor's GPU through WebGPU. The machine needs `network`:
+
+```js
+const detach = ArmlessGPU.attach(vm, { max_memory: 1 << 30 });
+```
+
+`detach()` stops answering new connections. [GPU](gpu.md#in-a-page) lists the options, and says how a Vulkan program in the guest finds it.
+
 ## Jobs
 
 `vm.spawn()` starts a program beside the first one, as root, with pipes instead of a terminal:

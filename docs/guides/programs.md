@@ -144,6 +144,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Use the GPU
+
+A program that computes with Vulkan runs on the real GPU, in a page and natively. Put [armless's driver](../gpu.md#programs-that-use-vulkan) in the same
+filesystem and [turn the GPU on](../gpu.md#turn-it-on).
+
 ## Start faster
 
 The first run is the slowest: files are fetched and code is compiled. Two things help:
