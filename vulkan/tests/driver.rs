@@ -16,6 +16,9 @@ const SMALL: &[u8] = include_bytes!("shaders/small.spv");
 const SHARED: &[u8] = include_bytes!("shaders/shared.spv");
 const SHIFT: &[u8] = include_bytes!("shaders/shift.spv");
 
+const LAYOUT: &[u8] = include_bytes!("shaders/layout.spv");
+const NUMBERS: &[u8] = include_bytes!("shaders/numbers.spv");
+
 const LOCAL: u32 = 0;
 const HOST: u32 = 1;
 
@@ -525,5 +528,204 @@ fn a_wait_ends_in_time_and_a_timeline_counts_up() {
         v.d.wait_semaphores(&wait, u64::MAX).unwrap();
         v.d.wait_for_fences(&[fence], true, u64::MAX).unwrap();
         assert_eq!(v.d.get_semaphore_counter_value(s), Ok(4));
+    }
+}
+
+type Kind = vk::DescriptorType;
+/// Descriptor sets: each its number and its bindings, of a kind and of so many buffers.
+type Sets<'a> = &'a [(u32, &'a [(u32, Kind, &'a [Buffer])])];
+
+impl Vulkan {
+    /// Runs one workgroup of a shader whose sets are not just set 0's storage buffers.
+    fn run_with(&self, code: &[u8], sets: Sets) {
+        unsafe {
+            let last = sets.iter().map(|s| s.0).max().unwrap();
+            let mut layouts = vec![];
+            for n in 0..=last {
+                let set = sets.iter().find(|s| s.0 == n).map_or(&[][..], |s| s.1);
+                let bindings: Vec<_> = set
+                    .iter()
+                    .map(|(b, kind, buffers)| {
+                        vk::DescriptorSetLayoutBinding::default()
+                            .binding(*b)
+                            .descriptor_type(*kind)
+                            .descriptor_count(buffers.len() as u32)
+                            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                    })
+                    .collect();
+                let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+                layouts.push(self.d.create_descriptor_set_layout(&info, None).unwrap());
+            }
+            let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
+            let layout = self.d.create_pipeline_layout(&info, None).unwrap();
+            let code = ash::util::read_spv(&mut std::io::Cursor::new(code)).unwrap();
+            let info = vk::ShaderModuleCreateInfo::default().code(&code);
+            let module = self.d.create_shader_module(&info, None).unwrap();
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(c"main");
+            let info = [vk::ComputePipelineCreateInfo::default()
+                .stage(stage)
+                .layout(layout)];
+            let p = self
+                .d
+                .create_compute_pipelines(vk::PipelineCache::null(), &info, None)
+                .unwrap()[0];
+            let info = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(self.sets)
+                .set_layouts(&layouts);
+            let made = self.d.allocate_descriptor_sets(&info).unwrap();
+            for (n, bindings) in sets {
+                for (b, kind, buffers) in *bindings {
+                    let info: Vec<_> = buffers
+                        .iter()
+                        .map(|b| vk::DescriptorBufferInfo {
+                            buffer: b.b,
+                            offset: 0,
+                            range: vk::WHOLE_SIZE,
+                        })
+                        .collect();
+                    let w = vk::WriteDescriptorSet::default()
+                        .dst_set(made[*n as usize])
+                        .dst_binding(*b)
+                        .descriptor_type(*kind)
+                        .buffer_info(&info);
+                    self.d.update_descriptor_sets(&[w], &[]);
+                }
+            }
+            self.run(|c| {
+                let point = vk::PipelineBindPoint::COMPUTE;
+                self.d.cmd_bind_pipeline(c, point, p);
+                self.d
+                    .cmd_bind_descriptor_sets(c, point, layout, 0, &made, &[]);
+                self.d.cmd_dispatch(c, 1, 1, 1);
+            });
+        }
+    }
+}
+
+#[test]
+fn layouts_wgsl_cannot_say_and_arrays_of_buffers() {
+    let Some(v) = Vulkan::open() else { return };
+    let (u, o) = (v.buffer(112, HOST), v.buffer(108, HOST));
+    let many = [v.buffer(16, HOST), v.buffer(24, HOST)];
+    let f = |x: f32| x.to_bits();
+    let mut input = vec![0; 28];
+    for i in 0..4 {
+        input[i * 4] = 10 + i as u32;
+    }
+    // By rows: 1 2 3, 4 5 6
+    input[16..19].copy_from_slice(&[1.0, 2.0, 3.0].map(f));
+    input[20..23].copy_from_slice(&[4.0, 5.0, 6.0].map(f));
+    input[24..28].copy_from_slice(&[7.0, 8.0, 9.0, 0.5].map(f));
+    u.put(&bytes(&input));
+    many[0].put(&bytes(&[0, 0, 0, 4]));
+    many[1].put(&bytes(&[0, 0, 0, 2, 0, 0]));
+    v.run_with(
+        LAYOUT,
+        &[
+            (
+                0,
+                &[
+                    (0, Kind::UNIFORM_BUFFER, &[u]),
+                    (1, Kind::STORAGE_BUFFER, &[o]),
+                ],
+            ),
+            (5, &[(7, Kind::STORAGE_BUFFER, &many)]),
+        ],
+    );
+    let got = o.words();
+    assert_eq!(got[0..3], [2.0, 4.0, 6.0].map(f));
+    assert_eq!(got[4..7], [8.0, 10.0, 13.0].map(f));
+    assert_eq!([got[8], got[12], got[16], got[20]], [13, 12, 11, 10]);
+    assert_eq!(got[24..27], [f(9.5), 402, 6]);
+}
+
+#[test]
+fn operations_wgsl_has_otherwise_or_not_at_all() {
+    let Some(v) = Vulkan::open() else { return };
+    let (a, b) = (v.buffer(32, HOST), v.buffer(36, HOST));
+    let (x, y) = (-123_456_789i32, 987_654_321i32);
+    let floats = [f32::NAN, f32::INFINITY, -12.0, 0.0].map(f32::to_bits);
+    let mut input = vec![x as u32, y as u32, 40, 0];
+    input.extend(floats);
+    a.put(&bytes(&input));
+    v.run_with(
+        NUMBERS,
+        &[(
+            0,
+            &[
+                (0, Kind::STORAGE_BUFFER, &[a]),
+                (1, Kind::STORAGE_BUFFER, &[b]),
+            ],
+        )],
+    );
+    let product = x as i64 * y as i64;
+    let (sum, carry) = (x as u32).overflowing_add(x as u32);
+    assert_eq!(
+        b.words(),
+        [
+            (product >> 32) as u32,
+            product as u32,
+            sum,
+            carry as u32,
+            x.count_ones(),
+            3,
+            1 + 2,
+            (-0.75f32).to_bits(),
+            4
+        ]
+    );
+}
+
+/// Two buffers in one piece of memory, copies of any number of bytes from anywhere, and a dispatch
+/// whose size is in a buffer.
+#[test]
+fn memory_is_shared_and_copied_by_the_byte() {
+    let Some(v) = Vulkan::open() else { return };
+    unsafe {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        let info = vk::BufferCreateInfo::default().size(1024).usage(usage);
+        let two = [(); 2].map(|()| v.d.create_buffer(&info, None).unwrap());
+        let info = vk::MemoryAllocateInfo::default()
+            .allocation_size(4096)
+            .memory_type_index(LOCAL);
+        let m = v.d.allocate_memory(&info, None).unwrap();
+        v.d.bind_buffer_memory(two[0], m, 0).unwrap();
+        v.d.bind_buffer_memory(two[1], m, 512).unwrap();
+        let (a, b) = (v.buffer(64, HOST), v.buffer(64, HOST));
+        a.put(&(0..64).collect::<Vec<u8>>());
+        b.put(&[255; 64]);
+        v.run(|c| {
+            let part = |src_offset, dst_offset, size| vk::BufferCopy {
+                src_offset,
+                dst_offset,
+                size,
+            };
+            v.d.cmd_copy_buffer(c, a.b, two[0], &[part(3, 512 + 1, 21)]);
+            v.d.cmd_copy_buffer(c, two[1], b.b, &[part(1, 6, 21)]);
+            v.d.cmd_copy_buffer(c, a.b, b.b, &[part(0, 32, 5)]);
+        });
+        let mut want = [255; 64];
+        want[6..27].copy_from_slice(&(3..24).collect::<Vec<u8>>());
+        want[32..37].copy_from_slice(&[0, 1, 2, 3, 4]);
+        assert_eq!(b.get(), want);
+
+        let n = v.buffer(12, HOST);
+        n.put(&bytes(&[2, 1, 1]));
+        let p = v.pipeline(&Shader {
+            constants: &[8, 1],
+            ..Shader::new(SQUARE, 2)
+        });
+        let (a, b) = (v.buffer(128, HOST), v.buffer(128, HOST));
+        a.put(&bytes(&[3; 32]));
+        let set = v.set(&p, &[whole(a), whole(b)]);
+        v.run(|c| {
+            v.dispatch(c, &p, set, &[], &[32, 0], 0);
+            v.d.cmd_dispatch_indirect(c, n.b, 0);
+        });
+        let want = (0..32).map(|i| if i < 16 { 9 } else { 0 });
+        assert_eq!(b.words(), want.collect::<Vec<_>>());
     }
 }

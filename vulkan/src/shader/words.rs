@@ -14,6 +14,8 @@ use std::collections::{HashMap, HashSet};
 /// their structures decorated BufferBlock.
 const UNIFORM: u32 = 2;
 const STORAGE: u32 = 12;
+/// A workgroup's shared memory.
+const SHARED: u32 = 4;
 /// An element of an array of buffers has its binding, and its index from this bit on.
 pub const ELEMENT_SHIFT: u32 = 16;
 
@@ -27,7 +29,7 @@ enum Ty {
     Array { of: u32, n: u32 },
     Runtime { of: u32 },
     Struct { members: Vec<u32> },
-    Pointer { to: u32 },
+    Pointer { to: u32, class: u32 },
     Other,
 }
 
@@ -66,6 +68,8 @@ struct Pass {
     matrix_stride: HashMap<(u32, u32), u32>,
     by_rows: HashSet<(u32, u32)>,
     buffers: HashMap<u32, Buffer>,
+    /// Whether the module has atomics
+    atomics: bool,
     /// Whether buffers become words; if not, only what naga cannot read is said otherwise
     lower: bool,
     /// Those of the new variables that are uniform buffers
@@ -132,6 +136,7 @@ pub fn lower(m: &[u32], always: bool) -> Res<Vec<u32>> {
         buffers: HashMap::new(),
         uniform: HashSet::new(),
         lower: true,
+        atomics: all.iter().any(|w| (227..=242).contains(&(w[0] & 0xffff))),
         places: HashMap::new(),
         next: m[3],
         globals: vec![],
@@ -222,7 +227,13 @@ pub fn lower(m: &[u32], always: bool) -> Res<Vec<u32>> {
                 );
             },
             32 => {
-                p.types.insert(w[1], Ty::Pointer { to: w[3] });
+                p.types.insert(
+                    w[1],
+                    Ty::Pointer {
+                        to: w[3],
+                        class: w[2],
+                    },
+                );
             },
             19 | 25..=27 | 31 | 33 => {
                 p.types.insert(w[1], Ty::Other);
@@ -243,7 +254,7 @@ pub fn lower(m: &[u32], always: bool) -> Res<Vec<u32>> {
     let mut new = vec![];
     let (mut shared, mut arrays) = (false, false);
     for (v, ptr, class) in &buffers {
-        let Some(Ty::Pointer { to }) = p.types.get(ptr) else {
+        let Some(Ty::Pointer { to, .. }) = p.types.get(ptr) else {
             return Err("words: a buffer's type".into());
         };
         let (ty, n) = match p.types.get(to) {
@@ -345,6 +356,18 @@ impl Pass {
         self.globals.extend(op(code, &a));
         self.types.insert(r, t);
         r
+    }
+    /// The type of pointers to `to` in a storage class, made when the module has none.
+    fn pointer(&mut self, class: u32, to: u32) -> u32 {
+        let have = |t: &Ty| matches!(t, Ty::Pointer { to: a, class: b } if (*a, *b) == (to, class));
+        // (Those to buffers are dropped from the module, so another's is never one to use)
+        if !matches!(class, STORAGE | UNIFORM) {
+            let of = self.types.iter().filter(|(_, t)| have(t));
+            if let Some(t) = of.map(|(i, _)| *i).min() {
+                return t;
+            }
+        }
+        self.global_type(32, &[class, to], Ty::Pointer { to, class })
     }
     /// The vector type of `n` of `of`, made when the module has none
     fn vector(&mut self, of: u32, n: u32) -> u32 {
@@ -476,8 +499,8 @@ impl Pass {
                 members: vec![list],
             },
         );
-        let block_ptr = self.global_type(32, &[STORAGE, block], Ty::Pointer { to: block });
-        self.word_ptr = self.global_type(32, &[STORAGE, self.uint], Ty::Pointer { to: self.uint });
+        let block_ptr = self.pointer(STORAGE, block);
+        self.word_ptr = self.pointer(STORAGE, self.uint);
         let mut decorations = vec![];
         if self.lower {
             decorations = vec![
@@ -488,8 +511,7 @@ impl Pass {
         }
         let four = self.vector(self.uint, 4);
         if !self.uniform.is_empty() {
-            self.uniform_ptr =
-                self.global_type(32, &[UNIFORM, self.uint], Ty::Pointer { to: self.uint });
+            self.uniform_ptr = self.pointer(UNIFORM, self.uint);
         }
         for (v, group, binding, uniform) in new {
             decorations.push(op(71, &[*v, 34, *group]));
@@ -503,7 +525,7 @@ impl Pass {
             let list = self.global_type(28, &[four, length], Ty::Array { of: four, n });
             let members = vec![list];
             let block = self.global_type(30, &[list], Ty::Struct { members });
-            let ptr = self.global_type(32, &[UNIFORM, block], Ty::Pointer { to: block });
+            let ptr = self.pointer(UNIFORM, block);
             decorations.push(op(71, &[list, 6, 16]));
             decorations.push(op(71, &[block, 2]));
             decorations.push(op(72, &[block, 0, 35, 0]));
@@ -619,7 +641,7 @@ impl Pass {
                     let at = self.walk(w[2], &[])?;
                     self.load(at)?
                 } else {
-                    let Ty::Pointer { to } = self.ty(self.type_of[&w[2]]) else {
+                    let Ty::Pointer { to, .. } = self.ty(self.type_of[&w[2]]) else {
                         return Err("words: a copy from no pointer".into());
                     };
                     self.val(61, to, &[w[2]])
@@ -691,6 +713,27 @@ impl Pass {
         match code {
             149..=152 => return self.wide(w),
             116 | 139 | 156 | 157 => return self.exact(w),
+            12 if w[3] == self.glsl && matches!(w[4], 51 | 52) => return self.frexp(w),
+            // Of several truths: naga has it for one
+            166 | 167 if self.parts(w[1]).1 > 1 => {
+                let (a, b) = if code == 167 { (w[4], w[3]) } else { (w[3], w[4]) };
+                self.type_of.insert(w[2], w[1]);
+                self.emit(169, &[w[1], w[2], w[3], a, b]);
+                return Ok(());
+            },
+            // Shared memory some of which is atomic is not read or written as a whole
+            61 if self.shared_whole(w[3]).is_some() => {
+                let v = self.gather(w[3], w[1]);
+                self.type_of.insert(w[2], w[1]);
+                self.emit(83, &[w[1], w[2], v]);
+                return Ok(());
+            },
+            62 => {
+                if let Some(t) = self.shared_whole(w[1]) {
+                    self.scatter(w[1], t, w[2]);
+                    return Ok(());
+                }
+            },
             _ => {},
         }
         if let Some((n, as_signed)) = self.signs(w)? {
@@ -844,7 +887,7 @@ impl Pass {
                 let some = self.val(171, bt, &[rest, zero]);
                 let signs = self.val(198, it, &[rest, b]);
                 let differ = self.val(177, bt, &[signs, zero]);
-                let both = self.val(167, bt, &[some, differ]);
+                let both = self.val(169, bt, &[some, differ, some]);
                 let more = self.val(128, it, &[rest, b]);
                 let v = self.val(169, it, &[both, more, rest]);
                 if self.type_of[&v] == w[1] {
@@ -856,6 +899,95 @@ impl Pass {
         };
         self.type_of.insert(w[2], w[1]);
         self.emit(83, &[w[1], w[2], v]);
+        Ok(())
+    }
+
+    /// The structure or array a pointer into shared memory is to, where there are atomics.
+    fn shared_whole(&self, pointer: u32) -> Option<u32> {
+        let t = self.type_of.get(&pointer).filter(|_| self.atomics)?;
+        match self.ty(*t) {
+            Ty::Pointer { to, class: SHARED } => self.members(to).map(|_| to),
+            _ => None,
+        }
+    }
+    fn members(&self, t: u32) -> Option<Vec<u32>> {
+        match self.ty(t) {
+            Ty::Struct { members } => Some(members),
+            Ty::Array { of, n } => Some(vec![of; n as usize]),
+            _ => None,
+        }
+    }
+    fn part_of(&mut self, pointer: u32, k: usize, t: u32) -> u32 {
+        let (to, k) = (self.pointer(SHARED, t), self.u(k as u32));
+        self.val(65, to, &[pointer, k])
+    }
+    fn gather(&mut self, pointer: u32, t: u32) -> u32 {
+        let Some(members) = self.members(t) else {
+            return self.val(61, t, &[pointer]);
+        };
+        let mut parts = vec![];
+        for (k, m) in members.into_iter().enumerate() {
+            let p = self.part_of(pointer, k, m);
+            parts.push(self.gather(p, m));
+        }
+        self.val(80, t, &parts)
+    }
+    fn scatter(&mut self, pointer: u32, t: u32, v: u32) {
+        let Some(members) = self.members(t) else {
+            return self.emit(62, &[pointer, v]);
+        };
+        for (k, m) in members.into_iter().enumerate() {
+            let p = self.part_of(pointer, k, m);
+            let v = self.val(81, m, &[v, k as u32]);
+            self.scatter(p, m, v);
+        }
+    }
+
+    /// A float as a fraction, from a half up to 1, and a power of 2: as a structure, or the power
+    /// through a pointer.
+    fn frexp(&mut self, w: &[u32]) -> Res<()> {
+        let x = w[5];
+        let t = self.type_of[&x];
+        let (_, n) = self.parts(t);
+        let (ut, bt) = (self.vector(self.uint, n), self.booleans(n));
+        let k = |s: &mut Self, v: u32| {
+            let c = s.u(v);
+            s.splat(c, s.uint, n)
+        };
+        let bits = self.val(124, ut, &[x]);
+        let (s23, ones) = (k(self, 23), k(self, 255));
+        let e = self.val(194, ut, &[bits, s23]);
+        let e = self.val(199, ut, &[e, ones]);
+        // 0, and what is not finite, are their own fraction
+        let (keep, half) = (k(self, 0x807f_ffff), k(self, 0x3f00_0000));
+        let f = self.val(199, ut, &[bits, keep]);
+        let f = self.val(197, ut, &[f, half]);
+        let f = self.val(124, t, &[f]);
+        let (one, last, bias, zero) = (k(self, 1), k(self, 253), k(self, 126), k(self, 0));
+        let from_one = self.val(130, ut, &[e, one]);
+        let normal = self.val(178, bt, &[from_one, last]);
+        let f = self.val(169, t, &[normal, f, x]);
+        let e = self.val(130, ut, &[e, bias]);
+        let e = self.val(169, ut, &[normal, e, zero]);
+        self.type_of.insert(w[2], w[1]);
+        let to = match self.ty(w[1]) {
+            Ty::Struct { members } => members[1],
+            _ => match self.ty(self.type_of[&w[6]]) {
+                Ty::Pointer { to, .. } => to,
+                _ => return Err("words: frexp's pointer".into()),
+            },
+        };
+        let e = if to == ut { e } else { self.val(124, to, &[e]) };
+        if w[4] == 52 {
+            self.emit(80, &[w[1], w[2], f, e]);
+            return Ok(());
+        }
+        self.emit(83, &[w[1], w[2], f]);
+        if self.is_place(w[6]) {
+            let at = self.walk(w[6], &[])?;
+            return self.store(at, e);
+        }
+        self.emit(62, &[w[6], e]);
         Ok(())
     }
 
@@ -909,7 +1041,10 @@ impl Pass {
                     // Signed: less each factor for which the other is negative
                     let s31 = k(self, 31);
                     for (p, q) in [(x, y), (y, x)] {
-                        let m = self.val(195, ut, &[p, s31]);
+                        let it = self.vector(self.int, n);
+                        let m = self.val(124, it, &[p]);
+                        let m = self.val(195, it, &[m, s31]);
+                        let m = self.val(124, ut, &[m]);
                         let m = self.val(199, ut, &[m, q]);
                         h = self.val(130, ut, &[h, m]);
                     }
