@@ -1,5 +1,5 @@
 [workspace]
-members = ["user", "gpu", "vulkan"]
+members = ["user", "gpu", "vulkan", "site/guest/shade"]
 
 [package]
 name = "armless"

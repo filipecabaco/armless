@@ -341,7 +341,7 @@ runner.jit_prewarm(&profile::read(&std::fs::read("profile.bin")?)?);
 
 ## Use the GPU
 
-The guest program needs to be written for it: see [GPU](gpu.md).
+A program that computes with Vulkan runs as it is, with [armless's driver](gpu.md#programs-that-use-vulkan) in its filesystem.
 
 **In a page**
 
@@ -351,8 +351,9 @@ The guest program needs to be written for it: see [GPU](gpu.md).
 <script>
   const vm = new Armless({
     wasm: "armless.wasm",
-    boot: { kernel: "Image.gz", initrd: "initrd.cpio" },
+    filesystem: { json: "filesystem.json", baseurl: "blobs/" }, // the program and the driver
     network: { allow: () => false }, // a network card for the GPU, and nothing let out
+    user: { argv: ["vulkaninfo", "--summary"], env: ["PATH=/usr/bin:/bin"] },
   });
   ArmlessGPU.attach(vm);
 </script>
@@ -362,5 +363,5 @@ The guest program needs to be written for it: see [GPU](gpu.md).
 
 ```sh
 cargo build --release -p armless-user --features gpu
-armless-exec --gpu ./my-gpu-program
+ARMLESS_JIT=native build/release/armless-exec --gpu --fs FS /usr/bin/vulkaninfo --summary
 ```

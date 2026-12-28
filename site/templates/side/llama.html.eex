@@ -1,0 +1,18 @@
+<%!-- llama.cpp's pane (llama.js): how the story starts, where it runs, and the native one --%>
+    <div class="pane pane-side">
+      <div class="pane-bar"><span class="pane-name">a story</span><span class="pane-note end">stories15M, 19 MB</span></div>
+      <div class="side-body">
+        <div class="ask">
+          <label class="side-h" for="opening">It starts with</label>
+          <input id="opening" type="text" value="Once upon a time" maxlength="120" autocomplete="off" data-opening disabled>
+        </div>
+        <div class="allow">
+          <label><input type="checkbox" data-vary disabled> a new story each time</label>
+          <label><input type="checkbox" data-cpu disabled> on the emulated CPU, not the GPU</label>
+        </div>
+        <button type="button" class="btn btn-primary" data-go disabled>write it</button>
+        <p class="note" data-verdict aria-live="polite">The first time fetches about 35 MB. Its shaders are compiled at each start, which is most of the wait for the first word.</p>
+        <ul class="cpus meters" data-meters></ul>
+        <div><p class="side-h">What it wrote natively, on an Apple M5 Pro</p><p class="story">Once upon a time<span data-native></span></p></div>
+      </div>
+    </div>

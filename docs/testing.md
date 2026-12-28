@@ -22,6 +22,7 @@ The rest compare armless with something else, or need a kernel, a browser or a f
 | `node tests/js/boot.mjs`, `run-bare.mjs`, `alpine.mjs` | kernels, bare-metal binaries and a real Alpine through `armless.js` |
 | `node tests/js/browser.mjs --browser chrome GUEST_DIR` | the self-tests in a real browser: `chrome`, `firefox` or `safari` |
 | `node tests/js/user.mjs SITE` | a real program in user mode, by hand |
+| `elixir vulkan/tests/khronos/run.exs` | the Vulkan driver against [Khronos's tests](gpu.md#how-it-is-tested) |
 | `ARMLESS_TEST_CPUS=4 cargo test --release -p armless-user` | user mode on four CPUs |
 
 [Where things are](map.md#tests) says what each test file checks, and [Measuring](profiling.md) has the benchmarks.

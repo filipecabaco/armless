@@ -1,7 +1,7 @@
-// A copy button on every code block. Without JavaScript the blocks are still selectable text.
+// A copy button on every code block (what a program says, pre.info, is not one). Without JavaScript the blocks are still selectable text.
 (() => {
   if (!navigator.clipboard) return;
-  for (const pre of document.querySelectorAll("pre")) {
+  for (const pre of document.querySelectorAll("pre:not(.info)")) {
     const wrap = document.createElement("div");
     wrap.className = "code";
     pre.replaceWith(wrap);

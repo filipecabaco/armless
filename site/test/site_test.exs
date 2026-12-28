@@ -179,8 +179,9 @@ defmodule SiteTest do
         assert File.exists?(Path.join([Path.expand("..", __DIR__), "static", "shots", ex.slug <> ".webp"])), "#{ex.slug}: no picture"
         # the script mounts the machine marked with its own name
         assert File.read!(Path.join([Path.expand("..", __DIR__), "static", ex.script])) =~ ~s(data-machine="#{ex.machine}")
-        # and the pane beside its console is a template
-        assert File.exists?(Path.join([Path.expand("..", __DIR__), "templates", "side", ex.side <> ".html.eex"])), "#{ex.slug}: no side #{ex.side}"
+        # and the pane beside its console is a template, or the stage it has in place of both
+        template = if ex.stage, do: ["stage", ex.stage], else: ["side", ex.side]
+        assert File.exists?(Path.join([Path.expand("..", __DIR__), "templates" | template]) <> ".html.eex"), "#{ex.slug}: no #{Enum.join(template, " ")}"
       end
     end
   end

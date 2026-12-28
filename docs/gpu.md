@@ -1,19 +1,69 @@
 # GPU (experimental)
 
-A program in the guest can compute on the real GPU: the visitor's in a page, the computer's natively. It uses WebGPU compute shaders, which
-is what running a language model or a renderer needs.
+An arm64 Linux program in the guest can use the real GPU: the visitor's in a page, the computer's natively. It uses Vulkan, as on any Linux, and
+armless brings the driver. The program doesn't know whether a browser or a native host does the work.
 
-Programs that use Vulkan for compute run as they are, with [the Vulkan driver](#programs-that-use-vulkan). Drawing to a screen isn't covered. The guest's
-kernel needs no changes, and user mode works too.
+This covers compute: language models, simulations, renderers that draw with compute shaders. It doesn't cover graphics pipelines, images or windows.
+The guest's kernel needs no changes, and user mode works too.
+
+Try it: [one Vulkan program, natively and in a tab](https://armless.dev/examples/gpu), [a shader you edit while it draws](https://armless.dev/examples/shader)
+and [llama.cpp](https://armless.dev/examples/llama).
 
 ## How it works
 
-1. The program connects to `gpu.internal:7070`, an address only armless answers.
-2. It sends commands: make a buffer, compile this shader, run it, read the result.
+![A Vulkan program, the Vulkan loader and armless's driver run in the guest. The driver's work goes to the page's WebGPU, or to wgpu on a computer](img/gpu.svg)
+
+1. The program loads Vulkan. The system's loader finds armless's driver, as it would find any other.
+2. The driver turns the program's SPIR-V shaders into WGSL, WebGPU's language, and sends its commands to `gpu.internal:7070`, an address only armless answers.
 3. The page runs them with WebGPU, or the native host with [wgpu](https://wgpu.rs) on Metal, Vulkan, DX12 or GL.
 
-Shaders travel as WGSL text, so the guest compiles nothing. The guest's CPU is still emulated, and only the shaders run on the GPU. Everything sent goes
-through the guest's network, so uploading large buffers is the slow part.
+The guest's CPU is still emulated, and only the shaders run on the GPU. Everything sent goes through the guest's network card, so uploading large buffers is the
+slow part. A program can also skip Vulkan and [speak to that address itself](#without-vulkan).
+
+## Programs that use Vulkan
+
+Put the driver into the guest's root folder. It is built from this repository, with Rust and [Zig](https://ziglang.org):
+
+```sh
+rustup target add aarch64-unknown-linux-musl
+sh vulkan/guest/build.sh path/to/root        # needs Zig; add gnu for a glibc guest such as Debian
+```
+
+That is two files, the driver and the one that names it. The guest also needs the Vulkan loader: `vulkan-loader` on Alpine, `libvulkan1` on
+Debian. Then [turn it on](#turn-it-on) and ask what the program will find:
+
+```sh
+apk add vulkan-tools   # in the guest, or as its filesystem is made
+vulkaninfo --summary   # the GPU's name, driverName = armless, and WebGPU, Metal or Vulkan behind it
+```
+
+llama.cpp from Alpine's packages, with nothing changed, gives the same text on the emulated CPU, on Metal and on WebGPU.
+
+What the driver has:
+
+- Vulkan 1.2's compute: storage and uniform buffers, arrays of them, push constants, specialization constants, indirect dispatch, copies, fills, fences, events
+  and timeline semaphores.
+- 8-bit and 16-bit numbers in buffers, and any layout Vulkan allows. WGSL has neither, so the driver rewrites the shader to use 32-bit words.
+- No images, no graphics pipelines and no windows. A program that asks for them is told they aren't supported.
+- No dispatch from a workgroup other than 0, and no order between workgroups' reads and writes within one dispatch, which WebGPU doesn't have.
+
+The driver turns SPIR-V shaders into WGSL with [naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga). `ARMLESS_VK_LOG=1` in the guest's environment prints the
+Vulkan functions a program asks for that the driver lacks, and `ARMLESS_VK_DUMP=1` prints each shader's WGSL.
+
+### How it is tested
+
+The Khronos Group, which makes Vulkan, publishes its own tests. The ones about compute, buffers and memory run on the driver, once against wgpu and once against
+the browser's code on Dawn, Chrome's WebGPU:
+
+| of 117,445 tests | natively (wgpu) | WebGPU (Dawn) |
+|---|---|---|
+| pass | 15,015 | 15,009 |
+| fail | 323 | 326 |
+| skipped, because they need a feature the driver says it lacks | 102,107 | 102,110 |
+
+That was on an Apple M5 Pro. Three tests pass natively and not on WebGPU, which is stricter about barriers and pointers. All but about 40 of the failures come
+from tests that also draw a picture. [`known.txt`](../vulkan/tests/khronos/known.txt) lists each one with its reason, and
+[`run.exs`](../vulkan/tests/khronos/run.exs) runs them again, with one line of the tests patched as it explains. This isn't Khronos's conformance process, and the driver hasn't been through it.
 
 ## Turn it on
 
@@ -47,6 +97,7 @@ the CPU. `detach()` stops answering new connections.
 | `adapter` | high performance | what to pass to `requestAdapter` |
 | `gpu` | `navigator.gpu` | another WebGPU, such as Dawn's in Node |
 | `host`, `port` | `gpu.internal`, 7070 | where the guest finds it |
+| `nudge` | in Firefox | send empty work while a read waits. Firefox otherwise notices finished work only every 100 ms or so |
 | `log` | `console.warn` | where warnings go |
 
 ### Natively
@@ -89,48 +140,39 @@ build/release/armless-exec --net --allow-private \
   --tunnel gpu.internal:7070=tcp://127.0.0.1:7070 ./my-gpu-program
 ```
 
-## Programs that use Vulkan
+## How fast it is
 
-`vulkan/` is a Vulkan driver for the guest. An arm64 Linux program that computes with Vulkan finds a GPU as it would on any computer, and doesn't know whether a
-browser or a native host runs its shaders:
+Alpine's llama.cpp with its Vulkan backend, run by `armless-exec --gpu` with the native JIT on an Apple M5 Pro (Metal), on 2026-12-28, beside the same program on the
+guest's emulated CPU with one thread:
+
+<!-- chart: ; Milliseconds a token. Less is better. -->
+
+| | on the GPU | on the emulated CPU |
+|---|---|---|
+| smollm2, 135 million weights (271 MB) | 51 ms | 2,031 ms |
+| stories15M, 15 million weights (19 MB) | 17 ms | 44 ms |
+
+The GPU is hardly busy with models this small: most of each token is the guest's CPU recording commands, so a larger model gains more.
+
+[The room on the site](https://armless.dev/examples/gpu), 640 by 400 with 24 rays a pixel, takes 9 ms a frame, which includes bringing each picture back into the guest.
+
+## Run a language model
+
+With Alpine's packages (3.25 or later) and [the driver](#programs-that-use-vulkan) in the guest:
 
 ```sh
-rustup target add aarch64-unknown-linux-musl
-sh vulkan/guest/build.sh path/to/root        # needs Zig; add gnu for a glibc guest such as Debian
+apk add llama-completion libggml-vulkan libggml-cpu vulkan-loader
+llama-completion -m model.gguf -ngl 99 -t 1 -p "Hello"
 ```
 
-This puts the driver and the file that names it into the guest's root folder. The guest also needs the Vulkan loader: `vulkan-loader` on Alpine, `libvulkan1` on
-Debian. Then turn the GPU on as above and run the program.
+`-ngl 99` puts every layer on the GPU. `-t 1` matters: llama.cpp's other CPU threads only wait, and on emulated CPUs that takes time from everything else.
+Its first run compiles its shaders, which takes a few seconds.
 
-llama.cpp from Alpine's packages, with nothing changed, gives the same text on the emulated CPU, on Metal and on WebGPU.
+snowglobe's `examples/ollama` serves Ollama's models with Ollama's API, over llama.cpp's WebGPU backend.
 
-What the driver has:
+## Without Vulkan
 
-- Vulkan 1.2's compute: storage and uniform buffers, arrays of them, push constants, specialization constants, indirect dispatch, copies, fills, fences, events
-  and timeline semaphores.
-- 8-bit and 16-bit numbers in buffers, and any layout Vulkan allows. WGSL has neither, so the driver rewrites the shader to use 32-bit words.
-- No images, no graphics pipelines and no windows. A program that asks for them is told they aren't supported.
-- No dispatch from a workgroup other than 0, and no order between workgroups' reads and writes within one dispatch, which WebGPU doesn't have.
-
-The driver turns SPIR-V shaders into WGSL with [naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga). `ARMLESS_VK_LOG=1` in the guest's environment prints the
-Vulkan functions a program asks for that the driver lacks, and `ARMLESS_VK_DUMP=1` prints each shader's WGSL.
-
-### How it is tested
-
-The Khronos Group, which makes Vulkan, publishes its own tests. The ones about compute, buffers and memory run on the driver, once against wgpu and once against
-the browser's code on Dawn, Chrome's WebGPU:
-
-| of 117,445 tests | natively (wgpu) | WebGPU (Dawn) |
-|---|---|---|
-| pass | 15,015 | 15,009 |
-| fail | 323 | 326 |
-| skipped, because they need a feature the driver says it lacks | 102,107 | 102,110 |
-
-That was on an Apple M5 Pro. Three tests pass natively and not on WebGPU, which is stricter about barriers and pointers. All but about 40 of the failures come
-from tests that also draw a picture. [`known.txt`](../vulkan/tests/khronos/known.txt) lists each one with its reason, and
-[`run.exs`](../vulkan/tests/khronos/run.exs) runs them again, with one line of the tests patched as it explains. This isn't Khronos's conformance process, and the driver hasn't been through it.
-
-## Write a guest program
+A program can send its WebGPU commands to `gpu.internal:7070` itself. It then needs no driver and no shader translation, and its shaders are WGSL text.
 
 ### In C++
 
@@ -152,7 +194,8 @@ zig c++ -target aarch64-linux-musl -O2 -s -static -std=c++17 \
   -I gpu/guest/include program.cpp -o program
 ```
 
-[`site/guest/gpu.cpp`](../site/guest/gpu.cpp) is a whole program, and [runs on the site](https://armless.dev/examples/gpu).
+[`gpu/guest/tests/transfers.cpp`](../gpu/guest/tests/transfers.cpp) is a whole program. llama.cpp's WebGPU backend builds against this header too, unchanged:
+`gpu/guest/build-llama.sh LLAMA_CPP_SRC` makes a static arm64 build. It needs a GPU with `shader-f16`, and uses the CPU without one.
 
 ### In Rust
 
@@ -198,48 +241,6 @@ build/release/armless-exec --gpu build/aarch64-unknown-linux-musl/release/exampl
 A command that fails without a reply of its own, such as a shader that doesn't compile, is reported at the next reply. The connection goes on. A page and a native
 host report the same errors at the same points, though their wording differs.
 
-## How fast it is
-
-The [3D scene from the site](https://armless.dev/examples/gpu), rendered natively by `armless-exec --gpu` at 640×398 on an Apple M5 Pro (Metal), on 2026-12-28.
-The same renderer runs on the guest's emulated CPU to compare:
-
-<!-- chart: ; Less is better. -->
-
-| | a frame |
-|---|---|
-| on the GPU | 5.6 ms |
-| on the emulated CPU | 1,480 ms |
-
-Open the example and press `c` to compare the two in your own browser.
-
-## llama.cpp and Ollama's models
-
-llama.cpp's WebGPU backend builds against the same header, unchanged, and puts a model's layers on the GPU:
-
-```sh
-gpu/guest/build-llama.sh LLAMA_CPP_SRC   # a static arm64 build, with Zig
-build/release/armless-exec --net --gpu --fs FS \
-  /bin/llama-completion -m /models/model.gguf -ngl 99 -t 1 -p "Hello"
-```
-
-`-ngl 99` puts every layer on the GPU. `-t 1` matters: llama.cpp's other CPU threads only wait, and on emulated CPUs that takes time from everything else.
-
-The backend needs a GPU with `shader-f16`. Without one, or without a GPU, llama.cpp uses the CPU.
-
-smollm2:135m from Ollama's registry (271 MB), on a 4-core cloud machine **with no GPU**. The "GPU" here is Mesa's software one, on the same cores:
-
-<!-- chart: ; Less is better. -->
-
-| | per token |
-|---|---|
-| CPU only, natively, 4 threads | 2.68 s |
-| GPU, natively | 0.81 s |
-| GPU, `armless.wasm` and `armless-gpu.js` in Node | 0.42 s |
-
-A real GPU takes most of that time away. The text is the same in all three.
-
-snowglobe's `examples/ollama` serves Ollama's models with Ollama's API on top of this.
-
 ## Limits
 
 Each guest has one budget for all its connections, so opening more of them gets it no more of the GPU:
@@ -278,6 +279,8 @@ when the program does, so the CPU and the GPU work at the same time. Large buffe
 
 | | |
 |---|---|
+| `cargo test --release -p armless-vulkan` | the driver, on wgpu. With `ARMLESS_GPU=HOST:PORT`, on what answers there, such as `node tests/js/gpu-server.mjs` (Dawn) |
+| `elixir vulkan/tests/khronos/run.exs` | [Khronos's tests](#how-it-is-tested) on the driver |
 | `node --test tests/js/gpu.test.mjs` | the protocol, in Node on Dawn. In CI, on Mesa's software Vulkan |
 | `node tests/js/gpu-browser.mjs` | the same in headless Chromium, and a guest program |
 | `node tests/js/gpu-llama.mjs` | llama.cpp through the browser's code, in Node |
@@ -286,6 +289,8 @@ With `ARMLESS_GPU_TEST_REQUIRE=1` a missing GPU is a failure.
 
 ## Not yet
 
+- Images in Vulkan, which more programs ask for even to compute.
+- The driver in armless's releases. For now it is built from the repository.
 - Subgroups natively. wgpu doesn't take `enable subgroups;` yet, so llama.cpp uses its kernels without them. Browsers offer them.
 - Reading buffers straight from the guest's RAM, so that uploads skip the network.
 - The official Ollama program, whose build has no WebGPU backend.

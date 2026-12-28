@@ -12,13 +12,17 @@
 //   address, so nothing leaves this machine)
 // - convert-video: ffmpeg makes a clip, a file goes in through a job's stdin, and a GIF comes out
 //   through another's stdout
-// - gpu: the guest's WebGPU program runs, and with no GPU answering gpu.internal says so
+// - gpu, shader: with no GPU answering gpu.internal the Vulkan program says there is none; on one
+//   it draws frames, the new shader once its file is saved, and vulkaninfo names armless's driver
+// - llama: llama.cpp writes the same words on the GPU as natively (site/static/gpu-native.json)
 //
 //   node site/test/examples.mjs [DEMO_DIR]
+//
+// WEBGPU_MODULE is where the `webgpu` package (Dawn) is, for the GPU's; without it they are skipped.
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const dir = path.resolve(process.argv[2] || path.join(here, "../static/demo"));
@@ -130,21 +134,83 @@ await example("egress: allow() is asked, and a refused request is a 502 in the g
   m.vm.destroy();
 });
 
-if (config.gpu) {
-  await example("gpu: the guest's WebGPU program runs, and says so when no GPU answers gpu.internal", async () => {
-    // As the page's machine, without armless-gpu.js (Node here has no WebGPU): its connection to
-    // gpu.internal:7070 is refused, and the program says the page has no WebGPU
-    const m = await machine({
-      boot: { kernel: at("Image.gz"), initrd: at("initrd.cpio"), cmdline: config.cmdline },
-      network: { allow: () => false },
-    });
+// The GPU's machines, as their pages make them, on Dawn
+const vkenv = ["PATH=/usr/bin:/bin", "HOME=/root", "PS1=~ # "];
+const vulkan = (name, memory_mb) => ({
+  memory_mb,
+  filesystem: { json: at(`${name}/filesystem.json`), baseurl: at(`${name}/blobs`) + "/" },
+  network: { allow: () => false },
+  user: { argv: ["sh"], env: vkenv, cwd: "/root" },
+});
+let gpu = null;
+if (process.env.WEBGPU_MODULE) {
+  const webgpu = await import(pathToFileURL(process.env.WEBGPU_MODULE).href);
+  Object.assign(globalThis, webgpu.globals);
+  gpu = webgpu.create([]);
+  if (!(await gpu.requestAdapter())) throw new Error("WEBGPU_MODULE has no GPU");
+}
+const attach = (vm) => createRequire(import.meta.url)(at("armless-gpu.js")).attach(vm, { gpu });
+
+if (config.vulkan) {
+  await example("gpu: with no GPU answering, the Vulkan program says there is none", async () => {
+    const m = await machine(vulkan("vulkan", 768));
     await m.wait(/# $/m, "a prompt");
-    m.type("gpu 60 20; echo RC=$?\n");
-    await m.wait(/No GPU answered at gpu\.internal:7070[\s\S]*^RC=2/m, "the program's word that no GPU answered");
+    m.type("shade room.glsl 64 40 1; echo RC=$?\n");
+    await m.wait(/^shade: .+[\s\S]*^RC=1/m, "the program's word that there is no GPU");
+    m.vm.destroy();
+  });
+}
+if (config.vulkan && gpu) {
+  await example("gpu, shader: vulkaninfo names the driver, frames come, and a saved change is drawn", async () => {
+    const m = await machine(vulkan("vulkan", 768));
+    attach(m.vm);
+    await m.wait(/# $/m, "a prompt");
+    m.type("vulkaninfo --summary | grep driver\n");
+    await m.wait(/driverName\s+= armless\s+driverInfo\s+= WebGPU/, "armless's driver on WebGPU");
+    const job = await m.vm.spawn({ argv: ["shade", "plasma.glsl", "64", "40"], env: vkenv, cwd: "/root" });
+    const SIZE = 8 + 64 * 40 * 4;
+    let bytes = Buffer.alloc(0), said = "";
+    const frame = async (good, what) => {
+      const end = performance.now() + 60_000;
+      while (performance.now() < end) {
+        const { stdout, stderr, exit } = job.poll();
+        said += Buffer.from(stderr).toString();
+        if (exit !== null) throw new Error(`shade ended with ${exit}: ${said}`);
+        bytes = Buffer.concat([bytes, stdout]);
+        while (bytes.length >= SIZE) {
+          if (bytes.subarray(0, 4).toString() !== "FRM4") throw new Error("not a frame");
+          if (good(bytes.subarray(8, SIZE))) return;
+          bytes = bytes.subarray(SIZE);
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      throw new Error(`no ${what}: ${said}`);
+    };
+    await frame((px) => new Set(px).size > 50, "plasma");
+    m.type("echo 'void mainImage(out vec4 c, in vec2 p) { c = vec4(1.0, 0.0, 0.0, 1.0); }' > plasma.glsl\n");
+    await frame((px) => px[0] === 255 && px[1] === 0 && px[2] === 0, "red once the file was saved");
+    job.closeInput();
     m.vm.destroy();
   });
 } else {
-  console.log("skip: gpu (no GPU example program in this build)");
+  console.log("skip: gpu, shader (no Vulkan filesystem in this build, or no WEBGPU_MODULE)");
+}
+
+if (config.llama && gpu) {
+  await example("llama: llama.cpp writes on the GPU what it wrote natively", async () => {
+    const native = JSON.parse(fs.readFileSync(path.join(here, "../static/gpu-native.json"), "utf8")).story;
+    const m = await machine(vulkan("llama", 2048));
+    attach(m.vm);
+    await m.wait(/# $/m, "a prompt");
+    m.type("llama-completion -m /models/stories.gguf -ngl 99 -t 1 -n 12 --temp 0 -no-cnv --no-warmup -p 'Once upon a time' 2>log; echo RC=$?; grep -c Vulkan0 log\n");
+    const [, story, found] = await m.wait(/2>log[^\n]*\n([\s\S]*)^RC=0\s+(\d+)/m, "a story", 120_000);
+    // (A software GPU rounds as it does: the first words are the likeliest by far)
+    const first = native.split(" ").slice(0, 6).join(" ");
+    if (!story.includes("Once upon a time" + first) || found === "0") throw new Error(`wrote ${story}`);
+    m.vm.destroy();
+  });
+} else {
+  console.log("skip: llama (no llama filesystem in this build, or no WEBGPU_MODULE)");
 }
 
 if (config.ffmpeg) {

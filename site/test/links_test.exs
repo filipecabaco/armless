@@ -100,7 +100,10 @@ defmodule SiteLinksTest do
   end
 
   test "a page with a machine has every part machine.js looks for", %{pages: pages} do
-    for {path, {_, html}} <- pages, html, html =~ "data-machine=" do
+    # (A stage has no console: its script draws it)
+    stages = for ex <- Site.content().examples, ex.stage, do: "/examples/#{ex.slug}"
+
+    for {path, {_, html}} <- pages, html, html =~ "data-machine=", path not in stages do
       # Every console, and the figures where a page shows them
       console = ~w(status keys terminal log fallback one-cpu)
       figures = if html =~ ~s(data-part="cpus"), do: ~w(m-mips m-cpus m-cores m-jit m-linear chart), else: []
