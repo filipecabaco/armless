@@ -146,8 +146,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Use the GPU
 
-A program that computes with Vulkan runs on the real GPU, in a page and natively. Put [armless's driver](../gpu.md#programs-that-use-vulkan) in the same
-filesystem and [turn the GPU on](../gpu.md#turn-it-on).
+A program that computes with Vulkan runs on the real GPU, in a page and natively. [Turn the GPU on](../gpu.md#turn-it-on), with `gpu: true` or `--gpu`, and armless
+puts its Vulkan driver in the filesystem. The system's Vulkan loader has to be there, such as Alpine's `vulkan-loader`.
 
 ## Start faster
 

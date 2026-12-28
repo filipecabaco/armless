@@ -71,6 +71,19 @@ fn attach_gpu(host: &NativeHost) {
     }));
 }
 
+/// Puts armless's Vulkan driver into the guest's filesystem, so that its programs find that GPU.
+#[cfg(feature = "gpu")]
+fn give_driver(board: &armless::vm::Board) {
+    let Some(libc) = board.guest_libc() else { return };
+    match armless_gpu::driver::load(libc.name()).unwrap_or_else(|e| die(e)) {
+        Some(driver) => board.install_vulkan_driver(&driver).unwrap_or_else(|e| die(e)),
+        None => eprintln!("armless-run: no Vulkan driver in this build, so the guest has only its own, if any (docs/gpu.md, Natively)"),
+    }
+}
+
+#[cfg(not(feature = "gpu"))]
+fn give_driver(_: &armless::vm::Board) {}
+
 #[cfg(not(feature = "gpu"))]
 fn attach_gpu(_: &NativeHost) {
     die("--gpu: this armless-run was built without the gpu feature (cargo build --features gpu)")
@@ -217,6 +230,10 @@ fn main() {
         vm.board
             .load_filesystem(&std::fs::read(&json).unwrap_or_else(|e| die(e)))
             .unwrap_or_else(|e| die(e));
+        // (A saved machine has the driver it was saved with)
+        if gpu && restore.is_none() {
+            give_driver(&vm.board);
+        }
         blobs = ["blobs", "filesystem"]
             .iter()
             .map(|n| dir.join(n))

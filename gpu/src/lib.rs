@@ -9,6 +9,8 @@
 pub mod wire;
 
 #[cfg(feature = "server")]
+pub mod driver;
+#[cfg(feature = "server")]
 pub mod server;
 
 /// Where guests find the GPU unless told otherwise.

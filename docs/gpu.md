@@ -13,7 +13,7 @@ and [llama.cpp](https://armless.dev/examples/llama).
 
 ![A Vulkan program, the Vulkan loader and armless's driver run in the guest. The driver's work goes to the page's WebGPU, or to wgpu on a computer](img/gpu.svg)
 
-1. The program loads Vulkan. The system's loader finds armless's driver, as it would find any other.
+1. armless puts its driver into the guest as the machine starts. The program loads Vulkan, and the system's loader finds the driver as it would any other.
 2. The driver turns the program's SPIR-V shaders into WGSL, WebGPU's language, and sends its commands to `gpu.internal:7070`, an address only armless answers.
 3. The page runs them with WebGPU, or the native host with [wgpu](https://wgpu.rs) on Metal, Vulkan, DX12 or GL.
 
@@ -22,28 +22,18 @@ slow part. A program can also skip Vulkan and [speak to that address itself](#wi
 
 ## Programs that use Vulkan
 
-Unpack the driver from the [latest release](https://github.com/filipecabaco/armless/releases) into the guest's root folder:
+[Turn the GPU on](#turn-it-on), and armless puts its driver into the guest's filesystem before the program starts: the build for the C library it finds there,
+musl (Alpine) or glibc (Debian and most others). The guest needs only the Vulkan loader, as on any Linux: `vulkan-loader` on Alpine, `libvulkan1` on Debian.
+Ask what a program will find:
 
 ```sh
-# musl for Alpine; gnu for Debian and others with glibc
-gh release download -R filipecabaco/armless -p armless-vulkan-musl.tar.gz
-tar xzf armless-vulkan-musl.tar.gz -C path/to/root
-```
-
-That adds the driver, the file that names it, and their licenses. The guest also needs the Vulkan loader: `vulkan-loader` on Alpine, `libvulkan1` on
-Debian. Then [turn it on](#turn-it-on) and ask what the program will find:
-
-```sh
-apk add vulkan-tools   # in the guest, or as its filesystem is made
+apk add vulkan-loader vulkan-tools   # in the guest, or as its filesystem is made
 vulkaninfo --summary   # the GPU's name, driverName = armless, and WebGPU, Metal or Vulkan behind it
 ```
 
-To build it from the repository instead, with Rust and [Zig](https://ziglang.org):
-
-```sh
-rustup target add aarch64-unknown-linux-musl
-sh vulkan/guest/build.sh path/to/root   # add gnu for glibc, with that Rust target
-```
+- A machine restored from a snapshot has the driver it was saved with. Save it with the GPU on.
+- armless can do this where it serves the guest's files: in user mode, and for a Linux with `filesystem`. For a guest on an initramfs or a disk of its own,
+  unpack `armless-vulkan-musl.tar.gz` or `armless-vulkan-gnu.tar.gz` from the [release](https://github.com/filipecabaco/armless/releases) into its root.
 
 llama.cpp from Alpine's packages, with nothing changed, gives the same text on the emulated CPU, on Metal and on WebGPU.
 
@@ -77,7 +67,7 @@ from tests that also draw a picture. [`known.txt`](../vulkan/tests/khronos/known
 
 ### In a page
 
-Load `armless-gpu.js`, give the machine a network card, and attach:
+Load `armless-gpu.js` after `armless.js`, and set `gpu`:
 
 ```html
 <script src="armless.js"></script>
@@ -85,17 +75,22 @@ Load `armless-gpu.js`, give the machine a network card, and attach:
 <script>
   const vm = new Armless({
     wasm: "armless.wasm",
-    boot: { kernel: "Image.gz", initrd: "initrd.cpio" },
-    network: { allow: () => false }, // the GPU needs the card; nothing else gets out
+    filesystem: { json: "filesystem.json", baseurl: "blobs/" },
+    user: { argv: ["vulkaninfo", "--summary"], env: ["PATH=/usr/bin:/bin"] },
+    gpu: true,
   });
-  const detach = ArmlessGPU.attach(vm);
 </script>
 ```
 
-The browser must have WebGPU, and the page must be on https or localhost. Without it the guest's connection is refused, and the program can say so or use
-the CPU. `detach()` stops answering new connections.
+Serve `armless-vulkan-musl.so.zst` and `armless-vulkan-gnu.so.zst` from the release beside `armless.wasm`. A page fetches the one its guest needs, about 0.6 MB, and
+only with `gpu` on.
 
-`ArmlessGPU.attach(vm, options)` takes:
+The guest reaches the GPU over a network card. Without a `network` of its own it gets one that lets nothing else out.
+
+The browser must have WebGPU, and the page must be on https or localhost. Without it the guest's connection is refused, and the program can say so or use
+the CPU.
+
+`gpu` can also be an object:
 
 | option | default | |
 |---|---|---|
@@ -107,6 +102,10 @@ the CPU. `detach()` stops answering new connections.
 | `host`, `port` | `gpu.internal`, 7070 | where the guest finds it |
 | `nudge` | in Firefox | send empty work while a read waits. Firefox otherwise notices finished work only every 100 ms or so |
 | `log` | `console.warn` | where warnings go |
+| `driver` | beside `wasm` | `{ musl, gnu }`: where the drivers are, URLs or bytes. `false` leaves the guest with its own |
+
+`ArmlessGPU.attach(vm, options)` takes the same options but `driver` for a machine that is already made with a `network`, and puts no driver in. It returns a function
+that stops answering new connections.
 
 ### Natively
 
@@ -114,11 +113,23 @@ Build with the `gpu` feature and add `--gpu`:
 
 ```sh
 cargo build --release -p armless-user --features gpu
-ARMLESS_JIT=native build/release/armless-exec --gpu ./my-gpu-program
+ARMLESS_JIT=native build/release/armless-exec --gpu --fs FS /usr/bin/vulkaninfo --summary
 
 cargo build --release --bin armless-run --features gpu
 ARMLESS_JIT=native build/release/armless-run \
   --gpu --kernel Image --initrd initrd.cpio
+```
+
+The driver is an arm64 Linux library, which cargo can't build along with the host. Get it in one of two ways:
+
+```sh
+# from the release, found as armless runs
+gh release download -R filipecabaco/armless -p 'armless-vulkan-*.so.zst' -D driver
+export ARMLESS_VULKAN=$PWD/driver
+
+# or from the repository, before cargo build, which then embeds it. Needs Zig, jq and zstd
+rustup target add aarch64-unknown-linux-musl aarch64-unknown-linux-gnu
+sh vulkan/guest/package.sh
 ```
 
 With `--gpu` alone the guest reaches the GPU and nothing else. Add `--net` for a network as well. `ARMLESS_GPU_MEMORY_MB` changes how much GPU
@@ -134,6 +145,13 @@ let gpu = Arc::new(Gpu::new().ok_or("no GPU")?);
 let (name, port, url) = armless_gpu::link_spec();
 host.set_links(vec![Tunnel { host: Some(name), port, url }]);
 host.set_link_dialer(Arc::new(move |_| Some(server::connect(gpu.clone()))));
+
+// The Vulkan driver, once the filesystem is loaded and before the guest starts
+if let Some(libc) = board.guest_libc() {
+    if let Some(driver) = armless_gpu::driver::load(libc.name())? {
+        board.install_vulkan_driver(&driver)?;
+    }
+}
 ```
 
 The machine needs `net: true` in its `DeviceConfig`, and the host `network: true`. `Egress { deny_all: true, .. }` keeps everything but the GPU out of
@@ -166,7 +184,7 @@ The GPU is hardly busy with models this small: most of each token is the guest's
 
 ## Run a language model
 
-With Alpine's packages (3.25 or later) and [the driver](#programs-that-use-vulkan) in the guest:
+With Alpine's packages (3.25 or later) in the guest and [the GPU on](#turn-it-on):
 
 ```sh
 apk add llama-completion libggml-vulkan libggml-cpu vulkan-loader
@@ -261,7 +279,7 @@ Each guest has one budget for all its connections, so opening more of them gets 
 | one message | 256 MiB | 256 MiB |
 | one shader | 256 KiB | 256 KiB, 4,096 operators in a statement and 1,024 `else if`s |
 
-Change them with `attach`'s options in a page, and with `Gpu::with_limits` or `ARMLESS_GPU_MEMORY_MB` natively.
+Change them with `gpu`'s options in a page, and with `Gpu::with_limits` or `ARMLESS_GPU_MEMORY_MB` natively.
 
 - A buffer past the budget is an error at the next reply. Destroying a buffer, or closing the connection that made it, gives the memory back.
 - A connection past the limit is refused.
@@ -289,6 +307,7 @@ when the program does, so the CPU and the GPU work at the same time. Large buffe
 |---|---|
 | `cargo test --release -p armless-vulkan` | the driver, on wgpu. With `ARMLESS_GPU=HOST:PORT`, on what answers there, such as `node tests/js/gpu-server.mjs` (Dawn) |
 | `elixir vulkan/tests/khronos/run.exs` | [Khronos's tests](#how-it-is-tested) on the driver |
+| `node --test tests/js/gpu-driver.test.mjs` | the driver put into a guest, for its C library |
 | `node --test tests/js/gpu.test.mjs` | the protocol, in Node on Dawn. In CI, on Mesa's software Vulkan |
 | `node tests/js/gpu-browser.mjs` | the same in headless Chromium, and a guest program |
 | `node tests/js/gpu-llama.mjs` | llama.cpp through the browser's code, in Node |

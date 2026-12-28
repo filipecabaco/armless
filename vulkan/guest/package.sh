@@ -1,13 +1,20 @@
 #!/bin/sh
-# Packs the driver for a release, one archive for each libc, to unpack into a guest's root folder:
+# Builds the driver for musl and glibc guests, as the hosts and a release need it:
 #
-#   sh vulkan/guest/package.sh OUT      # OUT/armless-vulkan-musl.tar.gz, OUT/armless-vulkan-gnu.tar.gz
+#   sh vulkan/guest/package.sh [OUT]
 #
-# Each has the driver, the file that names it to the Vulkan loader, and the licenses of armless and
-# of the crates compiled into it. Needs jq and what build.sh does, with both Rust targets.
+#   armless-vulkan-musl.so.zst, -gnu.so.zst   what a host puts into its guests: armless.js fetches
+#                                             it from beside armless.wasm, and a native build
+#                                             embeds the one in gpu/driver, where OUT is by default
+#   armless-vulkan-musl.tar.gz, -gnu.tar.gz   to unpack into the root of a guest whose files armless
+#                                             doesn't serve: the driver, the file that names it to
+#                                             the Vulkan loader, and the licenses
+#   armless-vulkan-licenses.txt               of the crates compiled into the driver
+#
+# Needs jq, zstd and what build.sh does, with both Rust targets.
 set -eu
-out=${1:?where the archives go}
 here=$(cd "$(dirname "$0")" && pwd)
+out=${1:-$here/../../gpu/driver}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 cd "$here/../.."
@@ -33,6 +40,9 @@ for libc in musl gnu; do
       if [ -f "$f" ]; then cat "$f"; echo; fi
     done
   done < "$work/all" > "$licenses/THIRD-PARTY"
+  zstd -q -19 -f "$root/usr/lib/libvulkan_armless.so" -o "$out/armless-vulkan-$libc.so.zst"
   tar -C "$root" -czf "$out/armless-vulkan-$libc.tar.gz" usr
 done
+# (The two are built of the same crates)
+cp "$work/musl/usr/share/licenses/armless-vulkan/THIRD-PARTY" "$out/armless-vulkan-licenses.txt"
 ls -l "$out"

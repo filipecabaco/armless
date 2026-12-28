@@ -373,7 +373,7 @@ jobs:
           cargo clippy --release --all-targets --features hypervisor --workspace
           cargo test --release --features hypervisor --workspace
 
-  # The guests' Vulkan driver as release.yml packs it, so that a release doesn't fail on it
+  # The Vulkan driver for guests, as release.yml packs it, so that a release doesn't fail on it
   driver:
     runs-on: ubuntu-24.04
     steps:
@@ -386,6 +386,7 @@ jobs:
           ZIG="$RUNNER_TEMP/zig/bin/python -m ziglang" sh vulkan/guest/package.sh "$RUNNER_TEMP/driver"
           for libc in musl gnu; do
             tar tzf "$RUNNER_TEMP/driver/armless-vulkan-$libc.tar.gz" | grep -qx usr/lib/libvulkan_armless.so
+            zstd -t "$RUNNER_TEMP/driver/armless-vulkan-$libc.so.zst"
           done
 
   difftest:

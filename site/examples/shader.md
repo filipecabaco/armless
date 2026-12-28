@@ -35,8 +35,7 @@ Each of these is a line near the top of `room.glsl`, or in `lamp()`:
 The page runs the drawing program beside the shell and puts what it writes on a canvas:
 
 ```js
-ArmlessGPU.attach(vm);
-
+// vm was made with gpu: true
 const job = await vm.spawn({
   argv: ["shade", "room.glsl", "640", "400"],
   env: ["PATH=/usr/bin:/bin"],

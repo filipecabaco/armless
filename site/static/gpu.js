@@ -31,12 +31,11 @@
     wasm: at("demo/armless.wasm"),
     memory_mb: 768,
     filesystem: { json: at("demo/vulkan/filesystem.json"), baseurl: at("demo/vulkan/blobs/") },
-    network: { allow: () => false },
+    gpu: true,
     user: { argv: ["sh"], env, cwd: "/root" },
   });
   window.armless ??= vm;
   vm.on("error", (e) => stop("the machine stopped", e.message || String(e)));
-  ArmlessGPU.attach(vm);
   await vm.ready;
   vm.run();
   meters(q("[data-meters]"), vm);

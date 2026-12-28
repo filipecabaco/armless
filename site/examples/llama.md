@@ -35,11 +35,10 @@ knows nothing else.
 const vm = new Armless({
   wasm: "armless.wasm",
   memory_mb: 2048,
-  filesystem: { json: "filesystem.json", baseurl: "blobs/" }, // Alpine, the driver and the model
-  network: { allow: () => false }, // the GPU needs the network card; nothing else gets out
+  filesystem: { json: "filesystem.json", baseurl: "blobs/" }, // Alpine's packages and the model
+  gpu: true, // this page's WebGPU, and the driver for it
   user: { argv: ["sh"], cwd: "/root" },
 });
-ArmlessGPU.attach(vm);
 ```
 
 The command, in the guest:

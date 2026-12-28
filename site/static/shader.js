@@ -15,10 +15,9 @@
       cpus: 1,
       memory_mb: 768,
       filesystem: { json: at("demo/vulkan/filesystem.json"), baseurl: at("demo/vulkan/blobs/") },
-      network: { allow: () => false },
+      gpu: true,
       user: { argv: ["sh"], env, cwd: "/root" },
     }),
-    made: (vm) => ArmlessGPU.attach(vm),
     keys: [["vi", "vi room.glsl\n", "Edit the room's shader in vi"], [":w", "\x1b:w\n", "Save in vi"], [":q!", "\x1b:q!\n", "Leave vi"]],
   });
   await m.waitFor(/#\s*$/);

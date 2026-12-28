@@ -36,16 +36,15 @@ renderer that draws with compute shaders.
 
 ## The code
 
-In a page, the machine needs the driver in its filesystem and one more line:
+In a page it takes `armless-gpu.js` and one option:
 
 ```js
 const vm = new Armless({
   wasm: "armless.wasm",
-  filesystem: { json: "filesystem.json", baseurl: "blobs/" }, // Alpine, and the driver
-  network: { allow: () => false }, // the GPU needs the network card; nothing else gets out
+  filesystem: { json: "filesystem.json", baseurl: "blobs/" }, // Alpine's packages
+  gpu: true, // this page's WebGPU, and the driver for it
   user: { argv: ["shade", "room.glsl"], cwd: "/root" },
 });
-ArmlessGPU.attach(vm); // this page's WebGPU, for the driver
 ```
 
 Natively, the same filesystem and one flag:
@@ -54,7 +53,8 @@ Natively, the same filesystem and one flag:
 ARMLESS_JIT=native armless-exec --gpu --fs FS /usr/bin/vulkaninfo --summary
 ```
 
-[GPU](/docs/gpu#programs-that-use-vulkan) shows how to put the driver into a filesystem. The program is
+In both, armless puts its driver into the filesystem as the machine starts:
+[GPU](/docs/gpu#programs-that-use-vulkan) has the details. The program is
 [site/guest/shade](https://github.com/filipecabaco/armless/blob/main/site/guest/shade/src/main.rs), and
 its shader [room.glsl](https://github.com/filipecabaco/armless/blob/main/site/guest/shade/shaders/room.glsl).
 [Edit it while it draws](/examples/shader).

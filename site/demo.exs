@@ -8,9 +8,10 @@
 #   directory where tests/linux/build.sh and build-rootfs.sh put Image and busybox
 # - fs/: a filesystem with that busybox, for the user-mode examples (tests/fs's tools)
 # - py/ and ffmpeg/: Alpine's python3 and ffmpeg, with what they need, for theirs
-# - vulkan/ and llama/, given VULKAN_DEMO: armless's Vulkan driver over Alpine's Vulkan loader, with
-#   a drawing program (site/guest/shade) and with llama.cpp and a small model, for the GPU's.
-#   VULKAN_DEMO is the folder `sh vulkan/guest/build.sh DIR musl shade` made
+# - vulkan/ and llama/: Alpine's Vulkan loader with a drawing program (site/guest/shade), given
+#   SHADE, and with llama.cpp and a small model, for the GPU's. armless puts its Vulkan driver in as
+#   it starts. SHADE is site/guest/shade built for musl: `sh vulkan/guest/build.sh DIR musl shade`
+#   puts it into DIR/usr/bin
 # - native.bin.zst, given ARMLESS_RUN: the guest booted and saved by a native armless-run at its
 #   shell prompt, for the examples that restore it. Build armless-run from the release's tag, so
 #   the snapshot is the format the release's wasm reads.
@@ -25,6 +26,7 @@ Logger.configure(level: :info)
 
 defmodule Demo do
   @release "https://api.github.com/repos/filipecabaco/armless/releases/latest"
+  @armless ~w(armless.js armless.wasm armless-smp.wasm armless-gpu.js armless-vulkan-musl.so.zst)
   @xterm "https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0"
   @fit "https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0"
   # armless's limit; the page gives the machine as many of these as the device can spare (cpus.js)
@@ -53,12 +55,12 @@ defmodule Demo do
     File.mkdir_p!(out)
 
     # armless itself: as built from this checkout (ARMLESS_BUILD: a directory with armless.js,
-    # armless.wasm and armless-smp.wasm, as build-wasm.sh makes them, and armless-gpu.js), or as
-    # released
+    # armless.wasm and armless-smp.wasm, as build-wasm.sh makes them, armless-gpu.js, and the
+    # Vulkan driver for Alpine that vulkan/guest/package.sh makes), or as released
     version =
       case System.get_env("ARMLESS_BUILD") do
         dir when is_binary(dir) and dir != "" ->
-          for name <- ~w(armless.js armless.wasm armless-smp.wasm armless-gpu.js) do
+          for name <- @armless do
             save(out, name, File.read!(Path.join(dir, name)))
           end
 
@@ -68,7 +70,7 @@ defmodule Demo do
           release = get!(@release).body
           assets = Map.new(release["assets"], &{&1["name"], &1["browser_download_url"]})
 
-          for name <- ~w(armless.js armless.wasm armless-smp.wasm armless-gpu.js) do
+          for name <- @armless do
             url = Map.get(assets, name) || raise "#{release["tag_name"]} has no #{name}"
             save(out, name, get!(url, decode_body: false).body)
           end
@@ -112,24 +114,24 @@ defmodule Demo do
     python? = alpine_filesystem(root, out, busybox, "py", "v3.22", @python, ~w(sh cat echo ls))
     ffmpeg? = alpine_filesystem(root, out, busybox, "ffmpeg", "v3.22", @ffmpeg, @applets)
 
-    {vulkan?, llama?} =
-      case System.get_env("VULKAN_DEMO") do
-        dir when is_binary(dir) and dir != "" ->
-          driver = Path.expand(dir)
-
-          {alpine_filesystem(root, out, busybox, "vulkan", "v3.25", @vulkan, @applets ++ ~w(vi sed), fn tree ->
-             File.cp_r!(driver, tree)
-             File.cp_r!(Path.join([guest, "shade", "shaders"]), Path.join(tree, "root"))
-           end),
-           alpine_filesystem(root, out, busybox, "llama", "v3.25", @llama, @applets, fn tree ->
-             File.cp_r!(driver, tree)
-             File.mkdir_p!(Path.join(tree, "models"))
-             File.write!(Path.join([tree, "models", "stories.gguf"]), model())
-           end)}
+    vulkan? =
+      case System.get_env("SHADE") do
+        shade when is_binary(shade) and shade != "" ->
+          alpine_filesystem(root, out, busybox, "vulkan", "v3.25", @vulkan, @applets ++ ~w(vi sed), fn tree ->
+            File.cp!(shade, Path.join([tree, "usr", "bin", "shade"]))
+            File.chmod!(Path.join([tree, "usr", "bin", "shade"]), 0o755)
+            File.cp_r!(Path.join([guest, "shade", "shaders"]), Path.join(tree, "root"))
+          end)
 
         _ ->
-          {false, false}
+          false
       end
+
+    llama? =
+      alpine_filesystem(root, out, busybox, "llama", "v3.25", @llama, @applets, fn tree ->
+        File.mkdir_p!(Path.join(tree, "models"))
+        File.write!(Path.join([tree, "models", "stories.gguf"]), model())
+      end)
 
     native? =
       case rest do

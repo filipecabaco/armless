@@ -29,6 +29,7 @@ Which file to open to change something, and which tests cover it. Each module st
 |---|---|
 | The Vulkan driver: its functions, memory and submissions | `vulkan/src/api.rs`, `vulkan/src/device.rs`, its connection `vulkan/src/link.rs` |
 | How its shaders become WGSL | `vulkan/src/shader/` (naga, and what WGSL cannot say: `words.rs`, `tidy.rs`) |
+| Putting the driver into a guest | `install_vulkan_driver` in `src/vm.rs`, `_vulkan_driver` in `js/armless.js`, `gpu/src/driver.rs`, `vulkan/guest/package.sh` |
 | The protocol, and the native host | `gpu/src/wire.rs`, `gpu/src/server.rs` |
 | The host in a page | `js/armless-gpu.js` |
 | The C++ header for programs with no Vulkan | `gpu/guest/include/webgpu/webgpu_cpp.h` |

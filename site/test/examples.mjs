@@ -136,10 +136,10 @@ await example("egress: allow() is asked, and a refused request is a 502 in the g
 
 // The GPU's machines, as their pages make them, on Dawn
 const vkenv = ["PATH=/usr/bin:/bin", "HOME=/root", "PS1=~ # "];
-const vulkan = (name, memory_mb) => ({
+const vulkan = (name, memory_mb, webgpu = gpu) => ({
   memory_mb,
   filesystem: { json: at(`${name}/filesystem.json`), baseurl: at(`${name}/blobs`) + "/" },
-  network: { allow: () => false },
+  gpu: { gpu: webgpu },
   user: { argv: ["sh"], env: vkenv, cwd: "/root" },
 });
 let gpu = null;
@@ -149,11 +149,11 @@ if (process.env.WEBGPU_MODULE) {
   gpu = webgpu.create([]);
   if (!(await gpu.requestAdapter())) throw new Error("WEBGPU_MODULE has no GPU");
 }
-const attach = (vm) => createRequire(import.meta.url)(at("armless-gpu.js")).attach(vm, { gpu });
+globalThis.ArmlessGPU = createRequire(import.meta.url)(at("armless-gpu.js"));
 
 if (config.vulkan) {
   await example("gpu: with no GPU answering, the Vulkan program says there is none", async () => {
-    const m = await machine(vulkan("vulkan", 768));
+    const m = await machine(vulkan("vulkan", 768, null));
     await m.wait(/# $/m, "a prompt");
     m.type("shade room.glsl 64 40 1; echo RC=$?\n");
     await m.wait(/^shade: .+[\s\S]*^RC=1/m, "the program's word that there is no GPU");
@@ -163,7 +163,6 @@ if (config.vulkan) {
 if (config.vulkan && gpu) {
   await example("gpu, shader: vulkaninfo names the driver, frames come, and a saved change is drawn", async () => {
     const m = await machine(vulkan("vulkan", 768));
-    attach(m.vm);
     await m.wait(/# $/m, "a prompt");
     m.type("vulkaninfo --summary | grep driver\n");
     await m.wait(/driverName\s+= armless\s+driverInfo\s+= WebGPU/, "armless's driver on WebGPU");
@@ -200,7 +199,6 @@ if (config.llama && gpu) {
   await example("llama: llama.cpp writes on the GPU what it wrote natively", async () => {
     const native = JSON.parse(fs.readFileSync(path.join(here, "../static/gpu-native.json"), "utf8")).story;
     const m = await machine(vulkan("llama", 2048));
-    attach(m.vm);
     await m.wait(/# $/m, "a prompt");
     m.type("llama-completion -m /models/stories.gguf -ngl 99 -t 1 -n 12 --temp 0 -no-cnv --no-warmup -p 'Once upon a time' 2>log; echo RC=$?; grep -c Vulkan0 log\n");
     const [, story, found] = await m.wait(/2>log[^\n]*\n([\s\S]*)^RC=0\s+(\d+)/m, "a story", 120_000);

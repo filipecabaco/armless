@@ -8,7 +8,7 @@
 #
 #   elixir site/record-gpu.exs ARMLESS_EXEC "Apple M5 Pro"
 #
-# ARMLESS_EXEC is built with `--features gpu`, and site/static/demo holds vulkan/ and llama/
+# ARMLESS_EXEC is built with `--features gpu` and has the driver (docs/gpu.md, Natively), and site/static/demo holds vulkan/ and llama/
 # (site/demo.exs). Record again when the program, a shader, the model or Alpine's packages change.
 
 defmodule RecordGpu do

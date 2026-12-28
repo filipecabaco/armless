@@ -18,10 +18,9 @@
       cpus: 1,
       memory_mb: 2048,
       filesystem: { json: at("demo/llama/filesystem.json"), baseurl: at("demo/llama/blobs/") },
-      network: { allow: () => false },
+      gpu: true,
       user: { argv: ["sh"], env, cwd: "/root" },
     }),
-    made: (vm) => ArmlessGPU.attach(vm),
     keys: [["^C", "\x03", "Stop llama.cpp with ctrl+c"]],
   });
   await m.waitFor(/#\s*$/);

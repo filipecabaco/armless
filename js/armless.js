@@ -7,6 +7,7 @@
 //     initial_state: "state.bin.zst",       // or boot: { kernel, initrd, cmdline }, or
 //                                           // boot: { cmdline } (kernel from /boot in the filesystem)
 //     network: true,
+//     gpu: true,                            // the page's GPU, for Vulkan programs (armless-gpu.js)
 //   });
 //   vm.on("console", bytes => term.write(bytes));
 //   term.onData(text => vm.console_input(text));
@@ -699,6 +700,8 @@
     constructor(options) {
       super();
       this.options = options = { memory_mb: 512, cpus: 1, console: true, jit: true, autostart: true, ...options };
+      // The GPU is reached over the network card: with no network of its own the guest gets out nowhere
+      if (options.gpu && !options.network) options.network = { allow: () => false };
       this.cpus = options.cpus | 0 || 1;
       // The CPUs are to run (they may be held still by a save or a restore: see _exclusive)
       this.running = false;
@@ -739,6 +742,7 @@
       if (smp && typeof SharedArrayBuffer === "undefined") {
         throw new Error("armless: several CPUs need SharedArrayBuffer (a cross-origin isolated page)");
       }
+      if (o.gpu && !root.ArmlessGPU) throw new Error("armless: the gpu option needs armless-gpu.js, loaded before the machine is made");
       const src = smp ? (o.wasm_smp || String(o.wasm || "armless.wasm").replace(/armless\.wasm$/, "armless-smp.wasm")) :
         (o.wasm || "armless.wasm");
       // (small files, wanted before anything gets hot)
@@ -823,6 +827,13 @@
         });
       }
 
+      if (o.gpu) {
+        root.ArmlessGPU.attach(this, o.gpu === true ? {} : o.gpu);
+        // (A restored machine has the driver it was saved with)
+        if (o.filesystem && !o.initial_state) await this._vulkan_driver(o.gpu.driver, src);
+        if (this.destroyed) return this;
+      }
+
       // Fresh randomness for the guest (a new VM generation ID) and for TLS: after a restore,
       // whose state it replaces, and before a boot, which hands it to Linux as /chosen/rng-seed
       if (user && !e.armless_user_exec) throw new Error("armless: this build has no user mode");
@@ -858,6 +869,31 @@
       this.emit("emulator-loaded");
       if (o.autostart) this.run();
       return this;
+    }
+
+    /**
+     * Puts the Vulkan driver the guest's programs need, for the C library they use, into its
+     * filesystem before it starts. `driver` (the gpu option's) is { musl, gnu }, URLs or bytes, or
+     * false for a guest that is to keep its own; else they are beside `wasm`. Without it the guest
+     * still runs, and finds no GPU through Vulkan.
+     */
+    async _vulkan_driver(driver, wasm) {
+      const e = this.exports;
+      if (driver === false) return;
+      if (!e.armless_guest_libc) throw new Error("armless: this armless.wasm is older than armless.js's gpu option");
+      const libc = [null, "musl", "gnu"][e.armless_guest_libc()];
+      if (!libc) return;
+      const file = `armless-vulkan-${libc}.so.zst`;
+      const beside = typeof wasm === "string" || wasm instanceof URL ? String(wasm).replace(/[^/?#]*(?=$|[?#])/, file) : file;
+      try {
+        const bytes = await load(driver?.[libc] ?? beside);
+        if (this.destroyed) return;
+        this._with_bytes(bytes, (p, n) => {
+          if (e.armless_vulkan_driver(p, n) !== 0) throw new Error(this._error());
+        });
+      } catch (err) {
+        if (!this.destroyed) console.warn(`armless: no Vulkan driver for the guest (${file}): ` + (err && err.message || err));
+      }
     }
 
     /**
