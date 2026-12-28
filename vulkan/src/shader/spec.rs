@@ -1,5 +1,6 @@
-// What a driver does to a module as a pipeline is made: its specialization constants become plain
-// ones (computed ones folded), and hints WebGPU has no word for are dropped.
+//! What a driver does to a module as a pipeline is made: its specialization constants become plain
+//! ones (computed ones folded), and hints WebGPU has no word for are dropped.
+
 use std::collections::HashMap;
 pub fn specialize(m: &[u32], given: &HashMap<u32, u32>) -> Result<Vec<u32>, String> {
     let ins = |m: &[u32]| {
@@ -37,6 +38,7 @@ pub fn specialize(m: &[u32], given: &HashMap<u32, u32>) -> Result<Vec<u32>, Stri
     let mut out = m[..5].to_vec();
     let mut size = None;
     let mut body = vec![];
+    let mut first_function = None;
     let push = all
         .iter()
         .map(|r| &m[r.clone()])
@@ -59,6 +61,9 @@ pub fn specialize(m: &[u32], given: &HashMap<u32, u32>) -> Result<Vec<u32>, Stri
                 0,
             ]);
         }
+        if op == 54 && first_function.is_none() {
+            first_function = Some(body.len());
+        }
         match op {
             // decorations: SpecId, WorkgroupSize, NonReadable, NonWritable
             71 if w[2] == 1 || w[2] == 25 || w[2] == 24 || (w[2] == 11 && w[3] == 25) => {},
@@ -66,7 +71,21 @@ pub fn specialize(m: &[u32], given: &HashMap<u32, u32>) -> Result<Vec<u32>, Stri
             // float controls: execution modes and what declares them
             16 if (4459..=4463).contains(&w[2]) => {},
             17 if (4464..=4468).contains(&w[1]) => {},
-            10 if name(&w[1..]).contains("float_controls") => {},
+            // naga refuses extensions by name; what of them it cannot read it says all the same.
+            // Nor has it a use for lines, or for nothing at all
+            // (nor what the module's author called things, which may not even be text)
+            0 | 2..=8 | 10 | 317 | 330 => {},
+            // A value that may be anything is 0: naga loses count of those made inside a function
+            1 => {
+                let null = [w[0] & !0xffff | 46, w[1], w[2]];
+                match first_function {
+                    Some(at) => {
+                        body.splice(at..at, null);
+                        first_function = Some(at + 3);
+                    },
+                    None => body.extend(null),
+                }
+            },
             // Push constants become a buffer of their own, in PUSH's group
             32 if w[2] == 9 => body.extend([w[0], w[1], 12, w[3]]),
             59 if w[3] == 9 => {

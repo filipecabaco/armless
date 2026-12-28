@@ -1,15 +1,21 @@
-//! Storage buffers as WebGPU can hold them: arrays of 32-bit words.
+//! Buffers as WebGPU can hold them: arrays of 32-bit words.
 //!
-//! Vulkan programs keep 8 and 16-bit numbers in buffers, pack structures with no padding, and look
-//! at one buffer as several types. WGSL has none of that. Here every storage buffer of a module
-//! becomes `array<u32>`, each access works out where its bytes are, and in registers a small number
-//! is a 32-bit one: signed ones sign-extended, unsigned ones zero-extended, half floats as f32.
+//! Vulkan programs keep 8 and 16-bit numbers in buffers, pack structures with no padding, lay
+//! matrices out by rows, and look at one buffer as several types. WGSL has none of that. Here every
+//! storage buffer of a module becomes `array<u32>` and every uniform buffer an array of
+//! `vec4<u32>`, each access works out where its bytes are, and in registers a small number is a
+//! 32-bit one: signed ones sign-extended, unsigned ones zero-extended, half floats as f32.
 //! A store smaller than a word clears its bits and sets them atomically, so that invocations
 //! writing the word's other parts at the same time lose nothing.
 
 use std::collections::{HashMap, HashSet};
 
+/// SPIR-V's storage classes for buffers. Older modules have storage buffers in UNIFORM too, with
+/// their structures decorated BufferBlock.
+const UNIFORM: u32 = 2;
 const STORAGE: u32 = 12;
+/// An element of an array of buffers has its binding, and its index from this bit on.
+pub const ELEMENT_SHIFT: u32 = 16;
 
 #[derive(Clone, Debug)]
 enum Ty {
@@ -33,11 +39,24 @@ struct Place {
     bytes: Option<u32>,
     at: u32,
     ty: u32,
-    /// The matrix stride, in a matrix's column
+    /// Of the matrix it is in: the stride, and whether it is laid out by rows
     stride: u32,
+    by_rows: bool,
+    /// Bytes from one component of a vector to the next, where they are not side by side
+    gap: u32,
 }
 
-struct Pass<'a> {
+/// A buffer the module declares.
+#[derive(Clone)]
+struct Buffer {
+    /// The variable it is now: one for each element of an array of them
+    vars: Vec<u32>,
+    /// The type of one, and whether the variable was an array
+    ty: u32,
+    array: bool,
+}
+
+struct Pass {
     types: HashMap<u32, Ty>,
     /// The type of every value (of a pointer: the pointer's type)
     type_of: HashMap<u32, u32>,
@@ -45,9 +64,12 @@ struct Pass<'a> {
     array_stride: HashMap<u32, u32>,
     offset: HashMap<(u32, u32), u32>,
     matrix_stride: HashMap<(u32, u32), u32>,
-    /// Buffer variables, each as the one kept for its binding
-    vars: HashMap<u32, u32>,
-    var_type: HashMap<u32, u32>,
+    by_rows: HashSet<(u32, u32)>,
+    buffers: HashMap<u32, Buffer>,
+    /// Whether buffers become words; if not, only what naga cannot read is said otherwise
+    lower: bool,
+    /// Those of the new variables that are uniform buffers
+    uniform: HashSet<u32>,
     places: HashMap<u32, Place>,
     next: u32,
     globals: Vec<u32>,
@@ -58,9 +80,9 @@ struct Pass<'a> {
     uvec2: u32,
     vec2: u32,
     word_ptr: u32,
+    uniform_ptr: u32,
     glsl: u32,
     out: Vec<u32>,
-    code: &'a [u32],
 }
 
 type Res<T> = Result<T, String>;
@@ -95,8 +117,9 @@ fn half_to_float(h: u32) -> u32 {
     }
 }
 
-/// `m` with its storage buffers as words; unchanged when WGSL can hold them as they are.
-pub fn lower(m: &[u32]) -> Res<Vec<u32>> {
+/// `m` with its buffers as words, where WGSL cannot hold them as they are or `always`, and what naga
+/// reads wrongly or not at all said otherwise.
+pub fn lower(m: &[u32], always: bool) -> Res<Vec<u32>> {
     let all = instructions(m);
     let mut p = Pass {
         types: HashMap::new(),
@@ -105,8 +128,10 @@ pub fn lower(m: &[u32]) -> Res<Vec<u32>> {
         array_stride: HashMap::new(),
         offset: HashMap::new(),
         matrix_stride: HashMap::new(),
-        vars: HashMap::new(),
-        var_type: HashMap::new(),
+        by_rows: HashSet::new(),
+        buffers: HashMap::new(),
+        uniform: HashSet::new(),
+        lower: true,
         places: HashMap::new(),
         next: m[3],
         globals: vec![],
@@ -117,13 +142,13 @@ pub fn lower(m: &[u32]) -> Res<Vec<u32>> {
         uvec2: 0,
         vec2: 0,
         word_ptr: 0,
+        uniform_ptr: 0,
         glsl: 0,
         out: m[..5].to_vec(),
-        code: m,
     };
     let (mut set, mut binding) = (HashMap::new(), HashMap::new());
     let mut buffers = vec![];
-    let mut uniform_roots = vec![];
+    let mut buffer_blocks = HashSet::new();
     for w in &all {
         match w[0] & 0xffff {
             71 => match w[2] {
@@ -136,6 +161,9 @@ pub fn lower(m: &[u32]) -> Res<Vec<u32>> {
                 34 => {
                     set.insert(w[1], w[3]);
                 },
+                3 => {
+                    buffer_blocks.insert(w[1]);
+                },
                 _ => {},
             },
             72 => match w[3] {
@@ -144,6 +172,9 @@ pub fn lower(m: &[u32]) -> Res<Vec<u32>> {
                 },
                 7 => {
                     p.matrix_stride.insert((w[1], w[2]), w[4]);
+                },
+                4 => {
+                    p.by_rows.insert((w[1], w[2]));
                 },
                 _ => {},
             },
@@ -192,9 +223,6 @@ pub fn lower(m: &[u32]) -> Res<Vec<u32>> {
             },
             32 => {
                 p.types.insert(w[1], Ty::Pointer { to: w[3] });
-                if w[2] == 2 {
-                    uniform_roots.push(w[3]);
-                }
             },
             19 | 25..=27 | 31 | 33 => {
                 p.types.insert(w[1], Ty::Other);
@@ -202,7 +230,7 @@ pub fn lower(m: &[u32]) -> Res<Vec<u32>> {
             43 => {
                 p.constants.insert(w[2], w[3]);
             },
-            59 if w[3] == STORAGE => buffers.push((w[2], w[1])),
+            59 if w[3] == STORAGE || w[3] == UNIFORM => buffers.push((w[2], w[1], w[3])),
             _ => {},
         }
     }
@@ -210,42 +238,66 @@ pub fn lower(m: &[u32]) -> Res<Vec<u32>> {
         .types
         .values()
         .any(|t| matches!(t, Ty::Int { width: 8 | 16, .. } | Ty::Float { width: 16 }));
-    let mut first: HashMap<(u32, u32), u32> = HashMap::new();
-    let mut shared = false;
-    for (v, ptr) in &buffers {
-        let key = (
-            set.get(v).copied().unwrap_or(0),
-            binding.get(v).copied().unwrap_or(0),
-        );
-        let keep = *first.entry(key).or_insert(*v);
-        shared |= keep != *v;
-        p.vars.insert(*v, keep);
+    // The variables there will be: a binding's first, for all that share it
+    let mut first: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    let mut new = vec![];
+    let (mut shared, mut arrays) = (false, false);
+    for (v, ptr, class) in &buffers {
         let Some(Ty::Pointer { to }) = p.types.get(ptr) else {
             return Err("words: a buffer's type".into());
         };
-        p.var_type.insert(*v, *to);
-    }
-    // Structures WGSL would lay out otherwise
-    let odd = p.array_stride.iter().any(|(t, s)| s % 4 != 0 || matches!(p.types.get(t), Some(Ty::Array { of, .. } | Ty::Runtime { of }) if matches!(p.types.get(of), Some(Ty::Vector { n: 3, .. })) && *s != 16));
-    if !small && !shared && !odd && !all.iter().any(|w| matches!(w[0] & 0xffff, 400 | 149..=152)) {
-        return Ok(m.to_vec());
-    }
-    let mut keep_layout = HashSet::new();
-    while let Some(t) = uniform_roots.pop() {
-        if keep_layout.insert(t) {
-            match p.types.get(&t) {
-                Some(Ty::Struct { members }) => uniform_roots.extend(members),
-                Some(Ty::Array { of, .. } | Ty::Runtime { of }) => uniform_roots.push(*of),
-                _ => {},
+        let (ty, n) = match p.types.get(to) {
+            Some(Ty::Array { of, n }) => (*of, Some(*n)),
+            Some(Ty::Runtime { .. }) => {
+                return Err("words: an array of buffers with no size".into())
+            },
+            _ => (*to, None),
+        };
+        let at = |of: &HashMap<u32, u32>| of.get(v).copied().unwrap_or(0);
+        let (group, binding) = (at(&set), at(&binding));
+        let uniform = *class == UNIFORM && !buffer_blocks.contains(&ty);
+        let have = first.entry((group, binding)).or_default();
+        shared |= !have.is_empty();
+        arrays |= n.is_some();
+        for k in have.len() as u32..n.unwrap_or(1) {
+            let id = p.next;
+            p.next += 1;
+            have.push(id);
+            new.push((
+                id,
+                group,
+                binding | k << ELEMENT_SHIFT,
+                uniform.then_some(ty),
+            ));
+            if uniform {
+                p.uniform.insert(id);
             }
         }
+        let vars = have.clone();
+        p.buffers.insert(
+            *v,
+            Buffer {
+                vars,
+                ty,
+                array: n.is_some(),
+            },
+        );
     }
-    p.run(&all, &keep_layout)?;
+    p.lower = always || shared || arrays || small || {
+        let mut blocks = p.buffers.values().map(|b| b.ty);
+        !blocks.all(|t| p.natural(t).is_some())
+    };
+    if !p.lower {
+        p.buffers.clear();
+        p.uniform.clear();
+        new.clear();
+    }
+    p.run(&all, &new)?;
     p.out[3] = p.next;
     Ok(p.out)
 }
 
-impl Pass<'_> {
+impl Pass {
     fn id(&mut self) -> u32 {
         self.next += 1;
         self.next - 1
@@ -308,7 +360,95 @@ impl Pass<'_> {
         have.unwrap_or_else(|| self.global_type(23, &[of, n], Ty::Vector { of, n }))
     }
 
-    fn run(&mut self, all: &[&[u32]], keep_layout: &HashSet<u32>) -> Res<()> {
+    /// A type's size and alignment in WGSL, if the module lays it out in just that way: naga does
+    /// not say so where it doesn't.
+    fn natural(&self, t: u32) -> Option<(u32, u32)> {
+        let up = |n: u32, to: u32| n.next_multiple_of(to);
+        match self.ty(t) {
+            Ty::Int { width: 32, .. } | Ty::Float { width: 32 } => Some((4, 4)),
+            Ty::Vector { of, n } => {
+                self.natural(of)?;
+                Some((n * 4, if n == 2 { 8 } else { 16 }))
+            },
+            Ty::Matrix { column, n } => {
+                let (size, align) = self.natural(column)?;
+                Some((up(size, align) * n, align))
+            },
+            Ty::Array { of, .. } | Ty::Runtime { of } => {
+                let (size, align) = self.natural(of)?;
+                let stride = up(size, align);
+                let n = if let Ty::Array { n, .. } = self.ty(t) { n } else { 1 };
+                (self.array_stride.get(&t) == Some(&stride)).then_some((stride * n, align))
+            },
+            Ty::Struct { members } => {
+                let (mut end, mut most) = (0, 1);
+                for (k, m) in members.iter().enumerate() {
+                    let k = (t, k as u32);
+                    let (size, align) = self.natural(*m)?;
+                    let at = up(end, align);
+                    if self.by_rows.contains(&k) || *self.offset.get(&k)? != at {
+                        return None;
+                    }
+                    if let Some(stride) = self.matrix_stride.get(&k) {
+                        if self.column_stride(*m) != Some(*stride) {
+                            return None;
+                        }
+                    }
+                    (end, most) = (at + size, most.max(align));
+                }
+                Some((up(end, most), most))
+            },
+            _ => None,
+        }
+    }
+    /// The matrix stride WGSL has for the matrices in a type.
+    fn column_stride(&self, t: u32) -> Option<u32> {
+        match self.ty(t) {
+            Ty::Array { of, .. } | Ty::Runtime { of } => self.column_stride(of),
+            Ty::Matrix { column, .. } => {
+                let (size, align) = self.natural(column)?;
+                Some(size.next_multiple_of(align))
+            },
+            _ => None,
+        }
+    }
+
+    /// Bytes from a type's start to its end, in a buffer.
+    fn extent(&self, t: u32, stride: u32, by_rows: bool) -> Res<u32> {
+        Ok(match self.ty(t) {
+            Ty::Vector { of, n } => self.size(of)? * n,
+            Ty::Matrix { column, n } => {
+                let (of, rows) = self.parts(column);
+                let size = self.size(of)?;
+                if by_rows {
+                    (rows - 1) * stride + n * size
+                } else {
+                    (n - 1) * stride + rows * size
+                }
+            },
+            Ty::Array { of, n } => {
+                let s = *self
+                    .array_stride
+                    .get(&t)
+                    .ok_or("words: an array of no stride")?;
+                (n - 1) * s + self.extent(of, stride, by_rows)?
+            },
+            Ty::Struct { members } => {
+                let mut end = 0;
+                for (k, m) in members.iter().enumerate() {
+                    let k = (t, k as u32);
+                    let at = self.offset.get(&k).copied().unwrap_or(0);
+                    let stride = self.matrix_stride.get(&k).copied().unwrap_or(0);
+                    end = end.max(at + self.extent(*m, stride, self.by_rows.contains(&k))?);
+                }
+                end
+            },
+            _ => self.size(t)?,
+        })
+    }
+
+    /// `new`: the variables to declare, each its id, group and binding, and a uniform one's type.
+    fn run(&mut self, all: &[&[u32]], new: &[(u32, u32, u32, Option<u32>)]) -> Res<()> {
         self.uint = self.global_type(
             21,
             &[32, 0],
@@ -339,18 +479,37 @@ impl Pass<'_> {
         let block_ptr = self.global_type(32, &[STORAGE, block], Ty::Pointer { to: block });
         self.word_ptr = self.global_type(32, &[STORAGE, self.uint], Ty::Pointer { to: self.uint });
         let mut decorations = vec![];
-        for d in [
-            op(71, &[list, 6, 4]),
-            op(71, &[block, 2]),
-            op(72, &[block, 0, 35, 0]),
-        ] {
-            decorations.extend(d);
+        if self.lower {
+            decorations = vec![
+                op(71, &[list, 6, 4]),
+                op(71, &[block, 2]),
+                op(72, &[block, 0, 35, 0]),
+            ];
         }
-        for (v, k) in &self.vars {
-            if v == k {
+        let four = self.vector(self.uint, 4);
+        if !self.uniform.is_empty() {
+            self.uniform_ptr =
+                self.global_type(32, &[UNIFORM, self.uint], Ty::Pointer { to: self.uint });
+        }
+        for (v, group, binding, uniform) in new {
+            decorations.push(op(71, &[*v, 34, *group]));
+            decorations.push(op(71, &[*v, 33, *binding]));
+            let Some(ty) = uniform else {
                 self.globals.extend(op(59, &[block_ptr, *v, STORAGE]));
-            }
+                continue;
+            };
+            let n = self.extent(*ty, 0, false)?.div_ceil(16).max(1);
+            let length = self.u(n);
+            let list = self.global_type(28, &[four, length], Ty::Array { of: four, n });
+            let members = vec![list];
+            let block = self.global_type(30, &[list], Ty::Struct { members });
+            let ptr = self.global_type(32, &[UNIFORM, block], Ty::Pointer { to: block });
+            decorations.push(op(71, &[list, 6, 16]));
+            decorations.push(op(71, &[block, 2]));
+            decorations.push(op(72, &[block, 0, 35, 0]));
+            self.globals.extend(op(59, &[ptr, *v, UNIFORM]));
         }
+        let decorations = decorations.concat();
 
         let have_glsl = self.glsl != 0;
         if !have_glsl {
@@ -383,7 +542,7 @@ impl Pass<'_> {
             }
             match code {
                 17 if matches!(w[1], 9 | 22 | 39 | 4433..=4436 | 4448..=4450) => {},
-                // An entry point lists its buffers once
+                // An entry point may list its buffers, which are others now
                 15 => {
                     let name = 3
                         + w[3..]
@@ -392,29 +551,24 @@ impl Pass<'_> {
                             .ok_or("words: a name")?
                         + 1;
                     let mut n = w[..name].to_vec();
-                    for v in &w[name..] {
-                        if self.vars.get(v).is_none_or(|k| k == v) {
-                            n.push(*v);
-                        }
-                    }
+                    n.extend(w[name..].iter().filter(|v| !self.buffers.contains_key(v)));
                     n[0] = (n.len() as u32) << 16 | 15;
                     self.out.extend(n);
                 },
-                71 if self.vars.get(&w[1]).is_some_and(|k| *k != w[1]) => {},
+                71 if self.buffers.contains_key(&w[1]) => {},
                 // Layouts were the buffers'; what is left of their types is only ever in registers
-                71 if matches!(w[2], 6 | 2 | 3) && !keep_layout.contains(&w[1]) => {},
-                72 if matches!(w[3], 35 | 7 | 4 | 5) && !keep_layout.contains(&w[1]) => {},
-                71 if matches!(w[2], 19..=23) => {},
+                71 if matches!(w[2], 2 | 3 | 6 | 19..=23) && self.lower => {},
+                72 if matches!(w[3], 4 | 5 | 7 | 19..=23 | 35) && self.lower => {},
                 21 if w[2] < 32 => self.emit(21, &[w[1], 32, w[3]]),
                 22 if w[2] < 32 => self.emit(22, &[w[1], 32]),
                 43 if matches!(self.ty(w[1]), Ty::Float { width: 16 }) => {
                     let v = half_to_float(w[3] & 0xffff);
                     self.emit(43, &[w[1], w[2], v]);
                 },
-                59 if w[3] == STORAGE => {},
+                59 if self.buffers.contains_key(&w[2]) => {},
                 // Pointers to unsized arrays outside a buffer mean nothing now
-                32 if w[2] == STORAGE => {},
-                5 | 6 if self.vars.contains_key(&w[1]) => {},
+                32 if matches!(w[2], STORAGE | UNIFORM) && self.lower => {},
+                5 | 6 if self.buffers.contains_key(&w[1]) => {},
                 _ => self.out.extend_from_slice(w),
             }
             if matches!(code, 43 | 44 | 41 | 42 | 46 | 1) && w.len() > 2 {
@@ -432,47 +586,62 @@ impl Pass<'_> {
         let globals = std::mem::take(&mut self.globals);
         self.out.extend(globals);
         self.out.extend(body);
-        let _ = self.code;
         Ok(())
     }
 
     fn body(&mut self, w: &[u32]) -> Res<()> {
         let code = w[0] & 0xffff;
         match code {
-            65 | 66 if self.vars.contains_key(&w[3]) || self.places.contains_key(&w[3]) => {
+            65 | 66 if self.is_place(w[3]) => {
                 let at = self.walk(w[3], &w[4..])?;
                 self.places.insert(w[2], at);
                 return Ok(());
             },
-            61 if self.vars.contains_key(&w[3]) => {
-                return Err("words: a whole buffer loaded".into())
+            83 if self.is_place(w[3]) => {
+                let at = self.walk(w[3], &[])?;
+                self.places.insert(w[2], at);
+                return Ok(());
             },
-            61 if self.places.contains_key(&w[3]) => {
-                let at = self.places[&w[3]];
+            61 if self.is_place(w[3]) => {
+                let at = self.walk(w[3], &[])?;
                 let v = self.load(at)?;
                 self.type_of.insert(w[2], w[1]);
                 self.emit(83, &[w[1], w[2], v]);
                 return Ok(());
             },
-            62 if self.places.contains_key(&w[1]) => {
-                let at = self.places[&w[1]];
+            62 if self.is_place(w[1]) => {
+                let at = self.walk(w[1], &[])?;
                 return self.store(at, w[2]);
             },
+            // A copy from one pointer to another
+            63 if self.is_place(w[1]) || self.is_place(w[2]) => {
+                let v = if self.is_place(w[2]) {
+                    let at = self.walk(w[2], &[])?;
+                    self.load(at)?
+                } else {
+                    let Ty::Pointer { to } = self.ty(self.type_of[&w[2]]) else {
+                        return Err("words: a copy from no pointer".into());
+                    };
+                    self.val(61, to, &[w[2]])
+                };
+                if self.is_place(w[1]) {
+                    let at = self.walk(w[1], &[])?;
+                    return self.store(at, v);
+                }
+                self.emit(62, &[w[1], v]);
+                return Ok(());
+            },
             // The length of the array at the end of a buffer
-            68 if self.vars.contains_key(&w[3]) => {
-                let t = self.var_type[&w[3]];
-                let Ty::Struct { members } = self.ty(t) else {
+            68 if self.is_place(w[3]) => {
+                let p = self.walk(w[3], &[])?;
+                let Ty::Struct { members } = self.ty(p.ty) else {
                     return Err("words: a buffer's type".into());
                 };
-                let stride = self
-                    .array_stride
-                    .get(&members[w[4] as usize])
-                    .copied()
-                    .ok_or("words: a stride")?;
-                let from = self.offset.get(&(t, w[4])).copied().unwrap_or(0);
-                let (v, four, from, stride) =
-                    (self.vars[&w[3]], self.u(4), self.u(from), self.u(stride));
-                let n = self.val(68, self.uint, &[v, 0]);
+                let last = members[w[4] as usize];
+                let stride = *self.array_stride.get(&last).ok_or("words: a stride")?;
+                let from = self.offset.get(&(p.ty, w[4])).copied().unwrap_or(0);
+                let (four, from, stride) = (self.u(4), self.u(from), self.u(stride));
+                let n = self.val(68, self.uint, &[p.var, 0]);
                 let n = self.val(132, self.uint, &[n, four]);
                 let n = self.val(130, self.uint, &[n, from]);
                 self.type_of.insert(w[2], w[1]);
@@ -507,14 +676,8 @@ impl Pass<'_> {
                     return Ok(());
                 }
             },
-            57 if w[4..]
-                .iter()
-                .any(|a| self.vars.contains_key(a) || self.places.contains_key(a)) =>
-            {
+            57 if w[4..].iter().any(|a| self.is_place(*a)) => {
                 return Err("words: a buffer's pointer given to a function".into())
-            },
-            63 | 64 if w[1..3].iter().any(|a| self.places.contains_key(a)) => {
-                return Err("words: a copy between pointers".into())
             },
             // Structures alike but for their layout
             400 => {
@@ -525,8 +688,28 @@ impl Pass<'_> {
             },
             _ => {},
         }
-        if (149..=152).contains(&code) {
-            return self.wide(w);
+        match code {
+            149..=152 => return self.wide(w),
+            116 | 139 | 156 | 157 => return self.exact(w),
+            _ => {},
+        }
+        if let Some((n, as_signed)) = self.signs(w)? {
+            // The operation is of numbers of one kind; what the module has them as is another matter
+            self.type_of.insert(w[2], w[1]);
+            let (e, count) = self.parts(w[1]);
+            let of = match (self.ty(e), as_signed) {
+                (Ty::Int { .. }, Some(true)) => self.vector(self.int, count),
+                (Ty::Int { .. }, Some(false)) => self.vector(self.uint, count),
+                _ => w[1],
+            };
+            let raw = self.id();
+            self.out.extend([w[0], of, raw]);
+            self.out.extend(&n[3..]);
+            let v = if of == w[1] { raw } else { self.val(124, w[1], &[raw]) };
+            self.type_of.insert(v, w[1]);
+            let v = self.fit(v, w[1]);
+            self.emit(83, &[w[1], w[2], v]);
+            return Ok(());
         }
         if has_result(code) {
             self.type_of.insert(w[2], w[1]);
@@ -540,13 +723,6 @@ impl Pass<'_> {
             126..=139 | 109 | 110 | 194..=200 if self.small_int(w[1]) => {
                 let mut n = w.to_vec();
                 n[2] = self.id();
-                // A right shift takes its bits as the operation has them, not the type
-                if code == 194 {
-                    n[3] = self.extend(w[3], false);
-                }
-                if code == 195 {
-                    n[3] = self.extend(w[3], true);
-                }
                 let raw = n[2];
                 self.type_of.insert(raw, w[1]);
                 self.out.extend(n);
@@ -555,6 +731,131 @@ impl Pass<'_> {
             },
             _ => self.out.extend_from_slice(w),
         }
+        Ok(())
+    }
+
+    /// An operation on signed numbers, or on unsigned ones, with its operands as such; and which
+    /// its result is.
+    fn signs(&mut self, w: &[u32]) -> Res<Option<(Vec<u32>, Option<bool>)>> {
+        const S: Option<bool> = Some(true);
+        const U: Option<bool> = Some(false);
+        // The operands to see to, from the first on, and the result
+        let (first, operands, result): (usize, &[Option<bool>], Option<bool>) = match w[0] & 0xffff
+        {
+            126 => (3, &[S], S),
+            134 | 137 => (3, &[U, U], U),
+            135 | 138 => (3, &[S, S], S),
+            194 => (3, &[U, U], U),
+            195 => (3, &[S, U], S),
+            202 => (3, &[S, U, U], S),
+            203 => (3, &[U, U, U], U),
+            205 => (3, &[U], U),
+            12 if w[3] == self.glsl && self.glsl != 0 => match w[4] {
+                5 | 7 => (5, &[S], S),
+                38 | 41 => (5, &[U, U], U),
+                39 | 42 => (5, &[S, S], S),
+                44 => (5, &[U, U, U], U),
+                45 => (5, &[S, S, S], S),
+                // The lowest one bit: -1 for none
+                73 => (5, &[S], S),
+                74 => (5, &[S], S),
+                75 => (5, &[U], U),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let mut n = w.to_vec();
+        for (k, signed) in operands.iter().enumerate() {
+            let (v, signed) = (w[first + k], *signed == S);
+            let t = *self.type_of.get(&v).ok_or("words: a value of no type")?;
+            let (e, count) = self.parts(t);
+            let Ty::Int { signed: is, .. } = self.ty(e) else {
+                continue;
+            };
+            let v = self.extend(v, signed);
+            let to = self.vector(if signed { self.int } else { self.uint }, count);
+            n[first + k] = if is == signed { v } else { self.val(124, to, &[v]) };
+        }
+        Ok(Some((n, result)))
+    }
+
+    /// The type of `n` truths.
+    fn booleans(&mut self, n: u32) -> u32 {
+        let bools = self.types.iter().filter(|(_, t)| matches!(t, Ty::Bool));
+        let boolean = bools.map(|(i, _)| *i).min();
+        let boolean = boolean.unwrap_or_else(|| self.global_type(20, &[], Ty::Bool));
+        self.vector(boolean, n)
+    }
+
+    /// Operations that naga reads as others, or not at all, by way of the numbers' bits.
+    fn exact(&mut self, w: &[u32]) -> Res<()> {
+        let (code, x) = (w[0] & 0xffff, w[3]);
+        let t = self.type_of[&x];
+        let (e, n) = self.parts(t);
+        let k = |s: &mut Self, ty: u32, v: u32| {
+            let c = s.constant(ty, v);
+            s.splat(c, ty, n)
+        };
+        let v = match code {
+            // Whether it is no number, or an infinite one
+            156 | 157 => {
+                let ut = self.vector(self.uint, n);
+                let bits = self.val(124, ut, &[x]);
+                let (mask, infinity) = (
+                    k(self, self.uint, 0x7fff_ffff),
+                    k(self, self.uint, 0x7f80_0000),
+                );
+                let bits = self.val(199, ut, &[bits, mask]);
+                self.val(if code == 156 { 172 } else { 170 }, w[1], &[bits, infinity])
+            },
+            // As a half float has it: too small a number is 0
+            116 => {
+                let mut all = vec![];
+                for i in 0..n {
+                    let c = if n == 1 { x } else { self.val(81, e, &[x, i]) };
+                    let bits = self.val(124, self.uint, &[c]);
+                    let (mask, sign) = (self.u(0x7fff_ffff), self.u(0x8000_0000));
+                    let size = self.val(199, self.uint, &[bits, mask]);
+                    let sign = self.val(199, self.uint, &[bits, sign]);
+                    let zero = self.val(124, self.float, &[sign]);
+                    let two = self.val(80, self.vec2, &[c, zero]);
+                    let half = self.val(12, self.uint, &[self.glsl, 58, two]);
+                    let two = self.val(12, self.vec2, &[self.glsl, 62, half]);
+                    let v = self.val(81, self.float, &[two, 0]);
+                    let (truth, least) = (self.booleans(1), self.u(0x3880_0000));
+                    let small = self.val(176, truth, &[size, least]);
+                    all.push(self.val(169, self.float, &[small, zero, v]));
+                }
+                if n == 1 {
+                    all[0]
+                } else {
+                    self.val(80, t, &all)
+                }
+            },
+            // The remainder with the divisor's sign, where naga goes by way of floats
+            _ => {
+                let it = self.vector(self.int, n);
+                let signed =
+                    |s: &mut Self, v: u32| if e == s.int { v } else { s.val(124, it, &[v]) };
+                let (a, b) = (signed(self, x), signed(self, w[4]));
+                let bt = self.booleans(n);
+                let zero = k(self, self.int, 0);
+                let rest = self.val(138, it, &[a, b]);
+                let some = self.val(171, bt, &[rest, zero]);
+                let signs = self.val(198, it, &[rest, b]);
+                let differ = self.val(177, bt, &[signs, zero]);
+                let both = self.val(167, bt, &[some, differ]);
+                let more = self.val(128, it, &[rest, b]);
+                let v = self.val(169, it, &[both, more, rest]);
+                if self.type_of[&v] == w[1] {
+                    v
+                } else {
+                    self.val(124, w[1], &[v])
+                }
+            },
+        };
+        self.type_of.insert(w[2], w[1]);
+        self.emit(83, &[w[1], w[2], v]);
         Ok(())
     }
 
@@ -576,14 +877,7 @@ impl Pass<'_> {
         let (low, high) = match code {
             149 | 150 => {
                 let r = self.val(if code == 149 { 128 } else { 130 }, ut, &[x, y]);
-                let boolean = self
-                    .types
-                    .iter()
-                    .filter(|(_, t)| matches!(t, Ty::Bool))
-                    .map(|(i, _)| *i)
-                    .min();
-                let boolean = boolean.unwrap_or_else(|| self.global_type(20, &[], Ty::Bool));
-                let bt = self.vector(boolean, n);
+                let bt = self.booleans(n);
                 // It wrapped round if the sum is below a part of it, or the part below what is taken from it
                 let c = if code == 149 {
                     self.val(176, bt, &[r, x])
@@ -670,8 +964,11 @@ impl Pass<'_> {
         if signed {
             let by = self.u(32 - width);
             let by = self.splat(by, self.uint, n);
+            let of = self.vector(self.int, n);
             let up = self.val(196, t, &[v, by]);
-            self.val(195, t, &[up, by])
+            let up = if e == self.int { up } else { self.val(124, of, &[up]) };
+            let down = self.val(195, of, &[up, by]);
+            self.val(124, t, &[down])
         } else {
             let mask = self.constant(e, (1 << width) - 1);
             let mask = self.splat(mask, e, n);
@@ -827,16 +1124,38 @@ impl Pass<'_> {
         }
     }
 
+    /// Whether a pointer is into a buffer.
+    fn is_place(&self, v: u32) -> bool {
+        self.places.contains_key(&v) || self.buffers.contains_key(&v)
+    }
+
+    /// The place `path` leads to from a pointer into a buffer.
     fn walk(&mut self, base: u32, path: &[u32]) -> Res<Place> {
+        let mut path = path;
         let mut p = match self.places.get(&base) {
             Some(p) => *p,
-            None => Place {
-                var: self.vars[&base],
-                words: None,
-                bytes: None,
-                at: 0,
-                ty: self.var_type[&base],
-                stride: 0,
+            None => {
+                let b = &self.buffers[&base];
+                let mut k = 0;
+                if b.array {
+                    let (i, rest) = path.split_first().ok_or("words: an array of buffers")?;
+                    k = *self
+                        .constants
+                        .get(i)
+                        .ok_or("words: a buffer chosen at run time")?;
+                    path = rest;
+                }
+                let var = *b.vars.get(k as usize).ok_or("words: no such buffer")?;
+                Place {
+                    var,
+                    words: None,
+                    bytes: None,
+                    at: 0,
+                    ty: b.ty,
+                    stride: 0,
+                    by_rows: false,
+                    gap: 0,
+                }
             },
         };
         for i in path {
@@ -848,11 +1167,8 @@ impl Pass<'_> {
                         .ok_or("words: a member chosen at run time")?;
                     p.at =
                         p.at.wrapping_add(self.offset.get(&(p.ty, k)).copied().unwrap_or(0));
-                    p.stride = self
-                        .matrix_stride
-                        .get(&(p.ty, k))
-                        .copied()
-                        .unwrap_or(p.stride);
+                    p.stride = self.matrix_stride.get(&(p.ty, k)).copied().unwrap_or(0);
+                    p.by_rows = self.by_rows.contains(&(p.ty, k));
                     p.ty = *members.get(k as usize).ok_or("words: no such member")?;
                 },
                 Ty::Array { of, .. } | Ty::Runtime { of } => {
@@ -865,12 +1181,13 @@ impl Pass<'_> {
                     p.ty = of;
                 },
                 Ty::Matrix { column, .. } => {
-                    let s = p.stride;
-                    self.step(&mut p, *i, s);
+                    let (by, gap) = self.columns(&p, column)?;
+                    self.step(&mut p, *i, by);
+                    p.gap = gap;
                     p.ty = column;
                 },
                 Ty::Vector { of, .. } => {
-                    let s = self.size(of)?;
+                    let s = if p.gap > 0 { p.gap } else { self.size(of)? };
                     self.step(&mut p, *i, s);
                     p.ty = of;
                 },
@@ -878,6 +1195,12 @@ impl Pass<'_> {
             }
         }
         Ok(p)
+    }
+
+    /// Bytes from one column of a matrix to the next, and between a column's components if they are
+    /// not side by side.
+    fn columns(&self, p: &Place, column: u32) -> Res<(u32, u32)> {
+        Ok(if p.by_rows { (self.size(self.parts(column).0)?, p.stride) } else { (p.stride, 0) })
     }
 
     fn size(&self, t: u32) -> Res<u32> {
@@ -913,7 +1236,14 @@ impl Pass<'_> {
             },
         };
         let zero = self.u(0);
-        let ptr = self.val(65, self.word_ptr, &[p.var, zero, index]);
+        let ptr = if self.uniform.contains(&p.var) {
+            let (two, three) = (self.u(2), self.u(3));
+            let row = self.val(194, self.uint, &[index, two]);
+            let column = self.val(199, self.uint, &[index, three]);
+            self.val(65, self.uniform_ptr, &[p.var, zero, row, column])
+        } else {
+            self.val(65, self.word_ptr, &[p.var, zero, index])
+        };
         Ok((ptr, shift))
     }
 
@@ -922,7 +1252,7 @@ impl Pass<'_> {
         let mut v = vec![];
         match self.ty(p.ty) {
             Ty::Vector { of, n } => {
-                let s = self.size(of)?;
+                let s = if p.gap > 0 { p.gap } else { self.size(of)? };
                 for k in 0..n {
                     v.push(Place {
                         at: p.at.wrapping_add(k * s),
@@ -932,10 +1262,12 @@ impl Pass<'_> {
                 }
             },
             Ty::Matrix { column, n } => {
+                let (by, gap) = self.columns(&p, column)?;
                 for k in 0..n {
                     v.push(Place {
-                        at: p.at.wrapping_add(k * p.stride),
+                        at: p.at.wrapping_add(k * by),
                         ty: column,
+                        gap,
                         ..p
                     });
                 }
@@ -963,6 +1295,7 @@ impl Pass<'_> {
                             .wrapping_add(self.offset.get(&(p.ty, k)).copied().unwrap_or(0)),
                         ty: *t,
                         stride: self.matrix_stride.get(&(p.ty, k)).copied().unwrap_or(0),
+                        by_rows: self.by_rows.contains(&(p.ty, k)),
                         ..p
                     });
                 }

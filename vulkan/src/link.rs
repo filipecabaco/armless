@@ -16,6 +16,7 @@ pub fn bad(why: &str) -> io::Error {
 }
 
 /// The GPU as the host describes it.
+#[derive(Clone)]
 pub struct Info {
     pub name: String,
     pub backend: String,

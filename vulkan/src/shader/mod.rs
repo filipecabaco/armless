@@ -10,23 +10,41 @@ mod inputs;
 mod spec;
 mod words;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use naga::valid::{Capabilities, GlobalUse, ValidationFlags, Validator};
-use naga::{back, front, AddressSpace, StorageAccess};
+use naga::{back, front, AddressSpace, ArraySize, ResourceBinding, StorageAccess, TypeInner};
 
-/// The bind group push constants take: a storage buffer at its binding 0.
-pub const PUSH: u32 = 3;
+/// The set push constants are given in, until each binding gets its number.
+const PUSH: u32 = u32::MAX;
 
 pub struct Shader {
     pub wgsl: String,
     /// The entry point's name in it
     pub entry: String,
-    /// The (group, binding)s it uses, and those of them it writes
-    pub uses: Vec<(u32, u32)>,
-    pub writes: Vec<(u32, u32)>,
-    /// Whether it reads push constants
-    pub push: bool,
+    /// What it binds: group 0's bindings, from 0 on
+    pub bindings: Vec<Binding>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Binding {
+    pub from: From,
+    pub writes: bool,
+    /// Whether the shader could write it, if it doesn't: WebGPU then takes it for written
+    pub writable: bool,
+    /// The fewest bytes WebGPU has bound there
+    pub least: u64,
+}
+
+/// What a program binds there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum From {
+    Descriptor {
+        set: u32,
+        binding: u32,
+        element: u32,
+    },
+    PushConstants,
 }
 
 /// The entry point `entry` of a module, with its specialization constants as `given` (by id).
@@ -34,56 +52,78 @@ pub fn translate(code: &[u32], entry: &str, given: &HashMap<u32, u32>) -> Result
     if code.len() < 5 || code[0] != 0x0723_0203 {
         return Err("not SPIR-V".into());
     }
-    let words = infinite::lower(&words::lower(&spec::specialize(code, given)?)?);
+    let code = spec::specialize(code, given)?;
+    // As words, every layout can be said; as they are, buffers make the simpler shader
+    let plain = words::lower(&code, false).and_then(|c| write(&c, entry));
+    plain.or_else(
+        |e| match words::lower(&code, true).and_then(|c| write(&c, entry)) {
+            Ok(s) => Ok(s),
+            Err(f) if e == f => Err(e),
+            Err(f) => Err(format!("{e}; with its buffers as words: {f}")),
+        },
+    )
+}
+
+fn write(code: &[u32], entry: &str) -> Result<Shader, String> {
     let o = front::spv::Options {
         adjust_coordinate_space: false,
         strict_capabilities: false,
         ..Default::default()
     };
-    let mut m = front::spv::Frontend::new(words.into_iter(), &o)
+    let mut m = front::spv::Frontend::new(infinite::lower(code).into_iter(), &o)
         .parse()
         .map_err(|e| format!("{e:?}"))?;
+    m.entry_points.retain(|e| e.name == entry);
+    if m.entry_points.is_empty() {
+        return Err("no such entry point".into());
+    }
     fold::dead_branches(&mut m);
     naga::compact::compact(&mut m, naga::compact::KeepUnused::No);
     inputs::as_arguments(&mut m);
-    let mut push = false;
-    for (_, g) in m.global_variables.iter_mut() {
-        let is_push = g.binding.is_some_and(|b| b.group == PUSH);
-        push |= is_push;
+
+    // Every binding in one group: a program may use more sets than WebGPU has groups
+    let mut all = BTreeMap::new();
+    for (h, g) in m.global_variables.iter_mut() {
+        let Some(b) = &g.binding else { continue };
+        let from = match b.group {
+            PUSH => From::PushConstants,
+            set => From::Descriptor {
+                set,
+                binding: b.binding & ((1 << words::ELEMENT_SHIFT) - 1),
+                element: b.binding >> words::ELEMENT_SHIFT,
+            },
+        };
         if let AddressSpace::Storage { .. } = g.space {
             // One access for all: WebGPU refuses a buffer that is bound both to read and to write
             // in a dispatch. But push constants are only read, and WGSL then knows them to be
             // alike in every invocation, so that a barrier may depend on them.
-            let access = if is_push {
+            let access = if from == From::PushConstants {
                 StorageAccess::LOAD
             } else {
                 StorageAccess::LOAD | StorageAccess::STORE
             };
             g.space = AddressSpace::Storage { access };
         }
+        all.insert(from, h);
     }
-    let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+    for (k, h) in all.values().enumerate() {
+        m.global_variables[*h].binding = Some(ResourceBinding {
+            group: 0,
+            binding: k as u32,
+        });
+    }
+    let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
         .validate(&m)
         .map_err(|e| format!("{:?}", e.into_inner()))?;
-    let i = m
-        .entry_points
-        .iter()
-        .position(|e| e.name == entry)
-        .ok_or("no such entry point")?;
-    let used = info.get_entry_point(i);
-    let bindings = |want: GlobalUse| {
-        let globals = m
-            .global_variables
-            .iter()
-            .filter(|(h, _)| used[*h].intersects(want));
-        globals
-            .filter_map(|(_, g)| g.binding.map(|b| (b.group, b.binding)))
-            .collect()
-    };
-    let (uses, writes) = (
-        bindings(GlobalUse::all()),
-        bindings(GlobalUse::WRITE | GlobalUse::ATOMIC),
-    );
+    let used = info.get_entry_point(0);
+    let bindings = all.iter().map(|(from, h)| Binding {
+        from: *from,
+        writes: used[*h].intersects(GlobalUse::WRITE | GlobalUse::ATOMIC),
+        least: least(&m, m.global_variables[*h].ty),
+        writable: matches!(m.global_variables[*h].space,
+            AddressSpace::Storage { access } if access.contains(StorageAccess::STORE)),
+    });
+    let bindings = bindings.collect();
     // naga may write the entry point under another name
     let mut w = back::wgsl::Writer::new(String::new(), back::wgsl::WriterFlags::empty());
     w.write(&m, &info).map_err(|e| format!("{e:?}"))?;
@@ -92,10 +132,26 @@ pub fn translate(code: &[u32], entry: &str, given: &HashMap<u32, u32>) -> Result
     Ok(Shader {
         wgsl,
         entry,
-        uses,
-        writes,
-        push,
+        bindings,
     })
+}
+
+/// A buffer type's size, with one element in an array that has no end.
+fn least(m: &naga::Module, ty: naga::Handle<naga::Type>) -> u64 {
+    if let TypeInner::Struct { members, span } = &m.types[ty].inner {
+        if let Some(last) = members.last() {
+            if let TypeInner::Array {
+                size: ArraySize::Dynamic,
+                stride,
+                ..
+            } = m.types[last.ty].inner
+            {
+                return (last.offset + stride) as u64;
+            }
+        }
+        return *span as u64;
+    }
+    0
 }
 
 /// The name of a module's only entry point.

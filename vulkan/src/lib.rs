@@ -21,4 +21,4 @@ mod link;
 mod shader;
 
 pub use api::{vk_icdGetInstanceProcAddr, vk_icdNegotiateLoaderICDInterfaceVersion};
-pub use shader::{translate, Shader};
+pub use shader::{translate, Binding, From, Shader};

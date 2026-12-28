@@ -7,26 +7,30 @@ use std::ffi::{c_char, c_void, CStr};
 use std::io;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use armless_gpu::wire::{usage, Enc, Op};
 use ash::vk::{self, Handle, Result as R, StructureType as T};
 
 use crate::device::*;
-use crate::link::Link;
-use crate::shader::{translate, PUSH};
+use crate::link::{Info, Link};
+use crate::shader::translate;
 
 /// Memory allocation callbacks: taken, and not used.
 type Callbacks = *const c_void;
 
-const EXTENSIONS: [&CStr; 6] = [
+const EXTENSIONS: [&CStr; 10] = [
     c"VK_KHR_16bit_storage",
     c"VK_KHR_8bit_storage",
     c"VK_KHR_storage_buffer_storage_class",
     c"VK_KHR_timeline_semaphore",
     c"VK_KHR_shader_non_semantic_info",
     c"VK_KHR_driver_properties",
+    c"VK_EXT_scalar_block_layout",
+    c"VK_KHR_uniform_buffer_standard_layout",
+    c"VK_EXT_host_query_reset",
+    c"VK_KHR_shader_float16_int8",
 ];
 
 /// The memory types: the GPU's, and the guest's own.
@@ -131,23 +135,27 @@ unsafe extern "system" fn device_tools(_gpu: u64, n: *mut u32, _out: *mut c_void
 }
 
 unsafe extern "system" fn create_instance(_info: *const c_void, _a: Callbacks, out: *mut u64) -> R {
-    match Link::open() {
-        Ok((_, info)) => {
-            let gpu = Box::new(PhysicalDevice {
-                d: Dispatchable::new(),
-                info,
-            });
-            *out = handle(Instance {
-                d: Dispatchable::new(),
-                gpu,
-            });
-            R::SUCCESS
+    // Asked once: a program may make any number of instances
+    static INFO: OnceLock<Info> = OnceLock::new();
+    let info = match INFO.get() {
+        Some(info) => info.clone(),
+        None => match Link::open() {
+            Ok((_, info)) => INFO.get_or_init(|| info).clone(),
+            Err(e) => {
+                eprintln!("armless-vulkan: no GPU here: {e}");
+                return R::ERROR_INCOMPATIBLE_DRIVER;
+            },
         },
-        Err(e) => {
-            eprintln!("armless-vulkan: no GPU here: {e}");
-            R::ERROR_INCOMPATIBLE_DRIVER
-        },
-    }
+    };
+    let gpu = Box::new(PhysicalDevice {
+        d: Dispatchable::new(),
+        info,
+    });
+    *out = handle(Instance {
+        d: Dispatchable::new(),
+        gpu,
+    });
+    R::SUCCESS
 }
 
 unsafe extern "system" fn destroy_instance(i: u64, _a: Callbacks) {
@@ -207,7 +215,7 @@ unsafe extern "system" fn properties(gpu: u64, out: *mut vk::PhysicalDevicePrope
         max_push_constants_size: ALIGN as u32,
         max_memory_allocation_count: 4096,
         buffer_image_granularity: 1,
-        max_bound_descriptor_sets: PUSH,
+        max_bound_descriptor_sets: 8,
         max_per_stage_descriptor_storage_buffers: buffers,
         max_per_stage_descriptor_uniform_buffers: 12,
         max_per_stage_resources: buffers,
@@ -323,49 +331,117 @@ unsafe extern "system" fn features(_gpu: u64, out: *mut vk::PhysicalDeviceFeatur
     });
 }
 
-/// Small numbers in buffers and in registers are made of 32-bit ones (shader/words.rs).
+/// Writes, or checks what a program asks for against, the features this driver has, in each
+/// structure Vulkan 1.2 has for them.
+macro_rules! features {
+    ($($kind:ident $t:ident { $($field:ident),* })*) => {
+        unsafe fn say_features(t: T, p: *mut c_void) {
+            match t {
+                $(T::$kind => fill!(p, vk::$t { $($field: vk::TRUE),* }),)*
+                _ => {},
+            }
+        }
+
+        unsafe fn has_features(t: T, p: *const c_void) -> bool {
+            match t {
+                $(T::$kind => {
+                    let have = vk::$t { $($field: vk::TRUE,)* ..Default::default() };
+                    const HEAD: usize = size_of::<vk::BaseOutStructure>();
+                    within::<{ size_of::<vk::$t>() }>(p, (&raw const have).cast(), HEAD)
+                },)*
+                _ => true,
+            }
+        }
+    };
+}
+
+// Small numbers, in buffers and in registers, are made of 32-bit ones, and buffers laid out as
+// WGSL has no way to are read by the word (shader/words.rs)
+features! {
+    PHYSICAL_DEVICE_VULKAN_1_1_FEATURES PhysicalDeviceVulkan11Features {
+        storage_buffer16_bit_access, uniform_and_storage_buffer16_bit_access, storage_push_constant16
+    }
+    PHYSICAL_DEVICE_VULKAN_1_2_FEATURES PhysicalDeviceVulkan12Features {
+        storage_buffer8_bit_access, uniform_and_storage_buffer8_bit_access, storage_push_constant8,
+        shader_int8, scalar_block_layout, uniform_buffer_standard_layout, timeline_semaphore,
+        host_query_reset
+    }
+    PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES PhysicalDevice16BitStorageFeatures {
+        storage_buffer16_bit_access, uniform_and_storage_buffer16_bit_access, storage_push_constant16
+    }
+    PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES PhysicalDevice8BitStorageFeatures {
+        storage_buffer8_bit_access, uniform_and_storage_buffer8_bit_access, storage_push_constant8
+    }
+    PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES PhysicalDeviceShaderFloat16Int8Features { shader_int8 }
+    PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES PhysicalDeviceTimelineSemaphoreFeatures { timeline_semaphore }
+    PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES PhysicalDeviceScalarBlockLayoutFeatures { scalar_block_layout }
+    PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES PhysicalDeviceUniformBufferStandardLayoutFeatures {
+        uniform_buffer_standard_layout
+    }
+    PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES PhysicalDeviceHostQueryResetFeatures { host_query_reset }
+    PHYSICAL_DEVICE_MULTIVIEW_FEATURES PhysicalDeviceMultiviewFeatures {}
+    PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES PhysicalDeviceVariablePointersFeatures {}
+    PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES PhysicalDeviceProtectedMemoryFeatures {}
+    PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES PhysicalDeviceSamplerYcbcrConversionFeatures {}
+    PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES PhysicalDeviceShaderDrawParametersFeatures {}
+    PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES PhysicalDeviceDescriptorIndexingFeatures {}
+    PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES PhysicalDeviceImagelessFramebufferFeatures {}
+    PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES PhysicalDeviceShaderAtomicInt64Features {}
+    PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES PhysicalDeviceShaderSubgroupExtendedTypesFeatures {}
+    PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES PhysicalDeviceSeparateDepthStencilLayoutsFeatures {}
+    PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES PhysicalDeviceBufferDeviceAddressFeatures {}
+    PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES PhysicalDeviceVulkanMemoryModelFeatures {}
+}
+
+/// Whether each truth of the structure `p`, `N` bytes long, is one of `have` too.
+unsafe fn within<const N: usize>(p: *const c_void, have: *const c_void, from: usize) -> bool {
+    let words = |p: *const c_void| {
+        slice(
+            p.cast::<u8>().add(from).cast::<u32>(),
+            ((N - from) / 4) as u32,
+        )
+    };
+    words(p)
+        .iter()
+        .zip(words(have))
+        .all(|(p, have)| *p != vk::TRUE || *have == vk::TRUE)
+}
+
 unsafe extern "system" fn features2(gpu: u64, out: *mut vk::PhysicalDeviceFeatures2) {
     features(gpu, &mut (*out).features);
-    const YES: vk::Bool32 = vk::TRUE;
-    chain((*out).p_next, |t, p| match t {
-        T::PHYSICAL_DEVICE_VULKAN_1_1_FEATURES => fill!(
-            p,
-            vk::PhysicalDeviceVulkan11Features {
-                storage_buffer16_bit_access: YES
-            }
-        ),
-        T::PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES => fill!(
-            p,
-            vk::PhysicalDevice16BitStorageFeatures {
-                storage_buffer16_bit_access: YES
-            }
-        ),
-        T::PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES => fill!(
-            p,
-            vk::PhysicalDevice8BitStorageFeatures {
-                storage_buffer8_bit_access: YES
-            }
-        ),
-        T::PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES => fill!(
-            p,
-            vk::PhysicalDeviceShaderFloat16Int8Features { shader_int8: YES }
-        ),
-        T::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES => fill!(
-            p,
-            vk::PhysicalDeviceTimelineSemaphoreFeatures {
-                timeline_semaphore: YES
-            }
-        ),
-        T::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => fill!(
-            p,
-            vk::PhysicalDeviceVulkan12Features {
-                timeline_semaphore: YES,
-                storage_buffer8_bit_access: YES,
-                shader_int8: YES,
-            }
-        ),
-        _ => {},
+    chain((*out).p_next, |t, p| say_features(t, p));
+}
+
+/// Whether the driver has all a program asks a device for.
+unsafe fn has_all(info: &vk::DeviceCreateInfo) -> R {
+    let mut have = vk::PhysicalDeviceFeatures::default();
+    features(0, &mut have);
+    const N: usize = size_of::<vk::PhysicalDeviceFeatures>();
+    let core = |p: *const vk::PhysicalDeviceFeatures| {
+        p.is_null() || within::<N>(p.cast(), (&raw const have).cast(), 0)
+    };
+    let mut all = core(info.p_enabled_features);
+    chain(info.p_next, |t, p| {
+        all &= has_features(t, p);
+        if t == T::PHYSICAL_DEVICE_FEATURES_2 {
+            all &= core(&(*p.cast::<vk::PhysicalDeviceFeatures2>()).features);
+        }
     });
+    if !all {
+        return R::ERROR_FEATURE_NOT_PRESENT;
+    }
+    let names = slice(
+        info.pp_enabled_extension_names,
+        info.enabled_extension_count,
+    );
+    if names
+        .iter()
+        .all(|n| EXTENSIONS.contains(&CStr::from_ptr(*n)))
+    {
+        R::SUCCESS
+    } else {
+        R::ERROR_EXTENSION_NOT_PRESENT
+    }
 }
 
 unsafe extern "system" fn memory_properties(
@@ -417,10 +493,12 @@ unsafe extern "system" fn queue_families2(
     n: *mut u32,
     out: *mut vk::QueueFamilyProperties2,
 ) {
-    if !out.is_null() && *n > 0 {
+    if out.is_null() {
+        *n = 1;
+    } else if *n > 0 {
         (*out).queue_family_properties = queue_family();
+        *n = 1;
     }
-    *n = 1;
 }
 
 unsafe extern "system" fn format(_gpu: u64, _format: vk::Format, out: *mut vk::FormatProperties) {
@@ -485,10 +563,14 @@ unsafe extern "system" fn external_semaphores(
 
 unsafe extern "system" fn create_device(
     _gpu: u64,
-    _info: *const c_void,
+    info: *const vk::DeviceCreateInfo,
     _a: Callbacks,
     out: *mut u64,
 ) -> R {
+    let all = has_all(&*info);
+    if all != R::SUCCESS {
+        return all;
+    }
     match Link::open() {
         Ok((link, _)) => {
             let d = handle(Device::new(link));
@@ -513,31 +595,43 @@ unsafe extern "system" fn get_queue2(d: u64, _info: *const c_void, out: *mut u64
 }
 
 unsafe extern "system" fn allocate(
-    _d: u64,
+    d: u64,
     info: *const vk::MemoryAllocateInfo,
     _a: Callbacks,
     out: *mut u64,
 ) -> R {
+    let device: &Device = object(d);
+    let size = (*info).allocation_size.max(1).next_multiple_of(4096);
     let mut host = None;
     if (*info).memory_type_index == HOST_VISIBLE {
-        let size = (*info).allocation_size.max(1).next_multiple_of(4096) as usize;
-        let Ok(layout) = Layout::from_size_align(size, 4096) else {
+        let Ok(layout) = Layout::from_size_align(size as usize, 4096) else {
             return R::ERROR_OUT_OF_HOST_MEMORY;
         };
         let p = alloc_zeroed(layout);
         if p.is_null() {
             return R::ERROR_OUT_OF_HOST_MEMORY;
         }
-        host = Some((p, layout));
+        host = Some(Host::new(p, layout));
     }
-    *out = handle(Memory { host });
-    R::SUCCESS
+    let seen = host.is_some();
+    let kinds = usage::STORAGE | usage::UNIFORM | usage::COPY_SRC | usage::COPY_DST;
+    match device.link(|l| l.create(size, kinds)) {
+        Ok(id) => {
+            *out = handle(Memory { id, size, host });
+            if seen {
+                device.add(*out);
+            }
+            R::SUCCESS
+        },
+        Err(e) => check(Err(e)),
+    }
 }
 
-unsafe extern "system" fn free_memory(_d: u64, m: u64, _a: Callbacks) {
+unsafe extern "system" fn free_memory(d: u64, m: u64, _a: Callbacks) {
     if m != 0 {
-        if let Some((p, layout)) = object::<Memory>(m).host {
-            dealloc(p, layout);
+        let _ = check(object::<Device>(d).remove(m));
+        if let Some(h) = &object::<Memory>(m).host {
+            dealloc(h.at, h.layout);
         }
         free::<Memory>(m);
     }
@@ -551,9 +645,9 @@ unsafe extern "system" fn map(
     _flags: u32,
     out: *mut *mut u8,
 ) -> R {
-    match object::<Memory>(m).host {
-        Some((p, _)) => {
-            *out = p.add(at as usize);
+    match &object::<Memory>(m).host {
+        Some(h) => {
+            *out = h.at.add(at as usize);
             R::SUCCESS
         },
         None => R::ERROR_MEMORY_MAP_FAILED,
@@ -565,29 +659,21 @@ unsafe extern "system" fn commitment(_d: u64, _m: u64, out: *mut u64) {
 }
 
 unsafe extern "system" fn create_buffer(
-    d: u64,
+    _d: u64,
     info: *const vk::BufferCreateInfo,
     _a: Callbacks,
     out: *mut u64,
 ) -> R {
-    let device: &Device = object(d);
-    let mut u = usage::STORAGE | usage::COPY_SRC | usage::COPY_DST;
-    if (*info).usage.contains(vk::BufferUsageFlags::UNIFORM_BUFFER) {
-        u |= usage::UNIFORM;
-    }
-    match device.link(|l| l.create((*info).size, u)) {
-        Ok(id) => {
-            *out = handle(Buffer::new(id, (*info).size));
-            device.add(*out);
-            R::SUCCESS
-        },
-        Err(e) => check(Err(e)),
-    }
+    *out = handle(Buffer {
+        size: (*info).size,
+        place: OnceLock::new(),
+    });
+    R::SUCCESS
 }
 
 unsafe extern "system" fn destroy_buffer(d: u64, b: u64, _a: Callbacks) {
     if b != 0 {
-        let _ = check(object::<Device>(d).remove(b));
+        object::<Device>(d).unbind(b);
         free::<Buffer>(b);
     }
 }
@@ -615,9 +701,7 @@ unsafe extern "system" fn requirements2(
 }
 
 unsafe extern "system" fn bind(_d: u64, b: u64, m: u64, at: u64) -> R {
-    if let Some((p, _)) = object::<Memory>(m).host {
-        object::<Buffer>(b).map(p.add(at as usize));
-    }
+    object::<Buffer>(b).bind(m, at);
     R::SUCCESS
 }
 
@@ -668,15 +752,16 @@ unsafe extern "system" fn create_set_layout(
 ) -> R {
     use vk::DescriptorType as D;
     let bindings = slice((*info).p_bindings, (*info).binding_count).iter();
-    let dynamic = bindings.filter(|b| {
-        matches!(
+    let bindings = bindings.map(|b| {
+        let dynamic = matches!(
             b.descriptor_type,
             D::STORAGE_BUFFER_DYNAMIC | D::UNIFORM_BUFFER_DYNAMIC
-        )
+        );
+        (b.binding, (b.descriptor_count, dynamic))
     });
-    let mut dynamic: Vec<u32> = dynamic.map(|b| b.binding).collect();
-    dynamic.sort();
-    *out = handle(SetLayout { dynamic });
+    *out = handle(SetLayout {
+        bindings: bindings.collect(),
+    });
     R::SUCCESS
 }
 
@@ -746,10 +831,10 @@ unsafe extern "system" fn allocate_sets(
         .iter()
         .enumerate()
     {
-        let dynamic = object::<SetLayout>(l.as_raw()).dynamic.clone();
+        let bindings = object::<SetLayout>(l.as_raw()).bindings.clone();
         let s = handle(Set {
             bound: Mutex::default(),
-            dynamic,
+            bindings,
         });
         pool.push(s);
         *out.add(k) = s;
@@ -769,11 +854,11 @@ unsafe extern "system" fn free_sets(_d: u64, p: u64, n: u32, sets: *const u64) -
     R::SUCCESS
 }
 
-unsafe fn put(set: u64, binding: u32, b: &vk::DescriptorBufferInfo) {
+unsafe fn put(set: u64, slot: Slot, b: &vk::DescriptorBufferInfo) {
     let to = &object::<Set>(set).bound;
     to.lock()
         .unwrap()
-        .insert(binding, (b.buffer.as_raw(), b.offset, b.range));
+        .insert(slot, (b.buffer.as_raw(), b.offset, b.range));
 }
 
 unsafe extern "system" fn update_sets(
@@ -784,27 +869,23 @@ unsafe extern "system" fn update_sets(
     copies: *const vk::CopyDescriptorSet,
 ) {
     for w in slice(writes, n) {
+        let set = w.dst_set.as_raw();
+        let first = (w.dst_binding, w.dst_array_element);
         for (k, b) in slice(w.p_buffer_info, w.descriptor_count)
             .iter()
             .enumerate()
         {
-            put(w.dst_set.as_raw(), w.dst_binding + k as u32, b);
+            put(set, object::<Set>(set).after(first, k as u32), b);
         }
     }
     for c in slice(copies, cn) {
+        let (from, to): (&Set, &Set) = (object(c.src_set.as_raw()), object(c.dst_set.as_raw()));
         for k in 0..c.descriptor_count {
-            let from = object::<Set>(c.src_set.as_raw())
-                .bound
-                .lock()
-                .unwrap()
-                .get(&(c.src_binding + k))
-                .copied();
-            if let Some(v) = from {
-                object::<Set>(c.dst_set.as_raw())
-                    .bound
-                    .lock()
-                    .unwrap()
-                    .insert(c.dst_binding + k, v);
+            let slot = from.after((c.src_binding, c.src_array_element), k);
+            let v = from.bound.lock().unwrap().get(&slot).copied();
+            if let Some(v) = v {
+                let slot = to.after((c.dst_binding, c.dst_array_element), k);
+                to.bound.lock().unwrap().insert(slot, v);
             }
         }
     }
@@ -837,11 +918,8 @@ unsafe extern "system" fn update_with_template(_d: u64, set: u64, t: u64, data: 
             let b = data
                 .add(e.offset + k as usize * e.stride)
                 .cast::<vk::DescriptorBufferInfo>();
-            put(
-                set,
-                e.dst_binding + e.dst_array_element + k,
-                &b.read_unaligned(),
-            );
+            let slot = object::<Set>(set).after((e.dst_binding, e.dst_array_element), k);
+            put(set, slot, &b.read_unaligned());
         }
     }
 }
@@ -904,17 +982,9 @@ unsafe extern "system" fn create_pipelines(
             Ok(id) => id,
             Err(e) => return check(Err(e)),
         };
-        let mut groups = vec![vec![]; PUSH as usize + 1];
-        for (g, b) in &s.uses {
-            if let Some(of) = groups.get_mut(*g as usize) {
-                of.push(*b);
-            }
-        }
         *out.add(k) = handle(Pipeline {
             id,
-            groups,
-            writes: s.writes,
-            push: s.push,
+            bindings: s.bindings,
         });
     }
     result
@@ -984,7 +1054,7 @@ unsafe extern "system" fn cmd_sets(
     let c: &mut CommandBuffer = object_mut(c);
     let mut offsets = slice(offsets, dn);
     for (k, s) in slice(sets, n).iter().enumerate() {
-        let (own, rest) = offsets.split_at(object::<Set>(*s).dynamic.len().min(offsets.len()));
+        let (own, rest) = offsets.split_at(object::<Set>(*s).dynamic().count().min(offsets.len()));
         c.sets.insert(first + k as u32, (*s, own.to_vec()));
         offsets = rest;
     }
@@ -1006,15 +1076,23 @@ unsafe extern "system" fn cmd_push(
     push[at..end].copy_from_slice(slice(data, n));
 }
 
-unsafe extern "system" fn cmd_dispatch(c: u64, x: u32, y: u32, z: u32) {
+unsafe fn record_dispatch(c: u64, groups: Groups) {
     let c: &mut CommandBuffer = object_mut(c);
     let (pipeline, sets, push) = (c.pipeline, c.sets.clone(), c.push.clone());
     c.commands.push(Command::Dispatch {
         pipeline,
         sets,
         push,
-        groups: [x, y, z],
+        groups,
     });
+}
+
+unsafe extern "system" fn cmd_dispatch(c: u64, x: u32, y: u32, z: u32) {
+    record_dispatch(c, Groups::Given([x, y, z]));
+}
+
+unsafe extern "system" fn cmd_dispatch_indirect(c: u64, buffer: u64, at: u64) {
+    record_dispatch(c, Groups::In { buffer, at });
 }
 
 unsafe extern "system" fn cmd_dispatch_base(
@@ -1238,16 +1316,56 @@ unsafe extern "system" fn signal_semaphore(d: u64, info: *const vk::SemaphoreSig
     R::SUCCESS
 }
 
+unsafe extern "system" fn create_event(
+    _d: u64,
+    _info: *const c_void,
+    _a: Callbacks,
+    out: *mut u64,
+) -> R {
+    *out = handle(Event(AtomicBool::new(false)));
+    R::SUCCESS
+}
+
+unsafe extern "system" fn destroy_event(_d: u64, e: u64, _a: Callbacks) {
+    free::<Event>(e);
+}
+
+unsafe extern "system" fn set_event(_d: u64, e: u64) -> R {
+    object::<Event>(e).0.store(true, Ordering::Release);
+    R::SUCCESS
+}
+
+unsafe extern "system" fn reset_event(_d: u64, e: u64) -> R {
+    object::<Event>(e).0.store(false, Ordering::Release);
+    R::SUCCESS
+}
+
+unsafe extern "system" fn event_status(d: u64, e: u64) -> R {
+    if !object::<Event>(e).0.load(Ordering::Acquire) {
+        return R::EVENT_RESET;
+    }
+    match check(object::<Device>(d).sync()) {
+        R::SUCCESS => R::EVENT_SET,
+        e => e,
+    }
+}
+
+unsafe extern "system" fn cmd_set_event(c: u64, event: u64, _stages: u32) {
+    let c: &mut CommandBuffer = object_mut(c);
+    c.commands.push(Command::Event { event, set: true });
+}
+
+unsafe extern "system" fn cmd_reset_event(c: u64, event: u64, _stages: u32) {
+    let c: &mut CommandBuffer = object_mut(c);
+    c.commands.push(Command::Event { event, set: false });
+}
+
 // ---- what a compute-only device has no use for: times it does not keep, images it has not
 
 unsafe extern "system" fn nothing() {}
 
 unsafe extern "system" fn success() -> R {
     R::SUCCESS
-}
-
-unsafe extern "system" fn event_status() -> R {
-    R::EVENT_RESET
 }
 
 unsafe extern "system" fn query_results(
@@ -1386,6 +1504,7 @@ functions! {
     "vkCmdBindDescriptorSets" => cmd_sets,
     "vkCmdPushConstants" => cmd_push,
     "vkCmdDispatch" => cmd_dispatch,
+    "vkCmdDispatchIndirect" => cmd_dispatch_indirect,
     "vkCmdDispatchBase" => cmd_dispatch_base,
     "vkCmdCopyBuffer" => cmd_copy,
     "vkCmdFillBuffer" => cmd_fill,
@@ -1393,8 +1512,8 @@ functions! {
     "vkCmdExecuteCommands" => cmd_execute,
     // The host runs commands in order, each seeing what those before it wrote
     "vkCmdPipelineBarrier" => nothing,
-    "vkCmdSetEvent" => nothing,
-    "vkCmdResetEvent" => nothing,
+    "vkCmdSetEvent" => cmd_set_event,
+    "vkCmdResetEvent" => cmd_reset_event,
     "vkCmdWaitEvents" => nothing,
 
     "vkQueueSubmit" => submit,
@@ -1410,10 +1529,10 @@ functions! {
     "vkGetSemaphoreCounterValue" => semaphore_value,
     "vkWaitSemaphores" => wait_semaphores,
     "vkSignalSemaphore" => signal_semaphore,
-    "vkCreateEvent" => create_plain,
-    "vkDestroyEvent" => destroy_plain,
-    "vkSetEvent" => success,
-    "vkResetEvent" => success,
+    "vkCreateEvent" => create_event,
+    "vkDestroyEvent" => destroy_event,
+    "vkSetEvent" => set_event,
+    "vkResetEvent" => reset_event,
     "vkGetEventStatus" => event_status,
 
     "vkCreateQueryPool" => create_plain,
@@ -1442,6 +1561,48 @@ functions! {
     "vkDestroyFramebuffer" => nothing,
     "vkCreateGraphicsPipelines" => create_graphics,
     "vkQueueBindSparse" => image_format,
+    "vkBindImageMemory" => image_format,
+    "vkBindImageMemory2" => image_format,
+    // Only of use with images or pipelines there can be none of. Programs look for all of Vulkan's
+    // own functions whether they call them or not
+    "vkGetImageMemoryRequirements" => nothing,
+    "vkGetImageMemoryRequirements2" => nothing,
+    "vkGetImageSparseMemoryRequirements" => nothing,
+    "vkGetImageSparseMemoryRequirements2" => nothing,
+    "vkGetImageSubresourceLayout" => nothing,
+    "vkGetRenderAreaGranularity" => nothing,
+    "vkCmdSetDeviceMask" => nothing,
+    "vkCmdSetViewport" => nothing,
+    "vkCmdSetScissor" => nothing,
+    "vkCmdSetLineWidth" => nothing,
+    "vkCmdSetDepthBias" => nothing,
+    "vkCmdSetBlendConstants" => nothing,
+    "vkCmdSetDepthBounds" => nothing,
+    "vkCmdSetStencilCompareMask" => nothing,
+    "vkCmdSetStencilWriteMask" => nothing,
+    "vkCmdSetStencilReference" => nothing,
+    "vkCmdBindIndexBuffer" => nothing,
+    "vkCmdBindVertexBuffers" => nothing,
+    "vkCmdDraw" => nothing,
+    "vkCmdDrawIndexed" => nothing,
+    "vkCmdDrawIndirect" => nothing,
+    "vkCmdDrawIndexedIndirect" => nothing,
+    "vkCmdDrawIndirectCount" => nothing,
+    "vkCmdDrawIndexedIndirectCount" => nothing,
+    "vkCmdCopyImage" => nothing,
+    "vkCmdBlitImage" => nothing,
+    "vkCmdCopyBufferToImage" => nothing,
+    "vkCmdCopyImageToBuffer" => nothing,
+    "vkCmdClearColorImage" => nothing,
+    "vkCmdClearDepthStencilImage" => nothing,
+    "vkCmdClearAttachments" => nothing,
+    "vkCmdResolveImage" => nothing,
+    "vkCmdBeginRenderPass" => nothing,
+    "vkCmdNextSubpass" => nothing,
+    "vkCmdEndRenderPass" => nothing,
+    "vkCmdBeginRenderPass2" => nothing,
+    "vkCmdNextSubpass2" => nothing,
+    "vkCmdEndRenderPass2" => nothing,
 }
 
 /// A function by its name, or by the name it had before it was made part of Vulkan itself.
@@ -1451,7 +1612,10 @@ unsafe fn function(name: *const c_char) -> *const c_void {
     if !f.is_null() {
         return f;
     }
-    let f = name.strip_suffix("KHR").map_or(ptr::null(), find);
+    let f = name
+        .strip_suffix("KHR")
+        .or(name.strip_suffix("EXT"))
+        .map_or(ptr::null(), find);
     if f.is_null() && std::env::var_os("ARMLESS_VK_LOG").is_some() {
         eprintln!("armless-vulkan: asked for {name}, which this driver does not have");
     }

@@ -3,14 +3,14 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use armless_gpu::wire::{usage, Enc, Op};
 use ash::vk;
 
 use crate::link::{bad, Info, Link, PUSH_BYTES};
-use crate::shader::PUSH;
+use crate::shader::{Binding, From};
 
 /// What binding offsets are a multiple of, and the size of a block of push constants.
 pub const ALIGN: u64 = 256;
@@ -63,9 +63,9 @@ pub struct Device {
 
 struct State {
     link: Link,
-    /// Every buffer there is, for what the program writes into mapped ones
-    buffers: Vec<u64>,
-    /// Mapped buffers the GPU may have written since the program last waited: from, bytes
+    /// Memory the program sees, for what it writes there
+    mapped: Vec<u64>,
+    /// What of it the GPU may have written since the program last waited: from, bytes
     written: Vec<(u64, u64, u64)>,
     /// Whether anything was submitted since then
     busy: bool,
@@ -73,41 +73,60 @@ struct State {
     spare: Vec<(u32, u64)>,
 }
 
+/// An allocation: one buffer of WebGPU's, whatever Vulkan buffers are placed in it.
 pub struct Memory {
+    pub id: u32,
+    pub size: u64,
     /// The guest's own memory for the host-visible type; none for the GPU's
-    pub host: Option<(*mut u8, Layout)>,
+    pub host: Option<Host>,
+}
+
+pub struct Host {
+    pub at: *mut u8,
+    pub layout: Layout,
+    /// What of it the GPU has
+    seen: Mutex<Vec<u8>>,
+    /// Where buffers are placed, as from and to: the rest is not the GPU's to see
+    used: Mutex<Vec<(u64, u64)>>,
 }
 
 pub struct Buffer {
-    pub id: u32,
     pub size: u64,
-    mapped: Mutex<Option<Mapped>>,
+    /// The memory it is placed in, and where
+    pub place: OnceLock<(u64, u64)>,
 }
 
-/// A buffer's place in mapped memory, and what of it the GPU has.
-struct Mapped {
-    host: *mut u8,
-    seen: Vec<u8>,
+/// A piece of memory: the allocation, from, bytes.
+#[derive(Clone, Copy)]
+struct Piece<'a> {
+    memory: &'a Memory,
+    at: u64,
+    bytes: u64,
 }
+
+pub struct Event(pub AtomicBool);
 
 pub struct SetLayout {
-    /// The bindings whose offsets come with vkCmdBindDescriptorSets, in order
-    pub dynamic: Vec<u32>,
+    /// By binding: how many descriptors, and whether their offsets come with the set
+    pub bindings: BTreeMap<u32, (u32, bool)>,
 }
 
+/// A descriptor: its binding, and its place in an array of them.
+pub type Slot = (u32, u32);
+
 pub struct Set {
-    /// By binding: the buffer, from, bytes
-    pub bound: Mutex<BTreeMap<u32, (u64, u64, u64)>>,
-    pub dynamic: Vec<u32>,
+    /// The buffer in each, from, bytes
+    pub bound: Mutex<BTreeMap<Slot, (u64, u64, u64)>>,
+    pub bindings: BTreeMap<u32, (u32, bool)>,
 }
 
 pub struct Pipeline {
     pub id: u32,
-    /// The bindings of each group its shader uses
-    pub groups: Vec<Vec<u32>>,
-    pub writes: Vec<(u32, u32)>,
-    pub push: bool,
+    pub bindings: Vec<Binding>,
 }
+
+/// What a dispatch binds: a buffer's id, from, bytes.
+type Bound = (u32, u64, u64);
 
 #[repr(C)]
 pub struct CommandBuffer {
@@ -119,13 +138,20 @@ pub struct CommandBuffer {
     pub push: Vec<u8>,
 }
 
+/// How many workgroups: as many as recorded, or as a buffer says when the commands run.
+#[derive(Clone, Copy)]
+pub enum Groups {
+    Given([u32; 3]),
+    In { buffer: u64, at: u64 },
+}
+
 #[derive(Clone)]
 pub enum Command {
     Dispatch {
         pipeline: u64,
         sets: BTreeMap<u32, (u64, Vec<u32>)>,
         push: Vec<u8>,
-        groups: [u32; 3],
+        groups: Groups,
     },
     Copy {
         from: u64,
@@ -137,6 +163,10 @@ pub enum Command {
         at: u64,
         bytes: u64,
         word: u32,
+    },
+    Event {
+        event: u64,
+        set: bool,
     },
     Update {
         buffer: u64,
@@ -188,68 +218,122 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     xs == ys && !x.chunks(8).zip(y.chunks(8)).any(differ)
 }
 
+impl Set {
+    /// The descriptors whose offsets come as the set is bound, in the order they come in.
+    pub fn dynamic(&self) -> impl Iterator<Item = Slot> + '_ {
+        let bindings = self.bindings.iter().filter(|(_, (_, dynamic))| *dynamic);
+        bindings.flat_map(|(b, (n, _))| (0..*n).map(|k| (*b, k)))
+    }
+
+    /// The descriptor `k` after (or at) one: those past a binding's last are the next one's.
+    pub fn after(&self, (binding, element): Slot, k: u32) -> Slot {
+        let mut left = element + k;
+        for (b, (n, _)) in self.bindings.range(binding..) {
+            if left < *n {
+                return (*b, left);
+            }
+            left -= n;
+        }
+        (binding, element + k)
+    }
+}
+
+impl Host {
+    pub fn new(at: *mut u8, layout: Layout) -> Host {
+        Host {
+            at,
+            layout,
+            seen: Mutex::new(vec![0; layout.size()]),
+            used: Mutex::default(),
+        }
+    }
+}
+
 impl Buffer {
-    pub fn new(id: u32, size: u64) -> Buffer {
-        Buffer {
-            id,
-            size,
-            mapped: Mutex::new(None),
+    /// Places it in memory.
+    ///
+    /// # Safety
+    /// `memory` is one there is.
+    pub unsafe fn bind(&self, memory: u64, at: u64) {
+        if self.place.set((memory, at)).is_ok() {
+            if let Some(h) = &object::<Memory>(memory).host {
+                h.used.lock().unwrap().push((at, at + self.size));
+            }
         }
     }
 
-    /// Places it in mapped memory.
-    pub fn map(&self, host: *mut u8) {
-        *self.mapped.lock().unwrap() = Some(Mapped {
-            host,
-            seen: vec![0; self.size as usize],
-        });
+    /// Takes it out of its memory.
+    ///
+    /// # Safety
+    /// `memories` are those there are: a program may free a buffer's memory before the buffer.
+    unsafe fn unbind(&self, memories: &[u64]) {
+        let Some((memory, at)) = self.place.get() else {
+            return;
+        };
+        if memories.contains(memory) {
+            if let Some(h) = &object::<Memory>(*memory).host {
+                let mut used = h.used.lock().unwrap();
+                if let Some(i) = used.iter().position(|u| *u == (*at, at + self.size)) {
+                    used.swap_remove(i);
+                }
+            }
+        }
+    }
+
+    /// `bytes` of it from `at` on, or all there are.
+    unsafe fn piece(&self, at: u64, bytes: u64) -> io::Result<Piece<'_>> {
+        let (memory, start) = self
+            .place
+            .get()
+            .ok_or_else(|| bad("a buffer with no memory"))?;
+        let bytes = if bytes == vk::WHOLE_SIZE { self.size.saturating_sub(at) } else { bytes };
+        Ok(Piece {
+            memory: object(*memory),
+            at: start + at,
+            bytes,
+        })
     }
 }
 
 impl State {
-    /// Sends what the program wrote into mapped memory since the GPU last had it.
+    /// Sends what the program wrote into memory it sees since the GPU last had it.
     unsafe fn upload(&mut self) -> io::Result<()> {
-        for b in &self.buffers {
-            let b: &Buffer = object(*b);
-            let mut m = b.mapped.lock().unwrap();
-            let Some(Mapped { host, seen }) = m.as_mut() else {
-                continue;
-            };
-            let now = std::slice::from_raw_parts(*host, seen.len());
-            let mut at = 0;
-            while at < now.len() {
-                let mut end = at;
-                while end < now.len() {
-                    let next = (end + PAGE).min(now.len());
-                    if same(&now[end..next], &seen[end..next]) {
-                        break;
+        for m in &self.mapped {
+            let m: &Memory = object(*m);
+            let Some(h) = &m.host else { continue };
+            let mut seen = h.seen.lock().unwrap();
+            let now = std::slice::from_raw_parts(h.at, seen.len());
+            for (from, to) in h.used.lock().unwrap().iter() {
+                // Whole pages: an allocation is of those
+                let mut at = *from as usize / PAGE * PAGE;
+                let to = (*to as usize).next_multiple_of(PAGE).min(now.len());
+                while at < to {
+                    let mut end = at;
+                    while end < to && !same(&now[end..end + PAGE], &seen[end..end + PAGE]) {
+                        end += PAGE;
                     }
-                    end = next;
-                }
-                if end > at {
-                    seen[at..end].copy_from_slice(&now[at..end]);
-                    if (end - at) % 4 == 0 {
-                        self.link.write(b.id, at as u64, &seen[at..end])?;
-                    } else {
-                        let mut last = seen[at..end].to_vec();
-                        last.resize(last.len().next_multiple_of(4), 0);
-                        self.link.write(b.id, at as u64, &last)?;
+                    if end > at {
+                        seen[at..end].copy_from_slice(&now[at..end]);
+                        self.link.write(m.id, at as u64, &seen[at..end])?;
                     }
+                    at = end + PAGE;
                 }
-                at = end + PAGE;
             }
         }
         Ok(())
     }
 
-    /// Notes that the GPU writes `bytes` of a buffer.
-    unsafe fn wrote(&mut self, buffer: u64, at: u64, bytes: u64) {
-        if object::<Buffer>(buffer).mapped.lock().unwrap().is_some() {
-            self.written.push((buffer, at, bytes));
+    /// Notes that the GPU writes a piece of memory.
+    fn wrote(&mut self, p: &Piece) {
+        if p.memory.host.is_some() && p.bytes > 0 {
+            let (from, to) = (p.at & !3, (p.at + p.bytes).next_multiple_of(4));
+            self.written
+                .push((p.memory as *const Memory as u64, from, to - from));
         }
     }
 
-    /// Waits for everything submitted, and brings what the GPU wrote back into mapped memory.
+    /// Waits for everything submitted, and brings what the GPU wrote back into memory the program
+    /// sees.
     unsafe fn sync(&mut self) -> io::Result<()> {
         if !self.busy {
             return Ok(());
@@ -260,25 +344,12 @@ impl State {
         if written.is_empty() {
             self.link.finish()?;
         }
-        for (b, at, bytes) in written {
-            let b: &Buffer = object(b);
-            let mut m = b.mapped.lock().unwrap();
-            let Some(Mapped { host, seen }) = m.as_mut() else {
-                continue;
-            };
-            let from = (at & !3) as usize;
-            let to = ((at + bytes) as usize).next_multiple_of(4);
-            if to <= seen.len() {
-                self.link.read(b.id, from as u64, &mut seen[from..to])?;
-            } else {
-                // The buffer's end is not a word's
-                let mut v = vec![0; to - from];
-                self.link.read(b.id, from as u64, &mut v)?;
-                let n = seen.len() - from;
-                seen[from..].copy_from_slice(&v[..n]);
-            }
-            let to = to.min(seen.len());
-            std::ptr::copy_nonoverlapping(seen[from..to].as_ptr(), host.add(from), to - from);
+        for (m, at, bytes) in written {
+            let m: &Memory = object(m);
+            let Some(h) = &m.host else { continue };
+            let now = &mut h.seen.lock().unwrap()[at as usize..][..bytes as usize];
+            self.link.read(m.id, at, now)?;
+            std::ptr::copy_nonoverlapping(now.as_ptr(), h.at.add(at as usize), now.len());
         }
         self.busy = false;
         Ok(())
@@ -291,21 +362,22 @@ impl State {
                 sets,
                 push,
                 groups,
-            } => self.dispatch(object(*pipeline), sets, push, *groups),
+            } => {
+                let groups = match *groups {
+                    Groups::Given(n) => n,
+                    Groups::In { buffer, at } => {
+                        let v = self.read(&object::<Buffer>(buffer).piece(at, 12)?)?;
+                        let word = |k: usize| u32::from_le_bytes(v[k..k + 4].try_into().unwrap());
+                        [word(0), word(4), word(8)]
+                    },
+                };
+                self.dispatch(object(*pipeline), sets, push, groups)
+            },
             Command::Copy { from, to, region } => {
-                let (a, b): (&Buffer, &Buffer) = (object(*from), object(*to));
-                let n = region.size.next_multiple_of(4);
-                if a.id == b.id {
-                    // WebGPU copies between two buffers only
-                    let t = self.link.create(n, usage::COPY_SRC | usage::COPY_DST)?;
-                    self.link.copy((a.id, region.src_offset), (t, 0), n)?;
-                    self.link.copy((t, 0), (b.id, region.dst_offset), n)?;
-                    self.link.destroy(t)?;
-                } else {
-                    self.link
-                        .copy((a.id, region.src_offset), (b.id, region.dst_offset), n)?;
-                }
-                self.wrote(*to, region.dst_offset, region.size);
+                let from = object::<Buffer>(*from).piece(region.src_offset, region.size)?;
+                let to = object::<Buffer>(*to).piece(region.dst_offset, region.size)?;
+                self.copy(&from, &to)?;
+                self.wrote(&to);
                 Ok(())
             },
             Command::Fill {
@@ -314,24 +386,73 @@ impl State {
                 bytes,
                 word,
             } => {
-                let b: &Buffer = object(*buffer);
-                let bytes = if *bytes == vk::WHOLE_SIZE { b.size - at } else { *bytes } & !3;
-                let piece = word.to_le_bytes().repeat(bytes.min(1 << 20) as usize / 4);
+                let mut to = object::<Buffer>(*buffer).piece(*at, *bytes)?;
+                to.bytes &= !3;
+                let piece = word
+                    .to_le_bytes()
+                    .repeat(to.bytes.min(1 << 20) as usize / 4);
                 let mut done = 0;
-                while done < bytes {
-                    let n = (bytes - done).min(piece.len() as u64);
-                    self.link.write(b.id, at + done, &piece[..n as usize])?;
+                while done < to.bytes {
+                    let n = (to.bytes - done).min(piece.len() as u64);
+                    self.link
+                        .write(to.memory.id, to.at + done, &piece[..n as usize])?;
                     done += n;
                 }
-                self.wrote(*buffer, *at, bytes);
+                self.wrote(&to);
                 Ok(())
             },
             Command::Update { buffer, at, data } => {
-                self.link.write(object::<Buffer>(*buffer).id, *at, data)?;
-                self.wrote(*buffer, *at, data.len() as u64);
+                let to = object::<Buffer>(*buffer).piece(*at, data.len() as u64)?;
+                self.link.write(to.memory.id, to.at, data)?;
+                self.wrote(&to);
+                Ok(())
+            },
+            Command::Event { event, set } => {
+                object::<Event>(*event).0.store(*set, Ordering::Release);
                 Ok(())
             },
         }
+    }
+
+    /// Copies as many bytes. WebGPU copies whole words between two buffers; bytes besides those go
+    /// by way of the guest, which waits for them.
+    fn copy(&mut self, a: &Piece, b: &Piece) -> io::Result<()> {
+        let words = if (a.at | b.at).is_multiple_of(4) { a.bytes & !3 } else { 0 };
+        if words > 0 && a.memory.id == b.memory.id {
+            let t = self.link.create(words, usage::COPY_SRC | usage::COPY_DST)?;
+            self.link.copy((a.memory.id, a.at), (t, 0), words)?;
+            self.link.copy((t, 0), (b.memory.id, b.at), words)?;
+            self.link.destroy(t)?;
+        } else if words > 0 {
+            self.link
+                .copy((a.memory.id, a.at), (b.memory.id, b.at), words)?;
+        }
+        if words == a.bytes {
+            return Ok(());
+        }
+        let rest = |p: &Piece| (p.at + words, p.bytes - words);
+        let ((from, bytes), (to, _)) = (rest(a), rest(b));
+        let v = self.read(&Piece {
+            at: from,
+            bytes,
+            ..*a
+        })?;
+        let (start, end) = (to & !3, (to + bytes).next_multiple_of(4));
+        let mut around = self.read(&Piece {
+            at: start,
+            bytes: end - start,
+            ..*b
+        })?;
+        around[(to - start) as usize..][..v.len()].copy_from_slice(&v);
+        self.link.write(b.memory.id, start, &around)
+    }
+
+    /// The bytes of a piece as the commands before this leave it.
+    fn read(&mut self, p: &Piece) -> io::Result<Vec<u8>> {
+        let start = p.at & !3;
+        let mut v = vec![0; ((p.at + p.bytes).next_multiple_of(4) - start) as usize];
+        self.link.read(p.memory.id, start, &mut v)?;
+        Ok(v[(p.at - start) as usize..][..p.bytes as usize].to_vec())
     }
 
     unsafe fn dispatch(
@@ -341,108 +462,104 @@ impl State {
         push: &[u8],
         groups: [u32; 3],
     ) -> io::Result<()> {
-        // Every buffer it binds, by (group, binding): its id, from, bytes
-        let mut bound = BTreeMap::new();
-        for (g, bindings) in p.groups.iter().enumerate() {
-            let g = g as u32;
-            if bindings.is_empty() || (g == PUSH && p.push) {
+        let mut bound = vec![];
+        for b in &p.bindings {
+            let From::Descriptor {
+                set,
+                binding,
+                element,
+            } = b.from
+            else {
+                bound.push(self.constants(push)?);
                 continue;
-            }
+            };
             let (set, offsets) = sets
-                .get(&g)
+                .get(&set)
                 .ok_or_else(|| bad("a descriptor set is not bound"))?;
             let set: &Set = object(*set);
-            let written = set.bound.lock().unwrap();
-            for b in bindings {
-                let (buffer, mut at, bytes) = *written
-                    .get(b)
-                    .ok_or_else(|| bad("a descriptor was not written"))?;
-                if let Some(i) = set.dynamic.iter().position(|x| x == b) {
-                    at += offsets.get(i).copied().unwrap_or(0) as u64;
-                }
-                let f: &Buffer = object(buffer);
-                let bytes = if bytes == vk::WHOLE_SIZE { f.size - at } else { bytes };
-                if p.writes.contains(&(g, *b)) {
-                    self.wrote(buffer, at, bytes);
-                }
-                bound.insert((g, *b), (f.id, at, bytes.next_multiple_of(4)));
+            let slot = (binding, element);
+            let (buffer, mut at, bytes) = *set
+                .bound
+                .lock()
+                .unwrap()
+                .get(&slot)
+                .ok_or_else(|| bad("a descriptor was not written"))?;
+            if let Some(i) = set.dynamic().position(|s| s == slot) {
+                at += offsets.get(i).copied().unwrap_or(0) as u64;
             }
+            let to = object::<Buffer>(buffer).piece(at, bytes)?;
+            if b.writes {
+                self.wrote(&to);
+            }
+            // A uniform buffer has a size; the end of one that grows is where it is bound to
+            let bytes =
+                if b.writable { to.bytes.next_multiple_of(4).max(b.least) } else { b.least };
+            bound.push((to.memory.id, to.at, bytes.min(to.memory.size - to.at)));
         }
-        self.part(p, &mut bound)?;
+        self.part(&p.bindings, &mut bound)?;
 
-        let mut made = vec![];
-        for (g, bindings) in p.groups.iter().enumerate() {
-            if bindings.is_empty() {
-                continue;
-            }
-            let g = g as u32;
+        let mut group = None;
+        if !bound.is_empty() {
             let id = self.link.id();
-            let mut e = Enc::op(Op::CreateBindGroup)
-                .u32(id)
-                .u32(p.id)
-                .u32(g)
-                .u32(bindings.len() as u32);
-            if g == PUSH && p.push {
-                if self.link.push_at + ALIGN > PUSH_BYTES {
-                    self.link.push_at = 0;
-                }
-                let (at, buffer) = (self.link.push_at, self.link.push);
-                self.link.push_at += ALIGN;
-                let mut block = push.to_vec();
-                block.resize(ALIGN as usize, 0);
-                self.link.write(buffer, at, &block)?;
-                e = e.u32(0).u32(buffer).u64(at).u64(ALIGN);
-            } else {
-                for b in bindings {
-                    let (buffer, at, bytes) = bound[&(g, *b)];
-                    e = e.u32(*b).u32(buffer).u64(at).u64(bytes);
-                }
+            let e = Enc::op(Op::CreateBindGroup).u32(id).u32(p.id).u32(0);
+            let mut e = e.u32(bound.len() as u32);
+            for (k, (buffer, at, bytes)) in bound.iter().enumerate() {
+                e = e.u32(k as u32).u32(*buffer).u64(*at).u64(*bytes);
             }
             self.link.send(e)?;
-            made.push((g, id));
+            group = Some(id);
         }
-        let mut e = Enc::op(Op::Dispatch).u32(p.id).u32(made.len() as u32);
-        for (g, id) in &made {
-            e = e.u32(*g).u32(*id);
+        let mut e = Enc::op(Op::Dispatch).u32(p.id).u32(group.is_some() as u32);
+        if let Some(id) = group {
+            e = e.u32(0).u32(id);
         }
         self.link
             .send(e.u32(groups[0]).u32(groups[1]).u32(groups[2]))?;
-        for (_, id) in made {
-            self.link.destroy(id)?;
-        }
-        Ok(())
+        group.map_or(Ok(()), |id| self.link.destroy(id))
     }
 
-    /// WebGPU binds no memory twice in a dispatch where one side may write. What the shader only
-    /// reads of such memory it is given a copy of.
-    fn part(
-        &mut self,
-        p: &Pipeline,
-        bound: &mut BTreeMap<(u32, u32), (u32, u64, u64)>,
-    ) -> io::Result<()> {
-        let mut keys: Vec<_> = bound.keys().copied().collect();
-        keys.sort_by_key(|k| !p.writes.contains(k));
-        let mut kept: Vec<(u32, u64, u64)> = vec![];
+    /// Writes a dispatch's push constants into a block of their own.
+    fn constants(&mut self, push: &[u8]) -> io::Result<Bound> {
+        if self.link.push_at + ALIGN > PUSH_BYTES {
+            self.link.push_at = 0;
+        }
+        let (at, buffer) = (self.link.push_at, self.link.push);
+        self.link.push_at += ALIGN;
+        let mut block = push.to_vec();
+        block.resize(ALIGN as usize, 0);
+        self.link.write(buffer, at, &block)?;
+        Ok((buffer, at, ALIGN))
+    }
+
+    /// WebGPU binds no memory twice in a dispatch where one side may write, nor a buffer both as
+    /// one a shader may write and as one it may not. What the shader only reads of such memory it
+    /// is given a copy of.
+    fn part(&mut self, bindings: &[Binding], bound: &mut [Bound]) -> io::Result<()> {
+        let mut order: Vec<usize> = (0..bound.len()).collect();
+        order.sort_by_key(|k| (!bindings[*k].writes, !bindings[*k].writable));
+        let mut kept: Vec<usize> = vec![];
         let mut copies = 0;
-        for k in keys {
-            let (id, at, bytes) = bound[&k];
-            if !kept
-                .iter()
-                .any(|x| x.0 == id && x.1 < at + bytes && at < x.1 + x.2)
-            {
-                kept.push((id, at, bytes));
+        for k in order {
+            let (id, at, bytes) = bound[k];
+            let clash = |x: &usize| {
+                let (i, from, n) = bound[*x];
+                let overlap = from < at + bytes && at < from + n;
+                i == id
+                    && (overlap && bindings[*x].writable
+                        || bindings[*x].writable != bindings[k].writable)
+            };
+            if !kept.iter().any(clash) {
+                kept.push(k);
                 continue;
             }
-            if p.writes.contains(&k) {
+            if bindings[k].writes {
                 return Err(bad(
                     "a shader that writes the same memory through two bindings is not supported",
                 ));
             }
             if self.spare.get(copies).is_none_or(|s| s.1 < bytes) {
-                let made = (
-                    self.link.create(bytes, usage::STORAGE | usage::COPY_DST)?,
-                    bytes,
-                );
+                let kind = usage::STORAGE | usage::UNIFORM | usage::COPY_DST;
+                let made = (self.link.create(bytes, kind)?, bytes);
                 if copies < self.spare.len() {
                     let old = std::mem::replace(&mut self.spare[copies], made);
                     self.link.destroy(old.0)?;
@@ -453,7 +570,7 @@ impl State {
             let copy = self.spare[copies].0;
             copies += 1;
             self.link.copy((id, at), (copy, 0), bytes)?;
-            bound.insert(k, (copy, 0, bytes));
+            bound[k] = (copy, 0, bytes);
         }
         Ok(())
     }
@@ -469,7 +586,7 @@ impl Device {
             }),
             state: Mutex::new(State {
                 link,
-                buffers: vec![],
+                mapped: vec![],
                 written: vec![],
                 busy: false,
                 spare: vec![],
@@ -488,19 +605,28 @@ impl Device {
         f(&mut self.state().link)
     }
 
-    pub fn add(&self, buffer: u64) {
-        self.state().buffers.push(buffer);
+    /// Notes memory the program sees.
+    pub fn add(&self, memory: u64) {
+        self.state().mapped.push(memory);
     }
 
-    /// Forgets a buffer, once what uses it has run and been read back.
+    /// Forgets memory, once what uses it has run.
+    ///
+    /// # Safety
+    /// `memory` is one of this device's.
+    pub unsafe fn remove(&self, memory: u64) -> io::Result<()> {
+        let mut s = self.state();
+        let r = s.sync();
+        s.mapped.retain(|m| *m != memory);
+        r.and_then(|()| s.link.destroy(object::<Memory>(memory).id))
+    }
+
+    /// Takes a buffer out of its memory.
     ///
     /// # Safety
     /// `buffer` is one of this device's.
-    pub unsafe fn remove(&self, buffer: u64) -> io::Result<()> {
-        let mut s = self.state();
-        let r = s.sync();
-        s.buffers.retain(|b| *b != buffer);
-        r.and_then(|()| s.link.destroy(object::<Buffer>(buffer).id))
+    pub unsafe fn unbind(&self, buffer: u64) {
+        object::<Buffer>(buffer).unbind(&self.state().mapped);
     }
 
     /// # Safety
