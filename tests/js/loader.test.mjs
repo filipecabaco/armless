@@ -275,9 +275,19 @@ test("compiled code is linked by tail calls where they work, else by a loop", ()
   for (const agent of [chrome, safari("18.2"), safari("26.4"), safari("27.3"), safari("27.10")]) assert.equal(links(agent), TAIL_CALLS, agent);
   // WebKit bug 325447
   for (const version of ["27.0", "27.1", "27.2", "27.2.1"]) assert.equal(links(safari(version)), LOOP, version);
-  // (another browser on iOS has the system's WebKit)
-  const chrome_ios = "Mozilla/5.0 (iPhone; CPU iPhone OS 27_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/143.0 Mobile/15E148 Safari/604.1";
-  assert.equal(links(chrome_ios), LOOP);
+  const iphone = (rest, os = "18_7") => `Mozilla/5.0 (iPhone; CPU iPhone OS ${os} like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) ${rest}`;
+  assert.equal(links(iphone("Version/27.2 Mobile/15E148 Safari/604.1")), LOOP);
+  assert.equal(links(iphone("Version/27.3 Mobile/15E148 Safari/604.1")), TAIL_CALLS);
+  // (another browser on iOS has the system's WebKit, and doesn't say which)
+  for (const agent of [
+    iphone("CriOS/143.0 Mobile/15E148 Safari/604.1"),
+    iphone("CriOS/143.0 Mobile/15E148 Safari/604.1", "27_1"),
+    iphone("FxiOS/146.0 Mobile/15E148 Safari/605.1.15"),
+    iphone("Version/18.0 EdgiOS/143.0 Mobile/15E148 Safari/604.1"),
+    iphone("Mobile/15E148"),
+  ]) assert.equal(links(agent), LOOP, agent);
+  const android = "Mozilla/5.0 (Linux; Android 16; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/143.0.0.0 Mobile Safari/537.36";
+  assert.equal(links(android), TAIL_CALLS);
   assert.equal(links(safari("27.1"), true), TAIL_CALLS, "asked for");
   assert.equal(links(chrome, false), NO_LINKS, "asked not to");
   assert.equal(links(chrome, "loop"), LOOP, "asked for");

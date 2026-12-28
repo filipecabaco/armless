@@ -352,7 +352,8 @@
   /**
    * How they do for the `jit_link` option: by tail calls where they work, else each returns which one is next
    * to a loop that calls it. WebKit of Safari 27.0 to 27.2 could crash on a tail call into another instance
-   * (https://bugs.webkit.org/show_bug.cgi?id=325447), so not there.
+   * (https://bugs.webkit.org/show_bug.cgi?id=325447), so not there. Only Safari says which WebKit it is: an iPhone's
+   * other browsers and apps have the system's, and say "iOS 18_7" on any later one, so not in those either.
    */
   function jit_links(option) {
     if (option === false) return NO_LINKS;
@@ -363,7 +364,10 @@
     if (!tail_calls) return LOOP;
     if (option === true) return TAIL_CALLS;
     const agent = globalThis.navigator?.userAgent ?? "";
-    return /\bVersion\/27\.[0-2]\b.*\bSafari\//.test(agent) || /\b(iPhone|CPU) OS 27_[0-2]\b/.test(agent) ? LOOP : TAIL_CALLS;
+    // (Chrome and those made of it say AppleWebKit/537.36)
+    if (!/\bAppleWebKit\/(?!537\.36\b)/.test(agent)) return TAIL_CALLS;
+    const safari = /\bVersion\/(\d+\.\d+)\S* (Mobile\/\S+ )?Safari\/\S+$/.exec(agent);
+    return !safari || /^27\.[0-2]$/.test(safari[1]) ? LOOP : TAIL_CALLS;
   }
 
   /** Whether compiled functions are put in the table again now and then (the `jit_refresh` option, `jit_table`) */
