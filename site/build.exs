@@ -90,7 +90,7 @@ defmodule Site.Build do
     pages =
       for {slug, title, group, source, desc} <- @pages do
         {md, file} = source(root, readme, source)
-        {html, toc} = md |> render() |> add_ids()
+        {html, toc} = md |> render() |> diagrams(Path.join(root, Path.dirname(file))) |> add_ids()
         %{slug: slug, title: title, group: group, desc: desc, html: html, toc: toc, dir: dot(Path.dirname(file)), edit: file}
       end
 
@@ -102,6 +102,7 @@ defmodule Site.Build do
       build: build_id(Path.join(__DIR__, "static")),
       demo?: File.exists?(Path.join([__DIR__, "static", "demo", "config.json"])),
       embed: embed(readme),
+      landing: landing(pages, root),
       pages: pages,
       examples: Enum.map(@examples, &example(Path.join([__DIR__, "examples", &1 <> ".md"])))
     }
@@ -181,6 +182,13 @@ defmodule Site.Build do
     String.trim_trailing(inner)
   end
 
+  # The landing page's pictures: the chart docs/speed.md marks `chart landing`, and the machine
+  defp landing(pages, root) do
+    speed = Enum.find(pages, &(&1.slug == "speed")).html
+    [chart] = Regex.run(~r/<figure class="bars" id="chart-landing">.*?<\/figure>/s, speed)
+    %{chart: chart, diagram: diagram(Path.join(root, "docs/img/machine.svg"), "The guest runs on armless, and armless sends events to the host, a web page or a native program, which answers them.")}
+  end
+
   defp version(cargo) do
     case Regex.run(~r/^version\s*=\s*"([^"]+)"/m, File.read!(cargo)) do
       [_, v] -> v
@@ -235,6 +243,8 @@ defmodule Site.Build do
     md
     # ```rust,no_run and rust,ignore are for the doc tests (user/src/lib.rs)
     |> String.replace(~r/^```rust,\S+$/m, "```rust")
+    # markdown drops comments, so a chart's becomes a paragraph until the table after it is drawn
+    |> String.replace(~r/^<!-- chart(.*?) -->$/m, "CHART\\1")
     |> MDEx.to_html!(
       extension: [table: true, strikethrough: true],
       syntax_highlight: [formatter: {:html_linked, []}]
@@ -250,6 +260,77 @@ defmodule Site.Build do
     |> then(&Regex.replace(~r/<tr>\s*<td><code(?: class="nw")?>([a-z][a-z0-9_]*)<\/code>/, &1, fn whole, name ->
       String.replace(whole, "<tr>", ~s(<tr id="#{name}">), global: false)
     end))
+    |> charts()
+  end
+
+  # ---- charts and diagrams -------------------------------------------------
+
+  # `<!-- chart: unit; caption -->` before a table draws it as bars, with the table folded under
+  # them (GitHub shows the table alone). Each row is a group with a scale of its own, one bar for
+  # each column of numbers; a table with one such column is one group, a bar for each row. The
+  # unit is for cells that have none. `chart landing:` names the one the landing page shows.
+  @doc false
+  def charts(html) do
+    Regex.replace(~r/<p>CHART ?(\w*): ?([^;<]*); ([^<]*)<\/p>\s*(<div class="table-wrap".*?<\/table><\/div>)/s, html, fn _, name, unit, caption, table ->
+      id = if name == "", do: "", else: ~s( id="chart-#{name}")
+
+      """
+      <figure class="bars"#{id}>
+      #{Enum.map_join(groups(table), "\n", &group(&1, unit, name))}
+      <figcaption>#{caption}#{if length(groups(table)) > 1, do: " Each group has its own scale."}</figcaption>
+      <details><summary>As a table</summary>#{table}</details>
+      </figure>\
+      """
+    end)
+  end
+
+  defp groups(table) do
+    [[_ | heads] = head | rows] =
+      for [_, row] <- Regex.scan(~r/<tr[^>]*>(.*?)<\/tr>/s, table) do
+        for [_, cell] <- Regex.scan(~r/<t[hd][^>]*>(.*?)<\/t[hd]>/s, row), do: cell |> String.replace(~r/<[^>]+>/, "") |> String.trim()
+      end
+
+    columns = for {h, i} <- Enum.with_index(heads, 1), h != "", Enum.all?(rows, &number(Enum.at(&1, i))), do: {h, i}
+
+    case columns do
+      [{h, i}] -> [{Enum.join(Enum.reject([hd(head), h], &(&1 == "")), ", "), for(r <- rows, do: {hd(r), Enum.at(r, i)})}]
+      [_ | _] -> for r <- rows, do: {hd(r), for({h, i} <- columns, do: {h, Enum.at(r, i)})}
+      [] -> raise "a chart of a table with no numbers: #{Enum.join(head, " | ")}"
+    end
+  end
+
+  # The brightest bar is the first, but the newest release on the landing page
+  defp group({title, bars}, unit, name) do
+    tone = if name == "landing", do: &(length(bars) - 1 - &1), else: &rem(&1, 3)
+    most = bars |> Enum.map(fn {_, v} -> number(v) end) |> Enum.max()
+
+    items =
+      for {{name, value}, i} <- Enum.with_index(bars) do
+        label = if unit != "" and value =~ ~r/^[\d.,]+$/, do: "#{value} #{unit}", else: value
+        width = Float.round(100 * number(value) / most, 2)
+        ~s(<li><span class="bar-name">#{name}</span><span class="bar-track"><span class="bars-fill tone-#{tone.(i)}" style="width:#{width}%"></span></span><span class="bar-value">#{label}</span></li>)
+      end
+
+    ~s(<div class="bars-group"><p>#{title}</p><ul>#{items}</ul></div>)
+  end
+
+  # The number a cell starts with, if a unit at most follows it: "1,480 ms", not "20% less"
+  defp number(cell) do
+    case Regex.run(~r/\A([\d,]+(?:\.\d+)?)(?: ?[a-zA-Zµ\/]+)?\z/u, cell || "") do
+      [_, n] -> n |> String.replace(",", "") |> Float.parse() |> elem(0)
+      nil -> nil
+    end
+  end
+
+  # A picture that is an SVG file goes into the page itself, so it has the page's typeface
+  @doc false
+  def diagrams(html, dir) do
+    Regex.replace(~r/<p><img src="([^"]+\.svg)" alt="([^"]*)" ?\/?><\/p>/, html, fn _, src, alt -> diagram(Path.join(dir, src), unescape(alt)) end)
+  end
+
+  defp diagram(path, alt) do
+    svg = path |> File.read!() |> String.replace(~r/\s*<title>.*?<\/title>/, "") |> String.replace("<svg ", ~s(<svg role="img" aria-label="#{h(alt)}" ), global: false)
+    ~s(<figure class="diagram" tabindex="0" role="group" aria-label="Diagram, scrolls sideways">#{svg}</figure>)
   end
 
   @doc false

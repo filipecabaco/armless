@@ -25,6 +25,7 @@ content = %{
   build: "0123456789ab",
   demo?: true,
   embed: "&lt;script&gt;",
+  landing: %{chart: "<figure>chart</figure>", diagram: "<figure>diagram</figure>"},
   pages: [page.("index", "Overview"), page.("design", "Design notes")],
   examples: [example.("one", "First example"), example.("two", "Second example")]
 }

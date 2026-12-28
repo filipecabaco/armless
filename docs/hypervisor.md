@@ -42,6 +42,8 @@ The process needs read and write access to `/dev/kvm`. Containers usually don't 
 
 A shell loop of 300,000 steps and `md5sum` of 64 MiB, in an Alpine guest:
 
+<!-- chart: ; Less is better. -->
+
 | | the JIT | on the hardware | |
 |---|---|---|---|
 | macOS (M5 Pro), loop | 7.42 s | 0.22 s | 34× |

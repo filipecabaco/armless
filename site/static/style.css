@@ -74,6 +74,8 @@ a.btn:not(.btn-primary) { border-color: var(--line); color: var(--muted); }
 .bar nav a:hover, .foot nav a:hover, .bar nav a[aria-current] { color: var(--text); }
 .bar nav a[aria-current] { text-decoration: underline; text-decoration-color: var(--edge); text-underline-offset: 0.35em; }
 
+@media (max-width: 30rem) { .bar nav { gap: 0.85rem; } }
+
 .foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.8rem 2rem; max-width: 80rem; margin: 0 auto; padding: 2rem var(--gutter) 3rem; border-top: 1px solid var(--line); color: var(--faint); font-size: 0.8125rem; }
 .foot a { color: var(--muted); }
 
@@ -149,16 +151,14 @@ svg .peak { fill: none; stroke: var(--faint); stroke-width: 1.25; stroke-dasharr
 .embed p, .band > p { margin: 1.2rem 0 0; font-size: 0.875rem; }
 .band + .band { padding-top: 0; }
 .speed > p:first-of-type { margin: 0 0 1.2rem; max-width: 70ch; color: var(--muted); }
-.speed .score { max-width: 58rem; }
-.speed .score tbody th { width: 50%; }
-.speed .score td { width: 25%; }
 
 /* ===== Examples: one page each, and the list of them ===== */
 .eyebrow { margin: 0 0 1rem; font-size: 0.8125rem; color: var(--faint); }
 .eyebrow a { color: var(--faint); }
-.examples { list-style: none; margin: 0; padding: 0; max-width: 58rem; border-top: 1px solid var(--line); }
-.examples li { border-bottom: 1px solid var(--line); }
-.examples a { display: grid; grid-template-columns: 2.5rem minmax(0, 1fr); gap: 0.2rem 1rem; padding: 1.1rem 0; text-decoration: none; }
+.examples { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr)); gap: 2.5rem 2rem; }
+.examples a { display: grid; grid-template-columns: 2.2rem minmax(0, 1fr); gap: 0.2rem 0.4rem; text-decoration: none; }
+.examples img { grid-column: 1 / -1; display: block; width: 100%; height: auto; margin-bottom: 0.7rem; border: 1px solid var(--line); background: var(--console); transition: border-color 150ms var(--out); }
+.examples a:hover img { border-color: var(--faint); }
 .examples .n { color: var(--faint); font-size: 0.8125rem; padding-top: 0.1rem; font-variant-numeric: tabular-nums; }
 .examples .t { font-weight: 700; }
 .examples .d { grid-column: 2; color: var(--muted); font-size: 0.875rem; }
@@ -221,6 +221,28 @@ pre code { background: none; padding: 0; font-size: inherit; overflow-wrap: norm
 .embed .code { max-width: 58rem; }
 .copy { position: absolute; top: 0.4rem; right: 0.4rem; min-height: 2rem; padding: 0.1rem 0.6rem; font-size: 0.75rem; background: var(--surface); }
 @media (max-width: 46rem) { .copy { min-height: 2.75rem; } }
+
+/* Charts: bars told apart by brightness and by the name beside each (site/build.exs) */
+.bars { margin: 1.4rem 0 1.8rem; max-width: 58rem; font-size: 0.8125rem; }
+.bars-group + .bars-group { margin-top: 1.1rem; }
+.bars-group p { margin: 0 0 0.3rem; color: var(--text); }
+.bars .bars-group ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.bars .bars-group li { display: grid; grid-template-columns: minmax(6rem, 11rem) minmax(0, 1fr) 5.5rem; gap: 0 0.8rem; align-items: center; margin: 0; padding: 0; line-height: 1.5; }
+.bar-name { color: var(--muted); }
+.bar-value { color: var(--text); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.bars-fill { display: block; min-width: 2px; height: 0.8rem; border-radius: 0 3px 3px 0; background: var(--text); }
+.bars-fill.tone-1 { background: oklch(0.68 0.010 70); }
+.bars-fill.tone-2 { background: oklch(0.48 0.010 70); }
+.bars figcaption { margin-top: 0.9rem; color: var(--faint); font-size: 0.75rem; }
+.bars details { margin-top: 0.4rem; }
+.bars summary { width: fit-content; color: var(--faint); font-size: 0.75rem; cursor: pointer; }
+.bars summary:hover { color: var(--text); }
+@media (max-width: 46rem) { .bars summary { padding: 0.7rem 0; } .bars .bars-group li { grid-template-columns: minmax(0, 1fr) 5.5rem; } .bar-name { grid-column: 1 / -1; } .bars .bars-group ul { gap: 0.4rem; } }
+
+/* Diagrams: docs/img/*.svg, put into the page as it is built */
+.diagram { margin: 1.4rem 0 1.8rem; overflow-x: auto; max-width: 58rem; border: 1px solid var(--line); }
+.diagram svg { display: block; width: 100%; min-width: 38rem; height: auto; }
+.diagram text { font-family: var(--mono); }
 
 /* ===== Docs ===== */
 .shell { display: block; max-width: 80rem; margin: 0 auto; padding: 0 var(--gutter); }
@@ -298,7 +320,7 @@ pre code { background: none; padding: 0; font-size: inherit; overflow-wrap: norm
 .lost-body { max-width: 40rem; margin: 3rem auto; padding: 0 var(--gutter); }
 
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; scroll-behavior: auto !important; } }
-@media (forced-colors: active) { pre span { color: CanvasText; } .btn, pre, .table-wrap, .machine { border: 1px solid CanvasText; } }
+@media (forced-colors: active) { pre span { color: CanvasText; } .bars-fill { forced-color-adjust: none; background: CanvasText; } .btn, pre, .table-wrap, .machine { border: 1px solid CanvasText; } }
 @media print {
   .bar, .side, .toc, .pager, .skip, .demo, .foot { display: none; }
   body { background: #fff; color: #000; }

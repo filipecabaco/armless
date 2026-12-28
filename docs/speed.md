@@ -15,6 +15,8 @@ There are three ways to run the same guest:
 
 The same Python script on each, in milliseconds. Less is better:
 
+<!-- chart: ms; Milliseconds, less is better. -->
+
 | Python 3 under Linux | in Chrome | native JIT | on the hardware |
 |---|---|---|---|
 | a loop of 600,000 steps | 420 | 417 | 18 |
@@ -24,6 +26,8 @@ The same Python script on each, in milliseconds. Less is better:
 | 20,000 `os.stat` calls | 484 | 604 | 192 |
 
 And with [no kernel](user-mode.md), where armless answers the system calls:
+
+<!-- chart: ms; Milliseconds, less is better. -->
 
 | Python 3 in user mode | in Chrome | native JIT |
 |---|---|---|
@@ -61,6 +65,8 @@ They mix. A snapshot saved natively resumes in a page, so you can prepare a mach
 ## Next to no emulation at all
 
 Node's own crypto and text functions, in a guest in Chrome and directly on the same computer. MB/s, more is better:
+
+<!-- chart: MB/s; MB/s, more is better. -->
 
 | | in the page | on the computer |
 |---|---|---|
@@ -116,6 +122,8 @@ None of this changes what the guest computes, and all of it can be [turned off](
 
 Two sites on two CPUs, built with [snowglobe](https://github.com/filipecabaco/snowglobe) on each release, in Chrome on an Apple M5 Pro.
 Medians of 5 runs, taken in turns, on 2026-12-27:
+
+<!-- chart landing: ; Less is better. -->
 
 | | 0.39.1 | 0.40.0 | |
 |---|---|---|---|

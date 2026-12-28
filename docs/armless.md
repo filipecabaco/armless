@@ -4,6 +4,8 @@ How the machine is built, for people changing it or writing a host for it. [How 
 
 ## The address map
 
+![The guest's physical addresses: RAM at 0, at most 3 GiB; the PCI devices' memory at 0xE0000000; interrupts, serial port and clock at 0xF0000000; PCI configuration at 0xF1000000; the rest of RAM at 0x100000000.](img/address-map.svg)
+
 ```text
 0x0000_0000 .. low           RAM, at most 3 GiB (the kernel at 0x0020_0000; device tree and initrd at its top)
 0x1_0000_0000 ..             the rest of RAM, if there is more than 3 GiB (up to 63 GiB in all)

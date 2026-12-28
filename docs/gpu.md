@@ -161,6 +161,8 @@ host report the same errors at the same points, though their wording differs.
 The [3D scene from the site](https://armless.dev/examples/gpu), rendered natively by `armless-exec --gpu` at 640×398 on an Apple M5 Pro (Metal), on 2026-12-28.
 The same renderer runs on the guest's emulated CPU to compare:
 
+<!-- chart: ; Less is better. -->
+
 | | a frame |
 |---|---|
 | on the GPU | 5.6 ms |
@@ -183,6 +185,8 @@ build/release/armless-exec --net --gpu --fs FS \
 The backend needs a GPU with `shader-f16`. Without one, or without a GPU, llama.cpp uses the CPU.
 
 smollm2:135m from Ollama's registry (271 MB), on a 4-core cloud machine **with no GPU**. The "GPU" here is Mesa's software one, on the same cores:
+
+<!-- chart: ; Less is better. -->
 
 | | per token |
 |---|---|

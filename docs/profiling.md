@@ -139,6 +139,8 @@ Some tests fail if code quietly goes back to the interpreter:
 
 **Compiled pages that go on in one another** (2026-12-25). CPython ran 17 instructions each time it entered compiled code, and spent a quarter of its time finding the next block. CPython 3.14 on calls, dicts and string joins, on an Apple M5 Pro, in ms:
 
+<!-- chart: ms; Milliseconds, less is better. -->
+
 | | wasm JIT (Node 26) | native JIT |
 |---|---|---|
 | before | 311 | 218 |
@@ -147,6 +149,8 @@ Some tests fail if code quietly goes back to the interpreter:
 | and branches ahead in a page without the dispatch | 170 | 145 |
 
 **Vector instructions in the browser** (2026-12-27), with Rust functions for AES, SHA and PMULL. In Node on Linux, in Chrome on an Apple M5 Pro, in MB/s:
+
+<!-- chart: MB/s; MB/s, more is better. -->
 
 | | before | after | on the computer |
 |---|---|---|---|

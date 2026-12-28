@@ -95,6 +95,41 @@ defmodule SiteTest do
       refute Site.Build.render("```text\nfn main() {}\n```") =~ "l-keyword"
     end
 
+    test "a table after a chart comment is drawn as bars, and kept" do
+      html =
+        Site.Build.render("""
+        <!-- chart landing: ms; Less is better. -->
+
+        | | old | new | |
+        |---|---|---|---|
+        | a `loop` | 1,000 | 250 | 75% less |
+        | JSON | 2 s | 1 s | 50% less |
+        """)
+
+      assert html =~ ~s(<figure class="bars" id="chart-landing">)
+      assert html =~ ~r/>old<.*width:100.0%.*>1,000 ms<.*>new<.*width:25.0%.*>250 ms</s
+      assert html =~ ">2 s<"
+      refute html =~ ~s(<span class="bar-value">75% less)
+      assert html =~ ~r/<details>.*<table>.*75% less.*<\/details>/s
+      refute html =~ "CHART"
+    end
+
+    test "a table with one column of numbers is one group, a bar for each row" do
+      html = Site.Build.render("<!-- chart: ; Less. -->\n\n| | a frame |\n|---|---|\n| GPU | 5 ms |\n| CPU | 10 ms |\n")
+      assert length(String.split(html, "bars-group")) == 2
+      assert html =~ ~r/>GPU<.*width:50.0%/s
+      refute html =~ "own scale"
+      assert_raise RuntimeError, ~r/no numbers/, fn -> Site.Build.render("<!-- chart: ; x -->\n\n| a | b |\n|---|---|\n| c | d |\n") end
+    end
+
+    test "an SVG goes into the page, described" do
+      docs = Path.expand("../../docs", __DIR__)
+      html = "![The \"guest\"](img/machine.svg)" |> Site.Build.render() |> Site.Build.diagrams(docs)
+      assert html =~ ~s(<svg role="img" aria-label="The &quot;guest&quot;")
+      refute html =~ "<img"
+      refute html =~ "<title>"
+    end
+
     test "the landing page's snippet is the README's browser example, highlighted" do
       embed = Site.Build.embed(%{"Quick start" => "### Browser\n\n```html\n<script src=\"armless.js\"></script>\n```\n"})
       refute embed =~ ~r/<pre|<code/
@@ -138,6 +173,8 @@ defmodule SiteTest do
         ex = Site.Build.example(path)
         assert File.exists?(Path.join([Path.expand("..", __DIR__), "static", ex.script])), "#{ex.slug}: no #{ex.script}"
         assert ex.html =~ "<h2"
+        # a picture of it, for the list
+        assert File.exists?(Path.join([Path.expand("..", __DIR__), "static", "shots", ex.slug <> ".webp"])), "#{ex.slug}: no picture"
         # the script mounts the machine marked with its own name
         assert File.read!(Path.join([Path.expand("..", __DIR__), "static", ex.script])) =~ ~s(data-machine="#{ex.machine}")
         # and the pane beside its console is a template

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 356" width="720" height="356" font-family="'Space Mono', ui-monospace, Menlo, Consolas, monospace">
+  <title>The guest runs on armless, and armless asks the host for what it needs</title>
+  <rect width="720" height="356" fill="#0d0a07"/>
+  <rect x="20" y="16" width="680" height="64" fill="none" stroke="#5a554f"/>
+  <text x="360" y="44" fill="#f7f2ec" font-size="13" text-anchor="middle" font-weight="700">the guest</text>
+  <text x="360" y="62" fill="#b1aba5" font-size="12" text-anchor="middle">Linux and its programs, or one program with no kernel</text>
+  <path d="M360 80L360 112" fill="none" stroke="#b1aba5" stroke-width="1.5"/>
+  <path d="M356 105L360 112L364 105Z" fill="#b1aba5"/>
+  <text x="374" y="101" fill="#97928c" font-size="12" text-anchor="start">arm64 instructions</text>
+  <rect x="20" y="112" width="680" height="104" fill="#231f1b" stroke="#b1aba5"/>
+  <text x="360" y="138" fill="#f7f2ec" font-size="13" text-anchor="middle" font-weight="700">armless</text>
+  <rect x="36" y="156" width="102" height="42" fill="#0d0a07" stroke="#5a554f"/>
+  <text x="87" y="182" fill="#f7f2ec" font-size="12" text-anchor="middle">CPUs</text>
+  <rect x="145" y="156" width="102" height="42" fill="#0d0a07" stroke="#5a554f"/>
+  <text x="196" y="182" fill="#f7f2ec" font-size="12" text-anchor="middle">memory</text>
+  <rect x="254" y="156" width="102" height="42" fill="#0d0a07" stroke="#5a554f"/>
+  <text x="305" y="182" fill="#f7f2ec" font-size="12" text-anchor="middle">console</text>
+  <rect x="363" y="156" width="102" height="42" fill="#0d0a07" stroke="#5a554f"/>
+  <text x="414" y="182" fill="#f7f2ec" font-size="12" text-anchor="middle">files</text>
+  <rect x="472" y="156" width="102" height="42" fill="#0d0a07" stroke="#5a554f"/>
+  <text x="523" y="182" fill="#f7f2ec" font-size="12" text-anchor="middle">network</text>
+  <rect x="581" y="156" width="102" height="42" fill="#0d0a07" stroke="#5a554f"/>
+  <text x="632" y="182" fill="#f7f2ec" font-size="12" text-anchor="middle">snapshots</text>
+  <path d="M330 216L330 264" fill="none" stroke="#b1aba5" stroke-width="1.5"/>
+  <path d="M326 257L330 264L334 257Z" fill="#b1aba5"/>
+  <text x="318" y="245" fill="#97928c" font-size="12" text-anchor="end">events: a file, a request</text>
+  <path d="M390 264L390 216" fill="none" stroke="#b1aba5" stroke-width="1.5"/>
+  <path d="M386 223L390 216L394 223Z" fill="#b1aba5"/>
+  <text x="402" y="245" fill="#97928c" font-size="12" text-anchor="start">answers, when they are ready</text>
+  <rect x="20" y="264" width="680" height="76" fill="none" stroke="#5a554f"/>
+  <text x="360" y="288" fill="#f7f2ec" font-size="13" text-anchor="middle" font-weight="700">the host</text>
+  <text x="190" y="318" fill="#b1aba5" font-size="12" text-anchor="middle">a web page: fetch(), WebGPU</text>
+  <path d="M360 300L360 330" fill="none" stroke="#5a554f" stroke-width="1.5"/>
+  <text x="530" y="318" fill="#b1aba5" font-size="12" text-anchor="middle">a native program: files, sockets</text>
+</svg>
