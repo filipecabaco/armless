@@ -7,7 +7,7 @@
           <input id="opening" type="text" value="Once upon a time" maxlength="120" autocomplete="off" data-opening disabled>
         </div>
         <div class="allow">
-          <label><input type="checkbox" data-vary disabled> a new story each time</label>
+          <label><input type="checkbox" data-vary disabled> keep writing, a new story each time</label>
           <label><input type="checkbox" data-cpu disabled> on the emulated CPU, not the GPU</label>
         </div>
         <button type="button" class="btn btn-primary" data-go disabled>write it</button>

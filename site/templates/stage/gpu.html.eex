@@ -11,8 +11,8 @@
       <canvas class="view" width="640" height="400" role="img" aria-label="The same room, as the program in this tab draws it"></canvas>
     </div>
     <div class="twin-below">
-      <p class="note" data-verdict aria-live="polite">The program compiles its shader, then draws the same 60 frames. The page compares the last one.</p>
-      <div class="twin-keys"><button type="button" class="btn" data-again disabled>draw the 60 again</button><button type="button" class="btn btn-primary" data-live disabled>keep it running</button></div>
+      <p class="note" data-verdict aria-live="polite">The program compiles its shader, then draws until you stop it. The page compares the 60th frame with the native one.</p>
+      <div class="twin-keys"><button type="button" class="btn btn-primary" data-live disabled>keep it running</button></div>
       <ul class="cpus meters" data-meters></ul>
     </div>
     <div class="pane">

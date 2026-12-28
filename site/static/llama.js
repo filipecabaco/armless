@@ -1,6 +1,7 @@
 // llama.cpp on the visitor's GPU (site/examples/llama.md): Alpine's llama-completion in user mode,
 // typed into the shell, so its command is there to read and change. Beside it, the story it wrote
-// natively (site/record-gpu.exs) with the same opening, and whether this one is the same.
+// natively (site/record-gpu.exs) with the same opening, and whether this one is the same. It writes
+// one story, or one after another until the visitor stops it.
 (async () => {
   const root = document.querySelector('[data-machine="llama"]');
   if (!root) return;
@@ -31,7 +32,9 @@
   opening.disabled = vary.disabled = go.disabled = false;
   cpu.disabled = !gpu;
 
-  go.addEventListener("click", async () => {
+  // One story. Whether it was written to its end
+  let stopped = null;
+  async function write() {
     const start = opening.value.trim() || FIRST;
     const chosen = vary.checked ? `--temp 0.8 --seed ${Math.floor(Math.random() * 2 ** 31)}` : "--temp 0";
     const where = cpu.checked ? "-dev none -ngl 0" : "-ngl 99";
@@ -50,13 +53,22 @@
     const over = m.waitFor(/^\s*\n([\s\S]*?)\r?\n?exit (\d+)\r?\n([\s\S]*?)~ # $/, { fresh: true });
     m.waitFor(/\S/, { fresh: true }).then(() => { first = performance.now(); m.set("ready", "writing"); });
     m.vm.console_input("\n");
-    const [, story, status, times] = await over;
+    // Stopping is ctrl+c, which the shell answers with its prompt
+    const cut = new Promise((resolve) => {
+      stopped = () => { go.disabled = true; m.waitFor(/~ # $/, { fresh: true }).then(() => resolve(null)); m.vm.console_input("\x03"); };
+    });
+    go.textContent = "stop";
     go.disabled = false;
-    go.textContent = "write it again";
+    const wrote = await Promise.race([cut, over]);
+    const asked = go.disabled;
+    stopped = null;
+    go.disabled = false;
+    if (!wrote || asked) { m.set("ready", "stopped"); return false; }
+    const [, story, status, times] = wrote;
     if (status !== "0") {
       m.set("ready", "llama.cpp ended early");
       verdict.textContent = "It did not finish. Its messages are in the file log: type `tail log`.";
-      return;
+      return false;
     }
     const speed = Number(times.match(/(?<!prompt )eval time =[\s\S]*?([\d.]+) tokens per second/)?.[1]);
     m.set("ready", speed ? `${speed.toFixed(1)} tokens a second` : "done");
@@ -66,5 +78,11 @@
       : same ? "Word for word the native text."
       : "Not the native text: this GPU rounds the model's numbers differently, and it took another word.") +
       ` The first word came after ${((first - t0) / 1000).toFixed(1)} s.`;
+    return true;
+  }
+  go.addEventListener("click", async () => {
+    if (stopped) return stopped();
+    while (await write() && vary.checked);
+    go.textContent = "write it again";
   });
 })();

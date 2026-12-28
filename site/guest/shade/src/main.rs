@@ -4,8 +4,10 @@
 //! The file has `void mainImage(out vec4 color, in vec2 pixel)`, with `iTime`, `iResolution` and
 //! `iMouse`. `glslangValidator` compiles it, a compute shader draws it into a buffer, and each
 //! frame goes to stdout: "FRM4", u16 width, u16 height, then RGBA. Messages go to stderr. From
-//! stdin comes the pointer: 'm' and two i16, and its end ends the program. With FRAMES it draws
-//! that many, a 60th of a second of its own time apart, so that two runs draw the same.
+//! stdin comes the pointer: 'm' and two i16 (0 and 0 once it has left), and its end ends the
+//! program. The first second's 60 frames are a 60th of a second of the shader's time apart, however
+//! long they take, so that two runs draw the same; its time goes on from there with the clock. With
+//! FRAMES it draws that many, all of them so.
 
 use std::error::Error;
 use std::io::{Read, Write};
@@ -30,6 +32,9 @@ void main() {
   px_[p.y * r.x + p.x] = packUnorm4x8(vec4(clamp(c.rgb, 0.0, 1.0), 1.0));
 }
 ";
+
+/// Frames of the first second, the same in each run.
+const STEADY: u32 = 60;
 
 /// Where the pointer is (x and y, 16 bits each), and whether stdin has ended.
 static POINTER: AtomicU32 = AtomicU32::new(0);
@@ -265,8 +270,8 @@ impl Gpu {
 fn pointer() {
     let (mut stdin, mut m) = (std::io::stdin().lock(), [0u8; 5]);
     while stdin.read_exact(&mut m).is_ok() {
-        // (Never 0, which is a pointer not there yet)
-        POINTER.store(u32::from_le_bytes([m[1], m[2], m[3], m[4]]).max(1), Relaxed);
+        // (0 is a pointer that is not there)
+        POINTER.store(u32::from_le_bytes([m[1], m[2], m[3], m[4]]), Relaxed);
     }
     ENDED.store(true, Relaxed);
 }
@@ -288,6 +293,7 @@ fn run() -> Result<()> {
     let mut saved = SystemTime::UNIX_EPOCH;
     let mut shader = None;
     let (start, mut last, mut frame) = (Instant::now(), Instant::now(), 0);
+    let mut clock = start; // when the first second was over
     loop {
         // The file again, if it was saved. The shader before goes on if the new one is no good
         let now = std::fs::metadata(file)
@@ -314,7 +320,14 @@ fn run() -> Result<()> {
             std::thread::sleep(Duration::from_millis(100));
             continue;
         };
-        let time = if limit != 0 { frame as f32 / 60.0 } else { start.elapsed().as_secs_f32() };
+        if frame == STEADY {
+            clock = Instant::now();
+        }
+        let time = if limit != 0 || frame < STEADY {
+            frame as f32 / 60.0
+        } else {
+            1.0 + clock.elapsed().as_secs_f32()
+        };
         let picture = gpu.draw(shader, (w, h), time, frame)?;
         if out
             .write_all(&header)

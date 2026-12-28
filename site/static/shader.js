@@ -4,7 +4,7 @@
   const root = document.querySelector('[data-machine="shader"]');
   if (!root) return;
   const q = (sel) => root.querySelector(sel);
-  const canvas = q("canvas"), says = q("[data-says]"), log = q("[data-log]");
+  const canvas = q("canvas"), says = q("[data-says]"), log = q("[data-log]"), live = q("[data-live]");
   const picks = [...root.querySelectorAll('input[name="file"]')], tries = [...root.querySelectorAll("[data-try]")];
   const env = ["PATH=/usr/bin:/bin", "HOME=/root", "TERM=xterm-256color", "PS1=~ # "];
 
@@ -27,15 +27,21 @@
   meters(q("[data-meters]"), m.vm);
 
   let job = null;
-  async function draw(file) {
+  async function end() {
     if (job) { const before = job; job = null; before.closeInput(); await before.done; }
+    live.textContent = "keep it running";
+  }
+  async function draw(file) {
+    await end();
     says.textContent = `compiling ${file}`;
     const mine = await start(m.vm, { argv: ["shade", file, String(W), String(H)], env, cwd: "/root" }, {
       out: frames(canvas, rate((fps) => { says.textContent = `${file}: ${fps} frames a second`; })),
+      shown: true,
       err: (t) => { log.textContent = (log.textContent + t).slice(-3000); log.scrollTop = log.scrollHeight; },
     });
     job = mine;
-    mine.done.then((code) => { if (job === mine) { job = null; says.textContent = `the drawing program ended with ${code}`; } });
+    live.textContent = "stop";
+    mine.done.then((code) => { if (job === mine) { job = null; live.textContent = "keep it running"; says.textContent = `the drawing program ended with ${code}`; } });
   }
   pointer(canvas, () => job);
 
@@ -45,11 +51,17 @@
     for (const p of picks) p.checked = p.value === file;
     return (turn = turn.then(() => draw(file)));
   };
+  const picked = () => picks.find((p) => p.checked).value;
+  live.disabled = false;
+  live.addEventListener("click", () => {
+    if (job) turn = turn.then(end).then(() => { says.textContent = "stopped"; });
+    else pick(picked());
+  });
   for (const p of picks) { p.disabled = false; p.addEventListener("change", () => pick(p.value)); }
-  // Each try is a command, typed into the visitor's shell
+  // Each try is a command, typed into the visitor's shell, and drawn even after a stop
   for (const b of tries) {
     b.disabled = false;
-    b.addEventListener("click", () => { if (!picks.find((p) => p.value === "room.glsl").checked) pick("room.glsl"); m.type(b.dataset.try + "\n"); });
+    b.addEventListener("click", () => { if (!job || picked() !== "room.glsl") pick("room.glsl"); m.type(b.dataset.try + "\n"); });
   }
   await pick("room.glsl");
 })();
