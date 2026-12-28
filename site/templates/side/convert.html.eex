@@ -1,0 +1,38 @@
+<%!-- The converter (convert.js): a video of the visitor's or a test clip, what to make of it, and
+    the result, which the page got back from the guest --%>
+    <div class="pane pane-side">
+      <div class="pane-bar"><span class="pane-name">convert</span><span class="pane-note">vm.spawn(), stdin and stdout</span></div>
+      <div class="side-body">
+        <ol class="steps">
+          <li>
+            <span class="step-n">1</span>
+            <div>
+              <p class="step-h">A video</p>
+              <label class="btn pick"><input type="file" accept="video/*" class="visually-hidden" data-file disabled>choose a video</label>
+              <button type="button" class="btn" data-clip disabled>make a test clip</button>
+              <p class="note" data-input aria-live="polite">It stays in this tab. Up to 100 MB.</p>
+            </div>
+          </li>
+          <li>
+            <span class="step-n">2</span>
+            <div>
+              <fieldset class="allow">
+                <legend class="step-h">What to make of it</legend>
+                <label><input type="radio" name="to" value="gif" checked> a GIF of the first 5 seconds</label>
+                <label><input type="radio" name="to" value="mp4"> a smaller MP4</label>
+                <label><input type="radio" name="to" value="jpg"> a picture of its first frame</label>
+                <label><input type="radio" name="to" value="mp3"> its sound, as MP3</label>
+              </fieldset>
+              <button type="button" class="btn btn-primary" data-convert disabled>convert</button>
+            </div>
+          </li>
+          <li>
+            <span class="step-n">3</span>
+            <div>
+              <p class="step-h">The result</p>
+              <div class="result" data-result aria-live="polite"><p class="note">Nothing yet.</p></div>
+            </div>
+          </li>
+        </ol>
+      </div>
+    </div>

@@ -139,7 +139,7 @@ jobs:
             exit 0
           fi
           for n in 1 2 4 8; do node site/test/guest.mjs site/static/demo $n; done
-      - name: Test the examples' machines (native snapshot, fresh randomness, user mode, time asleep, egress, the race)
+      - name: Test the examples' machines (native snapshot, fresh randomness, user mode, time asleep, egress, the race, ffmpeg)
         run: |
           if [ ! -f site/static/demo/config.json ]; then
             echo "::warning::the machines were not put together; nothing to test"
@@ -169,6 +169,9 @@ jobs:
           fi
           if [ ! -d site/_out/static/demo/py ]; then
             echo "::warning::no python filesystem; the race says so"
+          fi
+          if [ ! -d site/_out/static/demo/ffmpeg ]; then
+            echo "::warning::no ffmpeg filesystem; the converter says so"
           fi
       # What the deploy job adds to the checkout of site/
       - uses: actions/upload-artifact@v7

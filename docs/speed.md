@@ -27,7 +27,7 @@ The same Python script on each, in milliseconds. Less is better:
 
 And with [no kernel](user-mode.md), where armless answers the system calls:
 
-<!-- chart: ms; Milliseconds, less is better. -->
+<!-- chart landing: ms; Milliseconds, less is better. -->
 
 | Python 3 in user mode | in Chrome | native JIT |
 |---|---|---|
@@ -61,6 +61,23 @@ figure is the best of 6 rounds inside the guest, and the median of 3 machines. P
 | more than one program at a time in a page | several `cpus`, with a kernel |
 
 They mix. A snapshot saved natively resumes in a page, so you can prepare a machine on a server and hand it to the browser.
+
+## Whole applications
+
+Two sites made with [snowglobe](https://github.com/filipecabaco/snowglobe), each a Linux machine with two CPUs in Chrome:
+
+<!-- chart: ; Less is better. -->
+
+| | time |
+|---|---|
+| Supabase: sign up | 788 ms |
+| Supabase: add three notes | 617 ms |
+| Supabase: search them three times | 487 ms |
+| Java: count 480,000 strings in a map | 1,781 ms |
+| Java: match 60,000 strings | 1,124 ms |
+
+Measured with armless 0.40.0 on an Apple M5 Pro, on 2026-12-27. Each figure is the median of 5 runs. The Supabase site has a
+[JIT profile](#making-a-machine-faster) recorded from commands like these.
 
 ## Next to no emulation at all
 
@@ -117,22 +134,5 @@ armless-exec --fs site --extender python.ext python3 app.py
 ```
 
 None of this changes what the guest computes, and all of it can be [turned off](browser-api.md#speed-options).
-
-## From 0.39.1 to 0.40.0
-
-Two sites on two CPUs, built with [snowglobe](https://github.com/filipecabaco/snowglobe) on each release, in Chrome on an Apple M5 Pro.
-Medians of 5 runs, taken in turns, on 2026-12-27:
-
-<!-- chart landing: ; Less is better. -->
-
-| | 0.39.1 | 0.40.0 | |
-|---|---|---|---|
-| Supabase: sign up | 981 ms | 788 ms | 20% less |
-| Supabase: add three notes | 866 ms | 617 ms | 29% less |
-| Supabase: search them three times | 707 ms | 487 ms | 31% less |
-| Java: count 480,000 strings in a map | 2,357 ms | 1,781 ms | 24% less |
-| Java: match 60,000 strings | 1,609 ms | 1,124 ms | 30% less |
-
-The Supabase commands are like the ones its profile was recorded from, so they gain the most from it.
 
 [Measuring](profiling.md) says how to time your own guest, and what was tried that did not pay.

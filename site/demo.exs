@@ -7,6 +7,7 @@
 # - the guest: a Linux kernel and an initramfs with a static busybox and site/guest/*, from a
 #   directory where tests/linux/build.sh and build-rootfs.sh put Image and busybox
 # - fs/: a filesystem with that busybox, for the user-mode examples (tests/fs's tools)
+# - py/ and ffmpeg/: Alpine's python3 and ffmpeg, with what they need, for theirs
 # - native.bin.zst, given ARMLESS_RUN: the guest booted and saved by a native armless-run at its
 #   shell prompt, for the examples that restore it. Build armless-run from the release's tag, so
 #   the snapshot is the format the release's wasm reads.
@@ -27,6 +28,13 @@ defmodule Demo do
   @max_cpus 8
   @memory_mb 256
   @cmdline "console=hvc0 quiet rdinit=/init"
+  @alpine "https://dl-cdn.alpinelinux.org/alpine/v3.22"
+  @python ~w(python3 python3-pycache-pyc0)
+  @ffmpeg ~w(ffmpeg)
+  # Applets the user-mode examples call by name: each a link to busybox, as `busybox --install`
+  # would make (the build can't run an arm64 busybox to ask it for its list)
+  @applets ~w(sh ash cat date echo env free grep head hostname id kill ls mkdir od ps rm
+              sleep tail top touch uname uptime wc wget)
 
   def run([kernel_dir | rest]) when length(rest) <= 1 do
     root = Path.expand("..", __DIR__)
@@ -96,7 +104,9 @@ defmodule Demo do
     IO.puts("demo: initrd.cpio #{File.stat!(Path.join(out, "initrd.cpio")).size} bytes")
 
     filesystem(root, out, Path.join(kernel_dir, "busybox"))
-    python? = python_filesystem(root, out, Path.join(kernel_dir, "busybox"))
+    busybox = Path.join(kernel_dir, "busybox")
+    python? = alpine_filesystem(root, out, busybox, "py", @python, ~w(sh cat echo ls))
+    ffmpeg? = alpine_filesystem(root, out, busybox, "ffmpeg", @ffmpeg, @applets)
 
     native? =
       case rest do
@@ -114,6 +124,7 @@ defmodule Demo do
         cmdline: @cmdline,
         native: native?,
         python: python?,
+        ffmpeg: ffmpeg?,
         gpu: gpu != []
       })
     )
@@ -122,11 +133,6 @@ defmodule Demo do
   end
 
   def run(_), do: raise("usage: elixir site/demo.exs KERNEL_DIR [ARMLESS_RUN]")
-
-  # Applets the user-mode examples call by name: each a link to busybox, as `busybox --install`
-  # would make (the build can't run an arm64 busybox to ask it for its list)
-  @applets ~w(sh ash cat date echo env free grep head hostname id kill ls mkdir od ps rm
-              sleep tail top touch uname uptime wc wget)
 
   # The user-mode examples' filesystem: busybox and the few files a shell and wget look for, as
   # fs/filesystem.json and its blobs in fs/blobs (tests/fs's fs2json.py and copy-to-sha256.py)
@@ -150,7 +156,12 @@ defmodule Demo do
     for dir <- dirs, do: File.mkdir_p!(Path.join(tree, dir))
     File.cp!(busybox, Path.join([tree, "bin", "busybox"]))
     File.chmod!(Path.join([tree, "bin", "busybox"]), 0o755)
-    for applet <- applets, do: File.ln_s!("busybox", Path.join([tree, "bin", applet]))
+    for applet <- applets do
+      link = Path.join([tree, "bin", applet])
+      # Alpine's busybox package, which ffmpeg's needs bring, has a /bin/sh of its own
+      File.rm(link)
+      File.ln_s!("busybox", link)
+    end
     File.write!(Path.join([tree, "etc", "passwd"]), "root:x:0:0:root:/root:/bin/sh\n")
     File.write!(Path.join([tree, "etc", "group"]), "root:x:0:\n")
   end
@@ -214,29 +225,34 @@ defmodule Demo do
   # packages have them, and busybox's sh for a subprocess, as py/filesystem.json and its blobs.
   # The same files for both machines: the one with no kernel runs /usr/bin/python3 from it, and
   # the one that boots Linux mounts it over 9p and runs the same file (site/guest/init).
-  @alpine "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64"
-  @python ~w(python3 python3-pycache-pyc0)
-
-  defp python_filesystem(root, out, busybox) do
-    tree = Path.join(System.tmp_dir!(), "armless-site-py-#{System.unique_integer([:positive])}")
+  # The video converter's (examples/convert-video) is Alpine's ffmpeg the same way.
+  defp alpine_filesystem(root, out, busybox, name, wanted, applets) do
+    tree = Path.join(System.tmp_dir!(), "armless-site-#{name}-#{System.unique_integer([:positive])}")
     File.rm_rf!(tree)
 
     try do
-      packages = Alpine.resolve(Alpine.index(get!(@alpine <> "/APKINDEX.tar.gz", decode_body: false).body), @python)
+      # Both repositories' indexes, main's first: what both provide comes from there
+      index =
+        for repo <- ~w(main community),
+            package <- Alpine.index(get!("#{@alpine}/#{repo}/aarch64/APKINDEX.tar.gz", decode_body: false).body),
+            do: Map.put(package, :repo, repo)
 
-      for {name, version} <- packages do
-        Alpine.extract(get!("#{@alpine}/#{name}-#{version}.apk", decode_body: false).body, tree)
+      repos = Map.new(index, &{&1["P"], &1.repo})
+      packages = Alpine.resolve(index, wanted)
+
+      for {package, version} <- packages do
+        Alpine.extract(get!("#{@alpine}/#{repos[package]}/aarch64/#{package}-#{version}.apk", decode_body: false).body, tree)
       end
 
-      busybox_tree(tree, busybox, ~w(bin etc root tmp proc dev sys), ~w(sh cat echo ls))
-      blobs = pack(root, tree, Path.join(out, "py"))
+      busybox_tree(tree, busybox, ~w(bin etc root tmp proc dev sys), applets)
+      blobs = pack(root, tree, Path.join(out, name))
       names = Enum.map_join(packages, " ", fn {n, v} -> "#{n}-#{v}" end)
-      IO.puts("demo: py/ #{blobs} blobs (#{names})")
+      IO.puts("demo: #{name}/ #{blobs} blobs (#{names})")
       true
     rescue
       e ->
-        IO.warn("demo: no python filesystem (#{Exception.message(e)}); the race says so")
-        File.rm_rf!(Path.join(out, "py"))
+        IO.warn("demo: no #{name} filesystem (#{Exception.message(e)}); its example says so")
+        File.rm_rf!(Path.join(out, name))
         false
     after
       File.rm_rf!(tree)

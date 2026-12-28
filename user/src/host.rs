@@ -30,6 +30,7 @@ pub use wasm::{random_bytes, seed, wall_ns, Instant};
 #[cfg(target_arch = "wasm32")]
 mod wasm {
     use std::ops::{Add, Sub};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -85,8 +86,17 @@ mod wasm {
         }
     }
 
+    /// `Date.now()` counts whole milliseconds. A reading in the same millisecond as the last one
+    /// is a nanosecond after it: a clock that stood still would give programs that make names from
+    /// it the same name again (musl's `mkstemp` tries a hundred, all within a millisecond).
     pub fn wall_ns() -> u64 {
-        (armless::wasm::wall_ms().max(0.0) * 1e6) as u64
+        const MS: u64 = 1_000_000;
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let ms = armless::wasm::wall_ms().max(0.0) as u64;
+        let last = LAST.load(Ordering::Relaxed);
+        let now = if last / MS == ms { last + 1 } else { ms * MS };
+        LAST.store(now, Ordering::Relaxed);
+        now
     }
 
     /// The generator `random_bytes` draws from: SHA-256 in counter mode, keyed by what the host

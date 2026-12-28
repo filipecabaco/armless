@@ -100,14 +100,14 @@ defmodule SiteTest do
         Site.Build.render("""
         <!-- chart landing: ms; Less is better. -->
 
-        | | old | new | |
+        | | one | two | |
         |---|---|---|---|
         | a `loop` | 1,000 | 250 | 75% less |
         | JSON | 2 s | 1 s | 50% less |
         """)
 
       assert html =~ ~s(<figure class="bars" id="chart-landing">)
-      assert html =~ ~r/>old<.*width:100.0%.*>1,000 ms<.*>new<.*width:25.0%.*>250 ms</s
+      assert html =~ ~r/>one<.*width:100.0%.*>1,000 ms<.*>two<.*width:25.0%.*>250 ms</s
       assert html =~ ">2 s<"
       refute html =~ ~s(<span class="bar-value">75% less)
       assert html =~ ~r/<details>.*<table>.*75% less.*<\/details>/s
