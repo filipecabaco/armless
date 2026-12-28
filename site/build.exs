@@ -18,7 +18,8 @@
 # lumis highlights the code, with a parser for each language the docs use. A block in another
 # language is plain text.
 Mix.install(
-  [{:mdex, "~> 0.16.0"}, {:mdex_native, "~> 0.5.0"}] ++
+  # (mdex_core 0.3.0 does not compile with mdex_native 0.5.0, which allows it)
+  [{:mdex, "~> 0.16.0"}, {:mdex_core, "~> 0.2.2"}, {:mdex_native, "~> 0.5.0"}] ++
     for(lang <- ~w(bash cpp html javascript json rust toml wgsl)a, do: {:"lumis_wasm_#{lang}", "~> 0.26"}),
   config: [mdex_native: [syntax_highlighter: :lumis]]
 )
