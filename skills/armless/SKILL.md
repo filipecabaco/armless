@@ -38,6 +38,10 @@ cargo run --release --bin armless-exec -- --fs site/system python3      # a prog
 
 Both interpret unless asked for more: `ARMLESS_JIT=native` compiles hot code, and a build with `--features hypervisor` run with `ARMLESS_HV=1` puts a kernel on the computer's own cores where it can (Apple silicon, signed for it; Linux arm64 with KVM): docs/hypervisor.md.
 
+## The GPU
+
+A guest program that computes with Vulkan (llama.cpp, for one) runs on the real GPU. In a page load `armless-gpu.js`, serve the release's `armless-vulkan-*.so.zst` beside `armless.wasm`, and set `gpu: true`; natively add `--gpu` to a build with `--features gpu`, with `ARMLESS_VULKAN` naming the folder of those two files. armless puts the driver into the guest's filesystem itself; the guest needs its system's Vulkan loader. Compute only: no images, graphics pipelines or windows. docs/gpu.md has the rest.
+
 ## Usual mistakes
 
 - `armless.js`, `armless.wasm` and `armless-smp.wasm` go together: take all from one release.
@@ -55,6 +59,7 @@ Both interpret unless asked for more: `ARMLESS_JIT=native` compiles hot code, an
 | Options, events and calls of armless.js | docs/browser-api.md |
 | The commands and the Rust crates | docs/native-api.md |
 | Which file does what | docs/map.md |
+| The GPU and the Vulkan driver | docs/gpu.md |
 | How it works | docs/how-it-works.md, then docs/armless.md and docs/user-mode.md |
 | Speed | the skill armless-performance, docs/profiling.md |
 | How each check is run | `.github/workflows/ci.yml` |

@@ -1,0 +1,3 @@
+# vulkan/guest/package.sh puts the guest's Vulkan driver here, for build.rs to embed
+*
+!.gitignore

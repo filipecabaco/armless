@@ -82,4 +82,4 @@ It covers files, processes, threads, signals, sockets and more: enough for Pytho
 
 ## GPU
 
-A guest program sends WebGPU commands to an address armless answers, and the host runs them on the real GPU. See [GPU](gpu.md).
+A guest program computes with Vulkan, and armless's driver in the guest sends its work to the host. A page runs it with WebGPU, and a computer with Metal, Vulkan, DX12 or GL. See [GPU](gpu.md).

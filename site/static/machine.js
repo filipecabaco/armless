@@ -52,6 +52,9 @@
     return scripts.get(src);
   };
 
+  // What this build has (site/demo.exs writes it)
+  const config = () => fetch(at("demo/config.json")).then((r) => (r.ok ? r.json() : Promise.reject(new Error("the machine is not part of this build"))));
+
   // More than one CPU needs a cross-origin isolated page. site/server.exs sends the headers; on a
   // host that can't, sw.js adds them: the first visit installs it and reloads once. Where neither
   // can happen the machine runs on one CPU, and says so.
@@ -113,14 +116,14 @@
 
     return (async () => {
       set("loading", "loading");
-      const [config] = await Promise.all([
-        fetch(at("demo/config.json")).then((r) => (r.ok ? r.json() : Promise.reject(new Error("the machine is not part of this build")))),
+      const [built] = await Promise.all([
+        config(),
         load(at("cpus.js")), load(at("demo/xterm.js")), load(at("demo/addon-fit.js")), load(at("demo/armless.js")),
         ...(opts.scripts || []).map((path) => load(at(path))),
       ]);
       // An asset only some builds have (config.json says): the native snapshot, python3's files
-      if (opts.needs && !config[opts.needs]) throw new Error("this example's files are not part of this build");
-      const extra = opts.options ? opts.options(at, config) : {};
+      if (opts.needs && !built[opts.needs]) throw new Error("this example's files are not part of this build");
+      const extra = opts.options ? opts.options(at, built) : {};
       const [fetching, starting] = phrases(extra);
       const cores = navigator.hardwareConcurrency || 0;
       let cpus = extra.cpus;
@@ -132,7 +135,7 @@
           cores,
           memoryGb: navigator.deviceMemory,
           coarse: matchMedia("(pointer: coarse)").matches,
-          max: config.max_cpus,
+          max: built.max_cpus,
         });
         if (!isolated && $("one-cpu")) $("one-cpu").hidden = false;
       }
@@ -176,8 +179,8 @@
       const vm = new Armless({
         wasm: at("demo/armless.wasm"),
         wasm_smp: at("demo/armless-smp.wasm"),
-        memory_mb: config.memory_mb,
-        ...(booted ? { boot: { kernel: at("demo/Image.gz"), initrd: at("demo/initrd.cpio"), cmdline: config.cmdline } } : {}),
+        memory_mb: built.memory_mb,
+        ...(booted ? { boot: { kernel: at("demo/Image.gz"), initrd: at("demo/initrd.cpio"), cmdline: built.cmdline } } : {}),
         ...extra,
         cpus,
         autostart: false,
@@ -386,5 +389,5 @@
       `<path class="live" d="${line}"/>`;
   }
 
-  window.ArmlessMachine = { mount, fail, plain, at };
+  window.ArmlessMachine = { mount, fail, plain, at, load, config };
 })();

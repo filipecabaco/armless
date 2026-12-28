@@ -1,0 +1,24 @@
+<%!-- The live shader's pane (shader.js): what the program draws, which file, edits to try, and the
+    program's own messages --%>
+    <div class="pane pane-side">
+      <div class="pane-bar"><span class="pane-name">shade</span><span class="end" data-says role="status">waiting for the machine</span></div>
+      <canvas class="view" width="640" height="400" role="img" aria-label="What the shader draws"></canvas>
+      <div class="side-body">
+        <fieldset class="allow row">
+          <legend class="side-h">Draw</legend>
+          <label><input type="radio" name="file" value="room.glsl" checked disabled> room.glsl</label>
+          <label><input type="radio" name="file" value="plasma.glsl" disabled> plasma.glsl</label>
+        </fieldset>
+        <div>
+          <p class="side-h">Change room.glsl</p>
+          <ul class="tries">
+            <li><button type="button" class="btn" data-try="sed -i 's/RAYS = [0-9]*/RAYS = 1/' room.glsl" disabled>1 ray a pixel</button></li>
+            <li><button type="button" class="btn" data-try="sed -i 's/RAYS = [0-9]*/RAYS = 100/' room.glsl" disabled>100 rays a pixel</button></li>
+            <li><button type="button" class="btn" data-try="sed -i 's/BOUNCES = [0-9]*/BOUNCES = 1/' room.glsl" disabled>light that never bounces</button></li>
+            <li><button type="button" class="btn" data-try="sed -i 's/RAYS = [0-9]*, BOUNCES = [0-9]*/RAYS = 24, BOUNCES = 4/' room.glsl" disabled>as it was</button></li>
+          </ul>
+        </div>
+        <ul class="cpus meters" data-meters></ul>
+        <div><p class="side-h">What the program says</p><pre class="info log" data-log tabindex="0" aria-live="polite"></pre></div>
+      </div>
+    </div>

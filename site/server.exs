@@ -40,6 +40,13 @@ defmodule Site.Templates do
     EEx.function_from_file(:def, name, Path.join(@dir, file), [:assigns])
   end
 
+  # A machine that is no console, for an example that has one of its own: templates/stage/<name>.html.eex
+  for file <- Path.wildcard(Path.join([@dir, "stage", "*.html.eex"])) do
+    def stage(unquote(Path.basename(file, ".html.eex")), var!(assigns)) do
+      unquote(EEx.compile_file(file))
+    end
+  end
+
   # The pane beside a machine's console: side("metrics", assigns) is templates/side/metrics.html.eex
   # (Not every pane looks at its assigns)
   for file <- Path.wildcard(Path.join([@dir, "side", "*.html.eex"])) do
@@ -119,7 +126,7 @@ defmodule Site do
         html(conn, Templates.example(common(c) ++ [
           ex: ex,
           n: number(i + 1),
-          machine: machine(c.demo?, ex.machine, ex.pane, ex.caption, ex.side),
+          machine: example_machine(c, ex),
           prev: if(i > 0, do: Enum.at(c.examples, i - 1)),
           next: Enum.at(c.examples, i + 1),
           demo?: c.demo?
@@ -174,6 +181,11 @@ defmodule Site do
   # ?v=<build> on the scripts and styles a page loads (a build without the id has none)
   defp version_query(%{build: build}) when is_binary(build) and build != "", do: "?v=" <> build
   defp version_query(_), do: ""
+
+  defp example_machine(c, %{stage: stage} = ex) when is_binary(stage),
+    do: Templates.stage(stage, demo?: c.demo?, caption: h(ex.caption), v: version_query(c))
+
+  defp example_machine(c, ex), do: machine(c.demo?, ex.machine, ex.pane, ex.caption, ex.side)
 
   defp machine(demo?, name, pane, caption, side) do
     Templates.machine(

@@ -1,0 +1,16 @@
+#version 450
+// Atomic operations on signed numbers, in a module whose buffers become words for its 8-bit ones
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_8bit_storage : require
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const int by = 3;
+layout(std430, binding = 0) readonly buffer A { int8_t a[]; };
+layout(std430, binding = 1) buffer B { int least; int most; int sum; uint most_unsigned; int8_t last; };
+void main() {
+  int v = int(a[gl_GlobalInvocationID.x]) * by;
+  atomicMin(least, v);
+  atomicMax(most, v);
+  atomicAdd(sum, v);
+  atomicMax(most_unsigned, uint(v));
+  if (gl_GlobalInvocationID.x == 5) last = int8_t(a[5] >> 1);
+}

@@ -22,6 +22,7 @@ The rest compare armless with something else, or need a kernel, a browser or a f
 | `node tests/js/boot.mjs`, `run-bare.mjs`, `alpine.mjs` | kernels, bare-metal binaries and a real Alpine through `armless.js` |
 | `node tests/js/browser.mjs --browser chrome GUEST_DIR` | the self-tests in a real browser: `chrome`, `firefox` or `safari` |
 | `node tests/js/user.mjs SITE` | a real program in user mode, by hand |
+| `elixir vulkan/tests/khronos/run.exs` | the Vulkan driver against [Khronos's tests](gpu.md#how-it-is-tested) |
 | `ARMLESS_TEST_CPUS=4 cargo test --release -p armless-user` | user mode on four CPUs |
 
 [Where things are](map.md#tests) says what each test file checks, and [Measuring](profiling.md) has the benchmarks.
@@ -51,6 +52,8 @@ A push to `main` that changes the version in `Cargo.toml` publishes a release ca
 |---|---|
 | `armless.js`, `armless.wasm`, `armless-smp.wasm` | the machine for a page |
 | `armless-gpu.js` | the GPU for a page |
-| `armless-web.tar.gz` | all of those, with the license and the docs |
+| `armless-vulkan-musl.so.zst`, `armless-vulkan-gnu.so.zst` | the Vulkan driver a host puts into its guests, made by `vulkan/guest/package.sh` |
+| `armless-vulkan-musl.tar.gz`, `armless-vulkan-gnu.tar.gz` | the same, to unpack into a guest whose files armless doesn't serve |
+| `armless-web.tar.gz` | the page's files, with the licenses and the docs |
 
 The crates are not on crates.io. Native programs use them as [git dependencies](getting-started.md#natively) on the release's tag.

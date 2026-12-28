@@ -22,7 +22,7 @@ as a fork of [v86](https://github.com/copy/v86).
 | **Network** | HTTP, HTTPS and WebSockets go out through the page's `fetch()` or the native host. Other TCP can go through a WebSocket tunnel |
 | **Snapshots** | Save the whole machine and restore it later or somewhere else: saved natively, it resumes in a page |
 | **User mode** (experimental) | One Linux program with no kernel: Python, Node, Go, Java, Postgres and others run this way. See [User mode](docs/user-mode.md) |
-| **GPU** (experimental) | Guest programs run WebGPU compute shaders on the real GPU. See [GPU](docs/gpu.md) |
+| **GPU** (experimental) | Vulkan programs compute on the real GPU: through WebGPU in a page, through Metal, Vulkan, DX12 or GL natively. See [GPU](docs/gpu.md) |
 
 ## Quick start
 

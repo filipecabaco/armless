@@ -1,0 +1,21 @@
+[package]
+name = "armless-vulkan"
+version = "0.41.0"
+edition = "2021"
+publish = false
+description = "A Vulkan driver for armless guests: compute, on whatever GPU the host has, native or a browser's"
+license = "BSD-2-Clause"
+
+[lib]
+name = "vulkan_armless"
+# The guest loads the cdylib; the tests link the rlib
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+armless-gpu = { path = "../gpu", default-features = false }
+ash = { version = "0.38", default-features = false, features = ["std"] }
+naga = { version = "31", features = ["spv-in", "wgsl-out"] }
+
+[dev-dependencies]
+# The host's side, for the driver to be tested against without a guest
+armless-gpu = { path = "../gpu" }

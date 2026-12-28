@@ -18,7 +18,8 @@
 # lumis highlights the code, with a parser for each language the docs use. A block in another
 # language is plain text.
 Mix.install(
-  [{:mdex, "~> 0.16.0"}, {:mdex_native, "~> 0.5.0"}] ++
+  # (mdex_core 0.3.0 does not compile with mdex_native 0.5.0, which allows it)
+  [{:mdex, "~> 0.16.0"}, {:mdex_core, "~> 0.2.2"}, {:mdex_native, "~> 0.5.0"}] ++
     for(lang <- ~w(bash cpp html javascript json rust toml wgsl)a, do: {:"lumis_wasm_#{lang}", "~> 0.26"}),
   config: [mdex_native: [syntax_highlighter: :lumis]]
 )
@@ -51,7 +52,7 @@ defmodule Site.Build do
     {"speed", "Speed", "Use", "docs/speed.md",
      "How fast armless is natively and in a browser, and what makes a machine faster."},
     {"gpu", "GPU", "Use", "docs/gpu.md",
-     "WebGPU compute for guests: the visitor's GPU in a page, the computer's natively, and llama.cpp on it."},
+     "Vulkan programs on the real GPU: the visitor's in a page, the computer's natively. The driver, how it is tested, and llama.cpp on it."},
     {"how-it-works", "How it works", "Internals", "docs/how-it-works.md",
      "How armless runs arm64 programs: the interpreter, the JIT, memory, devices and snapshots."},
     {"user-mode", "User mode", "Internals", "docs/user-mode.md",
@@ -72,9 +73,10 @@ defmodule Site.Build do
   # machine on it. Its front matter has the title, the description (the page's claim, and its
   # share card's text), the script under site/static that drives the machine, the console pane's
   # name and the caption under the machine, and optionally `side`, the pane beside the console
-  # (site/templates/side/<side>.html.eex, metrics by default); its body is what the page says
-  # below the machine.
-  @examples ~w(trench-run convert-video native-snapshot fresh-randomness time-asleep no-kernel egress gpu)
+  # (site/templates/side/<side>.html.eex, metrics by default), or `stage`, a machine drawn some
+  # other way (site/templates/stage/<stage>.html.eex); its body is what the page says below the
+  # machine.
+  @examples ~w(trench-run gpu shader llama convert-video native-snapshot fresh-randomness time-asleep no-kernel egress)
 
   def run do
     out = Path.join(__DIR__, "_out")
@@ -145,7 +147,7 @@ defmodule Site.Build do
       raise "#{Path.relative_to_cwd(path)}: no #{key} in its front matter"
     end
 
-    {html, _toc} = body |> render() |> add_ids()
+    {html, _toc} = body |> render() |> diagrams(Path.expand("../docs", __DIR__)) |> add_ids()
 
     %{
       slug: slug,
@@ -157,6 +159,7 @@ defmodule Site.Build do
       pane: meta["pane"],
       caption: meta["caption"],
       side: Map.get(meta, "side", "metrics"),
+      stage: meta["stage"],
       html: html
     }
   end

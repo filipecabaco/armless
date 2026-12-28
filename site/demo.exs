@@ -8,6 +8,10 @@
 #   directory where tests/linux/build.sh and build-rootfs.sh put Image and busybox
 # - fs/: a filesystem with that busybox, for the user-mode examples (tests/fs's tools)
 # - py/ and ffmpeg/: Alpine's python3 and ffmpeg, with what they need, for theirs
+# - vulkan/ and llama/: Alpine's Vulkan loader with a drawing program (site/guest/shade), given
+#   SHADE, and with llama.cpp and a small model, for the GPU's. armless puts its Vulkan driver in as
+#   it starts. SHADE is site/guest/shade built for musl: `sh vulkan/guest/build.sh DIR musl shade`
+#   puts it into DIR/usr/bin
 # - native.bin.zst, given ARMLESS_RUN: the guest booted and saved by a native armless-run at its
 #   shell prompt, for the examples that restore it. Build armless-run from the release's tag, so
 #   the snapshot is the format the release's wasm reads.
@@ -22,15 +26,23 @@ Logger.configure(level: :info)
 
 defmodule Demo do
   @release "https://api.github.com/repos/filipecabaco/armless/releases/latest"
+  @armless ~w(armless.js armless.wasm armless-smp.wasm armless-gpu.js armless-vulkan-musl.so.zst)
   @xterm "https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0"
   @fit "https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0"
   # armless's limit; the page gives the machine as many of these as the device can spare (cpus.js)
   @max_cpus 8
   @memory_mb 256
   @cmdline "console=hvc0 quiet rdinit=/init"
-  @alpine "https://dl-cdn.alpinelinux.org/alpine/v3.22"
+  @alpine "https://dl-cdn.alpinelinux.org/alpine"
   @python ~w(python3 python3-pycache-pyc0)
   @ffmpeg ~w(ffmpeg)
+  # (Alpine 3.25: the first with llama.cpp's programs built for its Vulkan backend)
+  @vulkan ~w(vulkan-loader vulkan-tools glslang)
+  @llama ~w(vulkan-loader llama-completion libggml-vulkan libggml-cpu)
+  # Andrej Karpathy's stories15M (MIT, huggingface.co/karpathy/tinyllamas), as llama.cpp's own
+  # tests have it: 4 bits a weight
+  @model "https://huggingface.co/ggml-org/models-moved/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories15M-q4_0.gguf"
+  @model_sha256 "66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739"
   # Applets the user-mode examples call by name: each a link to busybox, as `busybox --install`
   # would make (the build can't run an arm64 busybox to ask it for its list)
   @applets ~w(sh ash cat date echo env free grep head hostname id kill ls mkdir od ps rm
@@ -43,12 +55,12 @@ defmodule Demo do
     File.mkdir_p!(out)
 
     # armless itself: as built from this checkout (ARMLESS_BUILD: a directory with armless.js,
-    # armless.wasm and armless-smp.wasm, as build-wasm.sh makes them, and armless-gpu.js), or as
-    # released
+    # armless.wasm and armless-smp.wasm, as build-wasm.sh makes them, armless-gpu.js, and the
+    # Vulkan driver for Alpine that vulkan/guest/package.sh makes), or as released
     version =
       case System.get_env("ARMLESS_BUILD") do
         dir when is_binary(dir) and dir != "" ->
-          for name <- ~w(armless.js armless.wasm armless-smp.wasm armless-gpu.js) do
+          for name <- @armless do
             save(out, name, File.read!(Path.join(dir, name)))
           end
 
@@ -58,7 +70,7 @@ defmodule Demo do
           release = get!(@release).body
           assets = Map.new(release["assets"], &{&1["name"], &1["browser_download_url"]})
 
-          for name <- ~w(armless.js armless.wasm armless-smp.wasm armless-gpu.js) do
+          for name <- @armless do
             url = Map.get(assets, name) || raise "#{release["tag_name"]} has no #{name}"
             save(out, name, get!(url, decode_body: false).body)
           end
@@ -78,15 +90,8 @@ defmodule Demo do
     image = File.read!(Path.join(kernel_dir, "Image"))
     save(out, "Image.gz", :zlib.gzip(image))
 
-    # ... and an initramfs: busybox, the init script and the trench run, and the GPU example's
-    # program when it was built (GPU_DEMO: site/guest/gpu.cpp compiled for the guest, pages.yml)
+    # ... and an initramfs: busybox, the init script and the trench run
     guest = Path.join(__DIR__, "guest")
-
-    gpu =
-      case System.get_env("GPU_DEMO") do
-        path when is_binary(path) and path != "" -> ["bin/gpu=" <> Path.expand(path)]
-        _ -> []
-      end
 
     {_, 0} =
       System.cmd(
@@ -97,16 +102,36 @@ defmodule Demo do
           "init=" <> Path.join(guest, "init"),
           "bin/busybox=" <> Path.join(kernel_dir, "busybox"),
           "bin/trench=" <> Path.join(guest, "trench"),
-          "usr/share/trench.awk=" <> Path.join(guest, "trench.awk")
-        ] ++ gpu ++ ["proc/", "mnt/", "sys/", "tmp/", "root/"]
+          "usr/share/trench.awk=" <> Path.join(guest, "trench.awk"),
+          "proc/", "mnt/", "sys/", "tmp/", "root/"
+        ]
       )
 
     IO.puts("demo: initrd.cpio #{File.stat!(Path.join(out, "initrd.cpio")).size} bytes")
 
     filesystem(root, out, Path.join(kernel_dir, "busybox"))
     busybox = Path.join(kernel_dir, "busybox")
-    python? = alpine_filesystem(root, out, busybox, "py", @python, ~w(sh cat echo ls))
-    ffmpeg? = alpine_filesystem(root, out, busybox, "ffmpeg", @ffmpeg, @applets)
+    python? = alpine_filesystem(root, out, busybox, "py", "v3.22", @python, ~w(sh cat echo ls))
+    ffmpeg? = alpine_filesystem(root, out, busybox, "ffmpeg", "v3.22", @ffmpeg, @applets)
+
+    vulkan? =
+      case System.get_env("SHADE") do
+        shade when is_binary(shade) and shade != "" ->
+          alpine_filesystem(root, out, busybox, "vulkan", "v3.25", @vulkan, @applets ++ ~w(vi sed), fn tree ->
+            File.cp!(shade, Path.join([tree, "usr", "bin", "shade"]))
+            File.chmod!(Path.join([tree, "usr", "bin", "shade"]), 0o755)
+            File.cp_r!(Path.join([guest, "shade", "shaders"]), Path.join(tree, "root"))
+          end)
+
+        _ ->
+          false
+      end
+
+    llama? =
+      alpine_filesystem(root, out, busybox, "llama", "v3.25", @llama, @applets, fn tree ->
+        File.mkdir_p!(Path.join(tree, "models"))
+        File.write!(Path.join([tree, "models", "stories.gguf"]), model())
+      end)
 
     native? =
       case rest do
@@ -125,7 +150,8 @@ defmodule Demo do
         native: native?,
         python: python?,
         ffmpeg: ffmpeg?,
-        gpu: gpu != []
+        vulkan: vulkan?,
+        llama: llama?
       })
     )
 
@@ -226,7 +252,8 @@ defmodule Demo do
   # The same files for both machines: the one with no kernel runs /usr/bin/python3 from it, and
   # the one that boots Linux mounts it over 9p and runs the same file (site/guest/init).
   # The video converter's (examples/convert-video) is Alpine's ffmpeg the same way.
-  defp alpine_filesystem(root, out, busybox, name, wanted, applets) do
+  # `release` is Alpine's, and `more` adds to the tree what is not a package's.
+  defp alpine_filesystem(root, out, busybox, name, release, wanted, applets, more \\ fn _ -> :ok end) do
     tree = Path.join(System.tmp_dir!(), "armless-site-#{name}-#{System.unique_integer([:positive])}")
     File.rm_rf!(tree)
 
@@ -234,17 +261,18 @@ defmodule Demo do
       # Both repositories' indexes, main's first: what both provide comes from there
       index =
         for repo <- ~w(main community),
-            package <- Alpine.index(get!("#{@alpine}/#{repo}/aarch64/APKINDEX.tar.gz", decode_body: false).body),
+            package <- Alpine.index(get!("#{@alpine}/#{release}/#{repo}/aarch64/APKINDEX.tar.gz", decode_body: false).body),
             do: Map.put(package, :repo, repo)
 
       repos = Map.new(index, &{&1["P"], &1.repo})
       packages = Alpine.resolve(index, wanted)
 
       for {package, version} <- packages do
-        Alpine.extract(get!("#{@alpine}/#{repos[package]}/aarch64/#{package}-#{version}.apk", decode_body: false).body, tree)
+        Alpine.extract(get!("#{@alpine}/#{release}/#{repos[package]}/aarch64/#{package}-#{version}.apk", decode_body: false).body, tree)
       end
 
       busybox_tree(tree, busybox, ~w(bin etc root tmp proc dev sys), applets)
+      more.(tree)
       blobs = pack(root, tree, Path.join(out, name))
       names = Enum.map_join(packages, " ", fn {n, v} -> "#{n}-#{v}" end)
       IO.puts("demo: #{name}/ #{blobs} blobs (#{names})")
@@ -257,6 +285,13 @@ defmodule Demo do
     after
       File.rm_rf!(tree)
     end
+  end
+
+  defp model do
+    body = get!(@model, decode_body: false).body
+    sum = Base.encode16(:crypto.hash(:sha256, body), case: :lower)
+    if sum != @model_sha256, do: raise("the model's checksum is #{sum}")
+    body
   end
 
   defp save(out, name, body) do

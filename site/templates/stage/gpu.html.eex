@@ -1,0 +1,28 @@
+<%!-- One Vulkan program, natively and in this tab (gpu.js): the native run's last frame beside
+    this one's, what the page found comparing them, and what vulkaninfo says in both --%>
+<div class="demo" data-machine="gpu">
+  <section class="machine twin" id="machine" aria-label="A Vulkan program, natively and in this tab">
+    <div class="pane">
+      <div class="pane-bar"><span class="pane-name">natively</span><span class="pane-note end">recorded on an Apple M5 Pro</span></div>
+      <img class="view" data-native src="/gpu-native.png<%= @v %>" width="640" height="400" alt="A room with a red and a green wall, a mirror ball and a blue ball, as drawn natively">
+    </div>
+    <div class="pane">
+      <div class="pane-bar"><span class="pane-name">in this tab</span><span class="end"><span data-part="status" class="status" role="status" data-state="off"><%= if @demo?, do: "needs JavaScript", else: "not in this build" %></span></span></div>
+      <canvas class="view" width="640" height="400" role="img" aria-label="The same room, as the program in this tab draws it"></canvas>
+    </div>
+    <div class="twin-below">
+      <p class="note" data-verdict aria-live="polite">The program compiles its shader, then draws the same 60 frames. The page compares the last one.</p>
+      <div class="twin-keys"><button type="button" class="btn" data-again disabled>draw the 60 again</button><button type="button" class="btn btn-primary" data-live disabled>keep it running</button></div>
+      <ul class="cpus meters" data-meters></ul>
+    </div>
+    <div class="pane">
+      <div class="pane-bar"><span class="pane-name">vulkaninfo, natively</span><span class="pane-note end">recorded</span></div>
+      <pre class="info" data-info-native tabindex="0"></pre>
+    </div>
+    <div class="pane">
+      <div class="pane-bar"><span class="pane-name">vulkaninfo, in this tab</span></div>
+      <pre class="info" data-info tabindex="0">waiting for the machine</pre>
+    </div>
+  </section>
+  <p class="caption"><%= @caption %></p>
+</div>

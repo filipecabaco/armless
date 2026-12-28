@@ -125,6 +125,17 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/webgpu" --no-save --no-audit --no-fund webgpu@0.6.2
           WEBGPU_MODULE="$RUNNER_TEMP/webgpu/node_modules/webgpu/index.js" ARMLESS_GPU_TEST_REQUIRE=1 node --test tests/js/gpu.test.mjs
+      # The Vulkan driver's tests again (they ran on wgpu with the workspace's), now on WebGPU: Dawn
+      # refuses shaders wgpu takes
+      - name: Vulkan driver on Dawn
+        run: |
+          WEBGPU_MODULE="$RUNNER_TEMP/webgpu/node_modules/webgpu/index.js" node tests/js/gpu-server.mjs 7071 &
+          server=$!
+          trap 'kill $server' EXIT
+          up=
+          for _ in $(seq 50); do (echo > /dev/tcp/127.0.0.1/7071) 2>/dev/null && { up=1; break; }; sleep 0.2; done
+          [ -n "$up" ] || { echo "gpu-server.mjs did not come up"; exit 1; }
+          ARMLESS_GPU=127.0.0.1:7071 cargo test --release -p armless-vulkan --test driver
       - uses: actions/upload-artifact@v7
         with:
           name: armless-web
@@ -361,6 +372,22 @@ jobs:
         run: |
           cargo clippy --release --all-targets --features hypervisor --workspace
           cargo test --release --features hypervisor --workspace
+
+  # The Vulkan driver for guests, as release.yml packs it, so that a release doesn't fail on it
+  driver:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Pack the Vulkan driver for musl and glibc guests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --quiet ziglang==0.17.1
+          rustup target add aarch64-unknown-linux-musl aarch64-unknown-linux-gnu
+          ZIG="$RUNNER_TEMP/zig/bin/python -m ziglang" sh vulkan/guest/package.sh "$RUNNER_TEMP/driver"
+          for libc in musl gnu; do
+            tar tzf "$RUNNER_TEMP/driver/armless-vulkan-$libc.tar.gz" | grep -qx usr/lib/libvulkan_armless.so
+            zstd -t "$RUNNER_TEMP/driver/armless-vulkan-$libc.so.zst"
+          done
 
   difftest:
     needs: packages

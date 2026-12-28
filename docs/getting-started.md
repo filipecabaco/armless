@@ -21,6 +21,7 @@ belong together, so always take all of them from one release:
 | `armless.wasm` | the machine, with one CPU |
 | `armless-smp.wasm` | the machine with several CPUs, if you want more than one |
 | `armless-gpu.js` | [the GPU](gpu.md), if the guest needs it |
+| `armless-vulkan-musl.so.zst`, `armless-vulkan-gnu.so.zst` | the Vulkan driver armless puts into a guest that uses the GPU |
 
 ```sh
 gh release download -R filipecabaco/armless -p armless-web.tar.gz
@@ -82,9 +83,9 @@ crates.io:
 
 ```toml
 [dependencies]
-armless = { git = "https://github.com/filipecabaco/armless", tag = "armless-v0.40.1" }
+armless = { git = "https://github.com/filipecabaco/armless", tag = "armless-v0.41.0" }
 # only for user mode
-armless-user = { git = "https://github.com/filipecabaco/armless", tag = "armless-v0.40.1" }
+armless-user = { git = "https://github.com/filipecabaco/armless", tag = "armless-v0.41.0" }
 ```
 
 ## A filesystem

@@ -1,0 +1,15 @@
+#version 450
+// 8-bit and 16-bit numbers in buffers, which WGSL has not
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { int8_t a[]; };
+layout(std430, binding = 1) readonly buffer B { uint16_t b[]; };
+layout(std430, binding = 2) writeonly buffer C { int16_t c[]; };
+layout(std430, binding = 3) writeonly buffer D { uint8_t d[]; };
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  c[i] = int16_t(int(a[i]) * 3 - 7);
+  d[i] = uint8_t(uint(b[i]) >> 4);
+}

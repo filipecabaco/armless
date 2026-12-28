@@ -23,6 +23,17 @@ Which file to open to change something, and which tests cover it. Each module st
 | Hardware virtualisation | `cpu/hw.rs`, `cpu/hv.rs` (macOS), `cpu/kvm.rs` (Linux) |
 | The browser build | `wasm.rs`, `heap.rs`, `js/armless.js` |
 
+## The GPU
+
+| To change | Look in |
+|---|---|
+| The Vulkan driver: its functions, memory and submissions | `vulkan/src/api.rs`, `vulkan/src/device.rs`, its connection `vulkan/src/link.rs` |
+| How its shaders become WGSL | `vulkan/src/shader/` (naga, and what WGSL cannot say: `words.rs`, `tidy.rs`) |
+| Putting the driver into a guest | `install_vulkan_driver` in `src/vm.rs`, `_vulkan_driver` in `js/armless.js`, `gpu/src/driver.rs`, `vulkan/guest/package.sh` |
+| The protocol, and the native host | `gpu/src/wire.rs`, `gpu/src/server.rs` |
+| The host in a page | `js/armless-gpu.js` |
+| The C++ header for programs with no Vulkan | `gpu/guest/include/webgpu/webgpu_cpp.h` |
+
 ## User mode (`user/src/`): a Linux program with no kernel
 
 | System calls / feature | Look in |
@@ -65,6 +76,8 @@ Which file to open to change something, and which tests cover it. Each module st
 | `tests/difftest/` (CI) | single instructions against qemu, natively and through the wasm JIT: int, fp, simd, ldst, crypto, lse |
 | `tests/linux/`, `tests/js/` (CI) | Linux userspace in the machine, the browser build |
 | `tests/js/*.test.mjs` (CI, `node --test`) | `armless.js`'s user-mode API on the wasm build, with programs as machine code (`tests/js/prog.mjs`, the twin of `user/tests/prog/`) |
+| `vulkan/tests/driver.rs` (CI, on wgpu and on Dawn) | the Vulkan driver as a program uses it, against answers worked out on the CPU |
+| `vulkan/tests/khronos/run.exs` | Khronos's own tests on the driver, against `known.txt` |
 | `user/tests/exec.rs` | programs as aarch64 machine code: exec, files, memory, signals, the terminal |
 | `user/tests/kernel.rs` | what services rely on: ids, processes, /proc, locks, shared memory, saved and restored processes |
 | `user/tests/procfs.rs` | /proc and /sys as top, free, uptime and runtimes read them: CPU time, load, uptime, maps, auxv, fd and task directories |

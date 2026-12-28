@@ -1,0 +1,15 @@
+#version 450
+// Layouts WGSL has no way to say: numbers 16 bytes apart, a matrix by rows, a number in a vector's
+// padding; and an array of buffers, in a set past the fourth
+layout(local_size_x = 1) in;
+layout(std140, set = 0, binding = 0) uniform U { int far[4]; layout(row_major) mat3x2 m; vec3 v; float after; } u;
+layout(std430, set = 5, binding = 7) readonly buffer B { uint b[]; } many[2];
+layout(std140, set = 0, binding = 1) buffer O { layout(row_major) mat3x2 m; int far[4]; float after; uint sum; uint size; } o;
+void main() {
+  o.m = u.m * 2.0;
+  o.m[2][1] += 1.0;
+  for (int i = 0; i < 4; i++) o.far[i] = u.far[3 - i];
+  o.after = u.after + u.v.z;
+  o.sum = many[0].b[3] * 100u + many[1].b[3];
+  o.size = many[1].b.length();
+}

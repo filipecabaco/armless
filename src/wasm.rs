@@ -728,6 +728,25 @@ pub unsafe extern "C" fn armless_fs_load(ptr: u32, len: u32) -> i32 {
     status(vm().board.load_filesystem(slice(ptr, len)))
 }
 
+/// Which build of the Vulkan driver the guest's programs can load: 1 for musl, 2 for glibc, 0 for none.
+#[no_mangle]
+pub extern "C" fn armless_guest_libc() -> u32 {
+    match vm().board.guest_libc() {
+        None => 0,
+        Some(crate::vm::GuestLibc::Musl) => 1,
+        Some(crate::vm::GuestLibc::Gnu) => 2,
+    }
+}
+
+/// Put the Vulkan driver (zstd or raw) into the guest's filesystem, before it starts. Returns 0 or -1.
+///
+/// # Safety
+/// `ptr` must reference `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn armless_vulkan_driver(ptr: u32, len: u32) -> i32 {
+    status(vm().board.install_vulkan_driver(slice(ptr, len)))
+}
+
 /// Provide a blob (zstd or raw). Returns 0 or -1.
 ///
 /// # Safety

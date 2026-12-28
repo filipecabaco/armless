@@ -11,8 +11,8 @@ name: Site
 # 6.18, as ci.yml's: 6.10 and later take a VM generation ID from the device tree, which the
 # fresh-randomness example shows) and busybox are built the way ci.yml's linux job builds its own
 # (tests/linux/build.sh, build-rootfs.sh), and cached. site/demo.exs packs the initramfs
-# (site/guest), the user-mode examples' filesystem, and the race's (Alpine's python3, from its
-# packages). If any of that fails the site still deploys, and the pages say what is not in it.
+# (site/guest), the user-mode examples' filesystem, and those of Alpine's packages: python3, ffmpeg,
+# llama.cpp and Vulkan's loader. If any of that fails the site still deploys, and the pages say what is not in it.
 #
 # A pull request that touches the site, the docs, the guest or armless only builds and tests it,
 # so a broken build shows up before it reaches main. The tests are site/test: the CPU count for a
@@ -35,6 +35,7 @@ on:
       - "user/**"
       - "js/**"
       - "gpu/**"
+      - "vulkan/**"
       - "build-wasm.sh"
       - "Readme.md"
       - "Cargo.toml"
@@ -109,19 +110,20 @@ jobs:
           cp js/armless.js js/armless-gpu.js build/armless.wasm build/armless-smp.wasm "$RUNNER_TEMP/armless/"
           echo "bin=$PWD/build/release/armless-run" >> "$GITHUB_OUTPUT"
           echo "version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1) (${GITHUB_SHA::7})" >> "$GITHUB_OUTPUT"
-      # The GPU example's program (site/guest/gpu.cpp): static for the guest against gpu/guest's
-      # WebGPU header, cross-compiled with Zig as gpu/guest/build-llama.sh does
-      - name: Build the GPU example's guest program
+      # What the GPU examples need besides Alpine's packages, linked with Zig: the drawing program
+      # (site/guest/shade), and the Vulkan driver that armless.js puts into the guest
+      - name: Build the Vulkan driver and the GPU examples' program
         run: |
           python3 -m venv "$RUNNER_TEMP/zig"
           "$RUNNER_TEMP/zig/bin/pip" install --quiet ziglang==0.17.1
-          "$RUNNER_TEMP/zig/bin/python" -m ziglang c++ -target aarch64-linux-musl -O2 -s -static -std=c++17 -Wall -Wextra \
-            -I gpu/guest/include site/guest/gpu.cpp -o "$RUNNER_TEMP/gpu"
+          rustup target add aarch64-unknown-linux-musl
+          ZIG="$RUNNER_TEMP/zig/bin/python -m ziglang" sh vulkan/guest/build.sh "$RUNNER_TEMP/vulkan" musl shade
+          zstd -q -19 "$RUNNER_TEMP/vulkan/usr/lib/libvulkan_armless.so" -o "$RUNNER_TEMP/armless/armless-vulkan-musl.so.zst"
       - name: Put the machines together
         env:
           ARMLESS_BUILD: ${{ runner.temp }}/armless
           ARMLESS_VERSION: ${{ steps.native.outputs.version }}
-          GPU_DEMO: ${{ runner.temp }}/gpu
+          SHADE: ${{ runner.temp }}/vulkan/usr/bin/shade
         run: elixir site/demo.exs build-linux ${{ steps.native.outputs.bin }}
       - uses: actions/setup-node@v7
         with:
@@ -139,12 +141,16 @@ jobs:
             exit 0
           fi
           for n in 1 2 4 8; do node site/test/guest.mjs site/static/demo $n; done
-      - name: Test the examples' machines (native snapshot, fresh randomness, user mode, time asleep, egress, the race, ffmpeg)
+      # The GPU's run on Dawn over Mesa's software Vulkan, as in ci.yml
+      - name: Test the examples' machines (native snapshot, fresh randomness, user mode, time asleep, egress, the race, ffmpeg, the GPU's)
+        env:
+          WEBGPU_MODULE: ${{ runner.temp }}/webgpu/node_modules/webgpu/index.js
         run: |
           if [ ! -f site/static/demo/config.json ]; then
             echo "::warning::the machines were not put together; nothing to test"
             exit 0
           fi
+          npm install --prefix "$RUNNER_TEMP/webgpu" --no-save --no-audit --no-fund webgpu@0.6.2
           node site/test/examples.mjs site/static/demo
       - name: Test the site (docs cutting, trench.awk) and its server (routes, old addresses, headers)
         run: |
@@ -173,6 +179,11 @@ jobs:
           if [ ! -d site/_out/static/demo/ffmpeg ]; then
             echo "::warning::no ffmpeg filesystem; the converter says so"
           fi
+          for name in vulkan llama; do
+            if [ ! -d "site/_out/static/demo/$name" ]; then
+              echo "::warning::no $name filesystem; its examples say so"
+            fi
+          done
       # What the deploy job adds to the checkout of site/
       - uses: actions/upload-artifact@v7
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'

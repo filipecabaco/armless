@@ -1,0 +1,10 @@
+#version 450
+// Reads one binding and writes another, which the test makes the same memory
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { uint a[]; };
+layout(std430, binding = 1) buffer B { uint b[]; };
+layout(std430, binding = 2) buffer C { uint c[]; };
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  c[i] = a[i] + b[i];
+}

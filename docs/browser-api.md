@@ -33,6 +33,7 @@ Where an option takes a file it can be a URL or bytes.
 | `cpus` | 1 | how many CPUs. More than one needs a [cross-origin isolated page](getting-started.md#more-than-one-cpu) |
 | `console` | on | the virtio console (`hvc0`) |
 | `network` | off | a network card: `true`, or [its options](#network-options) |
+| `gpu` | off | the visitor's GPU for the guest's Vulkan programs: `true`, or [its options](#the-gpu). Needs `armless-gpu.js` |
 | `mac` | | its MAC address, `"aa:bb:cc:dd:ee:ff"` |
 | `free_page_reporting` | off | zeroes memory the guest frees, so snapshots leave it out. The guest's kernel needs `CONFIG_VIRTIO_BALLOON` and `CONFIG_PAGE_REPORTING` |
 | `autostart` | on | run as soon as it is set up. Off, call `run()` |
@@ -229,6 +230,16 @@ vm.on("tcp-connection", (conn) => {
 ```
 
 A slow receiver slows the guest down. armless doesn't pile up its data in the page.
+
+## The GPU
+
+With `gpu` on and `armless-gpu.js` loaded after `armless.js`, the guest's Vulkan programs compute on the visitor's GPU, through WebGPU:
+
+```js
+const vm = new Armless({ wasm: "armless.wasm", filesystem, user, gpu: { max_memory: 1 << 30 } });
+```
+
+armless puts its Vulkan driver into the guest's filesystem before the program starts. [GPU](gpu.md#in-a-page) lists the options.
 
 ## Jobs
 

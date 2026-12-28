@@ -1,0 +1,11 @@
+[package]
+name = "shade"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "The site's Vulkan program: draws a GLSL shader, again each time its file is saved"
+license = "BSD-2-Clause"
+
+[dependencies]
+# Vulkan as any program has it: through the system's loader
+ash = { version = "0.38", default-features = false, features = ["std", "loaded"] }

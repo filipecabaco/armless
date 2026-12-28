@@ -1,0 +1,4 @@
+{
+  "file_format_version": "1.0.0",
+  "ICD": { "library_path": "/usr/lib/libvulkan_armless.so", "api_version": "1.2.0" }
+}

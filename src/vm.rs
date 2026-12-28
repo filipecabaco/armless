@@ -85,6 +85,28 @@ fn make_dirs<'a>(
 /// A file's path and contents.
 pub type FileContents = (String, Vec<u8>);
 
+/// The C library of a guest's programs, which its Vulkan driver has to be built for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestLibc {
+    Musl,
+    Gnu,
+}
+
+impl GuestLibc {
+    /// As Rust's targets call it, and the driver's files: `armless-vulkan-musl.so.zst`.
+    pub fn name(self) -> &'static str {
+        match self {
+            GuestLibc::Musl => "musl",
+            GuestLibc::Gnu => "gnu",
+        }
+    }
+}
+
+/// Where the guest's Vulkan loader finds the driver, and the file that names it to the loader.
+const VULKAN_DRIVER: &str = "/usr/lib/libvulkan_armless.so";
+const VULKAN_ICD: &str = "/usr/share/vulkan/icd.d/armless.json";
+const VULKAN_ICD_JSON: &[u8] = include_bytes!("../vulkan/guest/armless.json");
+
 /// The devices and everything a host does with them.
 pub struct Board {
     pub io: Io,
@@ -287,6 +309,52 @@ impl Board {
             return Err(format!("{path}: errno {}: {n} of {} bytes written", fs::ENOSPC, data.len()));
         }
         Ok(())
+    }
+
+    /// The C library in the guest's filesystem: None without a filesystem, or one that has neither
+    /// glibc nor musl (its programs are static, and can load no driver).
+    pub fn guest_libc(&self) -> Option<GuestLibc> {
+        // glibc by its library and not its loader, which Alpine's gcompat has too. (A lookup follows
+        // no links on the way, so /lib is named both as a folder and as a link to usr/lib)
+        const GNU: [&str; 6] = [
+            "/usr/lib/aarch64-linux-gnu/libc.so.6",
+            "/lib/aarch64-linux-gnu/libc.so.6",
+            "/usr/lib64/libc.so.6",
+            "/lib64/libc.so.6",
+            "/usr/lib/libc.so.6",
+            "/lib/libc.so.6",
+        ];
+        const MUSL: [&str; 2] = ["/lib/ld-musl-aarch64.so.1", "/usr/lib/ld-musl-aarch64.so.1"];
+        self.with_fs(|fs| {
+            let has = |paths: &[&str]| paths.iter().any(|p| fs.lookup_path(p).is_some());
+            if has(&GNU) {
+                Some(GuestLibc::Gnu)
+            } else if has(&MUSL) {
+                Some(GuestLibc::Musl)
+            } else {
+                None
+            }
+        })
+        .flatten()
+    }
+
+    /// Put armless's Vulkan driver (zstd or raw, for this guest's `guest_libc`) where the guest's
+    /// Vulkan loader looks, in place of one that is there: before the guest starts, as with
+    /// `fs_write_file`. It counts in no write limit (`set_fs_write_limit`).
+    pub fn install_vulkan_driver(&self, driver: &[u8]) -> Result<(), String> {
+        let raw = match crate::zstd::is_zstd(driver) {
+            true => crate::zstd::decompress(driver).ok_or("the Vulkan driver: corrupt zstd data")?,
+            false => driver.to_vec(),
+        };
+        if !raw.starts_with(b"\x7fELF") {
+            return Err("the Vulkan driver is not a library".into());
+        }
+        let budget = self.with_fs(|fs| fs.pause_budget()).flatten();
+        let done = self
+            .fs_write_file(VULKAN_DRIVER, &raw, 0o755)
+            .and_then(|()| self.fs_write_file(VULKAN_ICD, VULKAN_ICD_JSON, 0o644));
+        self.with_fs(|fs| fs.resume_budget(budget));
+        done
     }
 
     /// Make a directory in the guest's filesystem from the host, with its parents, as `mkdir -p`
@@ -1757,6 +1825,34 @@ mod host_fs_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The driver goes in for the guest's own C library, over an older one and past a write limit.
+    #[test]
+    fn a_guest_is_given_the_vulkan_driver_for_its_libc() {
+        let guest = |files: &[&str]| {
+            let devices = crate::dev::DeviceConfig { fs_tag: Some("host9p".into()), ..Default::default() };
+            let config = Config { memory_size: 16 << 20, devices, ..Default::default() };
+            let (vm, _) = crate::runner::new_vm(config).unwrap();
+            files.iter().for_each(|f| vm.board.fs_write_file(f, b"x", 0o755).unwrap());
+            vm
+        };
+        assert_eq!(guest(&["/bin/static"]).board.guest_libc(), None);
+        // Alpine's gcompat has glibc's loader, and Debian's musl package has musl's
+        let alpine = guest(&["/lib/ld-musl-aarch64.so.1", "/lib/ld-linux-aarch64.so.1", VULKAN_DRIVER]);
+        assert_eq!(alpine.board.guest_libc(), Some(GuestLibc::Musl));
+        let debian = guest(&["/lib/ld-musl-aarch64.so.1", "/usr/lib/aarch64-linux-gnu/libc.so.6"]);
+        assert_eq!(debian.board.guest_libc(), Some(GuestLibc::Gnu));
+
+        let driver = [b"\x7fELF".to_vec(), vec![7; 100_000]].concat();
+        assert!(alpine.board.set_fs_write_limit(Some(10)));
+        alpine.board.install_vulkan_driver(&driver).unwrap();
+        assert_eq!(alpine.board.read_file(VULKAN_DRIVER).unwrap(), driver);
+        assert_eq!(alpine.board.read_file(VULKAN_ICD).unwrap(), VULKAN_ICD_JSON);
+        let budget = alpine.board.fs_write_budget().unwrap();
+        assert_eq!((budget.limit, budget.used()), (10, 0));
+        assert!(alpine.board.fs_write_file("/new", b"more than the limit", 0o644).is_err());
+        assert!(alpine.board.install_vulkan_driver(b"<html>").is_err());
+    }
 
     /// A snapshot header for a machine of `ram` bytes and one CPU, declaring `meta` bytes of state.
     fn header(ram: usize, meta: u64) -> Vec<u8> {

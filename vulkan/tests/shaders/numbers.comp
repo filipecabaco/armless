@@ -1,0 +1,23 @@
+#version 450
+// Operations whose operands' types do not say what they are, or that WGSL has not
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) readonly buffer A { int a[4]; float f[4]; };
+layout(std430, binding = 1) buffer B { uint r[]; };
+void main() {
+  int high, low;
+  imulExtended(a[0], a[1], high, low);
+  r[0] = uint(high);
+  r[1] = uint(low);
+  uint carry;
+  r[2] = uaddCarry(uint(a[0]), uint(a[0]), carry);
+  r[3] = carry;
+  r[4] = uint(bitCount(uint(a[0])));
+  r[5] = uint(findLSB(uint(a[2])));
+  r[6] = uint(isnan(f[0])) + 2u * uint(isinf(f[1])) + 4u * uint(isnan(f[2])) + 8u * uint(isinf(f[2]));
+  int e;
+  r[7] = floatBitsToUint(frexp(f[2], e));
+  r[8] = uint(e);
+  r[9] = floatBitsToUint(tanh(f[2] * 10));
+  r[10] = floatBitsToUint(reflect(f[2], 2.0));
+  r[11] = floatBitsToUint(outerProduct(vec2(f[2], 1), vec2(2, 3))[1].x);
+}
