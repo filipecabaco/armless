@@ -36,6 +36,14 @@ defmodule Site.Build do
      "Get armless into a page or a native program, make a filesystem for it, and build it."},
     {"usage", "Using armless", "Start", "docs/usage.md",
      "Examples of armless in a page, on the command line and from Rust: boot Linux, run a program, save and resume, network, GPU."},
+    {"programs", "Run any program", "Guides", "docs/guides/programs.md",
+     "From a package to a web page and your terminal: make the filesystem, run the program, pass files in and out."},
+    {"media", "Media", "Guides", "docs/guides/media.md",
+     "Convert video, sound and pictures in a page or natively, with ffmpeg and ImageMagick."},
+    {"data", "Data", "Guides", "docs/guides/data.md",
+     "Query CSV files with SQLite and pandas, start pandas from a snapshot, and run Postgres."},
+    {"documents", "Documents", "Guides", "docs/guides/documents.md",
+     "Convert documents with pandoc, read text from pictures with Tesseract, and work with PDFs in Ghostscript."},
     {"browser-api", "Browser API", "Use", "docs/browser-api.md",
      "Options, events and calls of the armless.js Armless class."},
     {"native-api", "Native API", "Use", "docs/native-api.md",
@@ -66,7 +74,7 @@ defmodule Site.Build do
   # name and the caption under the machine, and optionally `side`, the pane beside the console
   # (site/templates/side/<side>.html.eex, metrics by default); its body is what the page says
   # below the machine.
-  @examples ~w(trench-run native-snapshot fresh-randomness time-asleep no-kernel egress gpu)
+  @examples ~w(trench-run convert-video native-snapshot fresh-randomness time-asleep no-kernel egress gpu)
 
   def run do
     out = Path.join(__DIR__, "_out")
@@ -276,7 +284,7 @@ defmodule Site.Build do
 
       """
       <figure class="bars"#{id}>
-      #{Enum.map_join(groups(table), "\n", &group(&1, unit, name))}
+      #{Enum.map_join(groups(table), "\n", &group(&1, unit))}
       <figcaption>#{caption}#{if length(groups(table)) > 1, do: " Each group has its own scale."}</figcaption>
       <details><summary>As a table</summary>#{table}</details>
       </figure>\
@@ -299,16 +307,15 @@ defmodule Site.Build do
     end
   end
 
-  # The brightest bar is the first, but the newest release on the landing page
-  defp group({title, bars}, unit, name) do
-    tone = if name == "landing", do: &(length(bars) - 1 - &1), else: &rem(&1, 3)
+  # The brightest bar is the first
+  defp group({title, bars}, unit) do
     most = bars |> Enum.map(fn {_, v} -> number(v) end) |> Enum.max()
 
     items =
       for {{name, value}, i} <- Enum.with_index(bars) do
         label = if unit != "" and value =~ ~r/^[\d.,]+$/, do: "#{value} #{unit}", else: value
         width = Float.round(100 * number(value) / most, 2)
-        ~s(<li><span class="bar-name">#{name}</span><span class="bar-track"><span class="bars-fill tone-#{tone.(i)}" style="width:#{width}%"></span></span><span class="bar-value">#{label}</span></li>)
+        ~s(<li><span class="bar-name">#{name}</span><span class="bar-track"><span class="bars-fill tone-#{rem(i, 3)}" style="width:#{width}%"></span></span><span class="bar-value">#{label}</span></li>)
       end
 
     ~s(<div class="bars-group"><p>#{title}</p><ul>#{items}</ul></div>)

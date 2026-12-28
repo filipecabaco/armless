@@ -60,6 +60,7 @@ The same pages are at [armless.dev/docs](https://armless.dev/docs).
 |---|---|
 | install it and start a first machine | [Getting started](docs/getting-started.md) |
 | copy an example | [Using armless](docs/usage.md) |
+| run ffmpeg, SQLite, pandas, pandoc or another program | [Run any program](docs/guides/programs.md), [Media](docs/guides/media.md), [Data](docs/guides/data.md), [Documents](docs/guides/documents.md) |
 | look up an option, event or call | [Browser API](docs/browser-api.md), [Native API](docs/native-api.md) |
 | make a machine faster | [Speed](docs/speed.md) |
 | compute on the GPU | [GPU](docs/gpu.md) |

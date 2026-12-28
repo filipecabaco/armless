@@ -2199,4 +2199,6 @@ mod docs {
     struct Usage;
     #[doc = include_str!("../../docs/native-api.md")]
     struct NativeApi;
+    #[doc = include_str!("../../docs/guides/programs.md")]
+    struct Programs;
 }

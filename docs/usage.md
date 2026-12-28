@@ -199,6 +199,9 @@ armless-exec --fs site --stop-after "ready" --save snap server
 armless-exec --fs site --restore snap
 ```
 
+To open a snapshot from `armless-exec` in a page, use the same `memory_mb` and add `console: false`: `armless-exec` has no
+console device, and a page's machine has one unless told otherwise.
+
 ## Give the guest a network
 
 The guest gets DHCP, DNS and ping from armless. Its HTTP and HTTPS requests are made by the page or the

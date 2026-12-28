@@ -56,7 +56,7 @@
 
   <section class="band speed" id="speed" aria-labelledby="speed-h">
     <h2 id="speed-h">Compiled as it runs</h2>
-    <p>Hot arm64 code becomes WebAssembly, SIMD included, and a restored machine compiles what it needs before you ask. The same commands on the last two releases, in Chrome on two CPUs:</p>
+    <p>Hot arm64 code becomes WebAssembly, SIMD included, and a restored machine compiles what it needs before you ask. Running Python with no kernel, a page keeps up with armless on the computer itself:</p>
     <%= @landing.chart %>
     <p><a href="/docs/speed">How fast it is, and how to make a machine faster</a></p>
   </section>

@@ -10,6 +10,8 @@
 //   past it, and keeps its time left when told nothing
 // - egress: allow() is asked for each request, and a refused one is a 502 in the guest (a private
 //   address, so nothing leaves this machine)
+// - convert-video: ffmpeg makes a clip, a file goes in through a job's stdin, and a GIF comes out
+//   through another's stdout
 // - gpu: the guest's WebGPU program runs, and with no GPU answering gpu.internal says so
 //
 //   node site/test/examples.mjs [DEMO_DIR]
@@ -143,6 +145,46 @@ if (config.gpu) {
   });
 } else {
   console.log("skip: gpu (no GPU example program in this build)");
+}
+
+if (config.ffmpeg) {
+  await example("convert-video: a clip goes in through a job's stdin, and a GIF of it comes out", async () => {
+    const cwd = "/root";
+    const ffenv = ["PATH=/usr/bin:/bin", "HOME=/root", "PS1=~ # "];
+    const m = await machine({
+      memory_mb: 512,
+      filesystem: { json: at("ffmpeg/filesystem.json"), baseurl: at("ffmpeg/blobs") + "/" },
+      user: { argv: ["sh"], env: ffenv, cwd },
+    });
+    await m.wait(/# $/m, "a prompt");
+    const run = async (argv, input) => {
+      const job = await m.vm.spawn({ argv, env: ffenv, cwd });
+      if (input) job.write(input);
+      job.closeInput();
+      const out = [];
+      for (;;) {
+        const { stdout, exit } = job.poll();
+        out.push(Buffer.from(stdout));
+        if (exit !== null) {
+          job.release();
+          if (exit !== 0) throw new Error(`${argv.join(" ")} ended with ${exit}`);
+          return Buffer.concat(out);
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+    m.type("ffmpeg -nostdin -loglevel error -y -f lavfi -i testsrc2=size=160x90:rate=10 -t 1 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -f mp4 clip; echo RC=$?\n");
+    await m.wait(/^RC=0/m, "the clip");
+    const clip = await run(["cat", "clip"]);
+    await run(["sh", "-c", "cat > in"], clip);
+    m.type('ffmpeg -nostdin -loglevel error -y -i in -t 5 -vf "fps=10,scale=320:-2" out.gif; echo GIF=$?\n');
+    await m.wait(/^GIF=0/m, "the GIF");
+    const gif = await run(["cat", "out.gif"]);
+    if (gif.subarray(0, 6).toString("latin1") !== "GIF89a") throw new Error(`not a GIF: ${gif.length} bytes`);
+    m.vm.destroy();
+  });
+} else {
+  console.log("skip: convert-video (no ffmpeg filesystem in this build)");
 }
 
 if (config.python) {

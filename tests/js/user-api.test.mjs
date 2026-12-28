@@ -25,7 +25,10 @@ const TCGETS = 0x5401;
 const WNOHANG = 1;
 const ENOTTY = 25;
 const ECHILD = 10;
+const CLOCK_REALTIME = 0;
 const CLOCK_MONOTONIC = 1;
+/** How often the wall clock program reads it, all within a few milliseconds */
+const READINGS = 50;
 /** How long the clock program sleeps between its two readings of the monotonic clock */
 const NAP_MS = 1000;
 
@@ -98,6 +101,13 @@ function clock_prog() {
   return p.elf();
 }
 
+/** Reads the wall clock READINGS times in a row and writes the timespecs (16 bytes each) */
+function wall_prog() {
+  const p = new Prog();
+  for (let i = 0; i < READINGS; i++) p.sys(113, [I(CLOCK_REALTIME), D(0x400 + 16 * i)]);
+  return p.sys(64, [I(1), D(0x400), I(16 * READINGS)]).elf();
+}
+
 /** Sleeps NAP_MS, then draws 16 bytes with getrandom and writes them */
 function random_prog() {
   const p = new Prog();
@@ -157,6 +167,7 @@ const programs = {
   orphans: orphans_prog(),
   clock: clock_prog(),
   random: random_prog(),
+  wall: wall_prog(),
   // Not an executable: its exec fails once its blob has come
   junk: new TextEncoder().encode("not an ELF\n"),
 };
@@ -456,6 +467,14 @@ test("every restore is seeded afresh, after the state is in", async () => {
   const seeds = calls.filter((c) => c[0] === "seed").map((c) => c[1]);
   assert.equal(new Set(seeds).size, 3, "a new seed each time: " + seeds);
   assert.ok(seeds.every((s) => s.length === 64), "32 bytes each");
+});
+
+test("the wall clock moves on between two readings, as names made from it need (mkstemp)", async () => {
+  const { out } = await exec({ argv: ["/bin/wall"] });
+  const words = new BigUint64Array(out.slice().buffer);
+  const at = Array.from({ length: READINGS }, (_, i) => words[2 * i] * 1_000_000_000n + words[2 * i + 1]);
+  for (let i = 1; i < READINGS; i++) assert.ok(at[i] > at[i - 1], `reading ${i}: ${at[i]} after ${at[i - 1]}`);
+  assert.ok(Math.abs(Number(at[0] / 1_000_000n) - Date.now()) < 60_000, "it is the time it is");
 });
 
 test("copies of one saved process draw their own random bytes", async () => {
