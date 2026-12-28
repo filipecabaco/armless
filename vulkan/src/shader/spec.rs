@@ -2,6 +2,9 @@
 //! ones (computed ones folded), and hints WebGPU has no word for are dropped.
 
 use std::collections::HashMap;
+
+use super::tidy::instructions;
+
 pub fn specialize(m: &[u32], given: &HashMap<u32, u32>) -> Result<Vec<u32>, String> {
     let ins = |m: &[u32]| {
         let mut v = vec![];
@@ -24,6 +27,11 @@ pub fn specialize(m: &[u32], given: &HashMap<u32, u32>) -> Result<Vec<u32>, Stri
         HashMap::<u32, Vec<u32>>::new(),
         None,
     );
+    // Integer types: width, signed
+    let mut int = HashMap::new();
+    // Vectors: of what, and how many
+    let mut vectors = HashMap::new();
+    let mut bound = m[3];
     for r in &all {
         let w = &m[r.clone()];
         match w[0] & 0xffff {
@@ -32,13 +40,26 @@ pub fn specialize(m: &[u32], given: &HashMap<u32, u32>) -> Result<Vec<u32>, Stri
             },
             71 if w[2] == 11 && w[3] == 25 => wg = Some(w[1]),
             20 => boolt = Some(w[1]),
+            21 => {
+                int.insert(w[1], (w[2], w[3]));
+            },
+            23 => {
+                vectors.insert(w[1], (w[2], w[3]));
+            },
             _ => {},
         }
     }
+    // A narrow number is held with its sign or zeros in the rest of the word
+    let narrow = |ty: u32, v: u32| match int.get(&ty) {
+        Some((width, 0)) if *width < 32 => v & ((1 << width) - 1),
+        Some((width, _)) if *width < 32 => ((v << (32 - width)) as i32 >> (32 - width)) as u32,
+        _ => v,
+    };
     let mut out = m[..5].to_vec();
     let mut size = None;
     let mut body = vec![];
-    let mut first_function = None;
+    // The entry points, and where their list ends
+    let (mut entries, mut listed) = (vec![], 0);
     let push = all
         .iter()
         .map(|r| &m[r.clone()])
@@ -61,9 +82,6 @@ pub fn specialize(m: &[u32], given: &HashMap<u32, u32>) -> Result<Vec<u32>, Stri
                 0,
             ]);
         }
-        if op == 54 && first_function.is_none() {
-            first_function = Some(body.len());
-        }
         match op {
             // decorations: SpecId, WorkgroupSize, NonReadable, NonWritable
             71 if w[2] == 1 || w[2] == 25 || w[2] == 24 || (w[2] == 11 && w[3] == 25) => {},
@@ -71,27 +89,30 @@ pub fn specialize(m: &[u32], given: &HashMap<u32, u32>) -> Result<Vec<u32>, Stri
             // float controls: execution modes and what declares them
             16 if (4459..=4463).contains(&w[2]) => {},
             17 if (4464..=4468).contains(&w[1]) => {},
-            // naga refuses extensions by name; what of them it cannot read it says all the same.
-            // Nor has it a use for lines, or for nothing at all
-            // (nor what the module's author called things, which may not even be text)
-            0 | 2..=8 | 10 | 317 | 330 => {},
-            // A value that may be anything is 0: naga loses count of those made inside a function
-            1 => {
-                let null = [w[0] & !0xffff | 46, w[1], w[2]];
-                match first_function {
-                    Some(at) => {
-                        body.splice(at..at, null);
-                        first_function = Some(at + 3);
-                    },
-                    None => body.extend(null),
-                }
+            15 => {
+                body.extend_from_slice(w);
+                entries.push(w[2]);
+                listed = body.len();
             },
+            // The workgroup's size, as constants
+            331 if w[2] == 38 => size = Some(w[3..6].to_vec()),
             // Push constants become a buffer of their own, in PUSH's group
             32 if w[2] == 9 => body.extend([w[0], w[1], 12, w[3]]),
             59 if w[3] == 9 => {
                 let mut n = w.to_vec();
                 n[3] = 12;
                 body.extend(n);
+            },
+            46 => {
+                val.insert(w[2], 0);
+                body.extend_from_slice(w);
+                // A vector of nothing has parts too
+                if let Some((of, n)) = vectors.get(&w[1]) {
+                    val.insert(bound, 0);
+                    body.extend([3 << 16 | 46, *of, bound]);
+                    comp.insert(w[2], vec![bound; *n as usize]);
+                    bound += 1;
+                }
             },
             43 => {
                 val.insert(w[2], w[3]);
@@ -103,6 +124,7 @@ pub fn specialize(m: &[u32], given: &HashMap<u32, u32>) -> Result<Vec<u32>, Stri
                     .and_then(|s| given.get(s))
                     .copied()
                     .unwrap_or(w[3]);
+                let v = narrow(w[1], v);
                 val.insert(w[2], v);
                 let mut n = w.to_vec();
                 n[0] = (w[0] & !0xffff) | 43;
@@ -137,12 +159,33 @@ pub fn specialize(m: &[u32], given: &HashMap<u32, u32>) -> Result<Vec<u32>, Stri
                         .copied()
                         .ok_or_else(|| format!("fold: operand of {}", w[3]))
                 };
+                // Vectors made of others' parts: shuffled, or with one replaced
+                let parts = |id: &u32| comp.get(id).cloned().ok_or("fold: a vector");
+                let made = match w[3] {
+                    79 => {
+                        let from = [parts(&w[4])?, parts(&w[5])?].concat();
+                        let part = |k: &u32| from.get(*k as usize).or(from.first()).copied();
+                        Some(w[6..].iter().filter_map(part).collect::<Vec<_>>())
+                    },
+                    82 if w.len() == 7 => {
+                        let mut to = parts(&w[5])?;
+                        *to.get_mut(w[6] as usize).ok_or("fold: insert")? = w[4];
+                        Some(to)
+                    },
+                    _ => None,
+                };
+                if let Some(parts) = made {
+                    body.extend([(parts.len() as u32 + 3) << 16 | 44, w[1], w[2]]);
+                    body.extend(&parts);
+                    comp.insert(w[2], parts);
+                    continue;
+                }
                 if w[3] == 81 {
-                    let v = *comp
-                        .get(&w[4])
-                        .and_then(|c| c.get(w[5] as usize))
-                        .ok_or("fold: extract")?;
-                    let v = *val.get(&v).ok_or("fold: extract")?;
+                    let mut at = w[4];
+                    for k in &w[5..] {
+                        at = *parts(&at)?.get(*k as usize).ok_or("fold: extract")?;
+                    }
+                    let v = *val.get(&at).ok_or("fold: extract")?;
                     val.insert(w[2], v);
                     body.extend([(4 << 16) | 43, w[1], w[2], v]);
                     continue;
@@ -189,6 +232,7 @@ pub fn specialize(m: &[u32], given: &HashMap<u32, u32>) -> Result<Vec<u32>, Stri
                     200 => !x,
                     o => return Err(format!("fold: op {o}")),
                 };
+                let v = narrow(w[1], v);
                 val.insert(w[2], v);
                 if Some(w[1]) == boolt {
                     body.extend([(3 << 16) | if v != 0 { 41 } else { 42 }, w[1], w[2]])
@@ -200,15 +244,30 @@ pub fn specialize(m: &[u32], given: &HashMap<u32, u32>) -> Result<Vec<u32>, Stri
         }
     }
     if let Some(s) = size {
-        for r in ins(&[&out[..], &body].concat()) {
-            let r = r.start - 5..r.end - 5;
-            if body[r.start] & 0xffff == 16 && body[r.start + 2] == 17 {
-                for k in 0..3 {
-                    body[r.start + 3 + k] = *val.get(&s[k]).ok_or("size")?;
-                }
+        let mut n = [0; 3];
+        for (n, id) in n.iter_mut().zip(&s) {
+            *n = *val
+                .get(id)
+                .ok_or("a workgroup's size that is not a constant")?;
+        }
+        // Said for each entry point in place of what was
+        let whole = [&out[..], &body].concat();
+        let mut kept = vec![];
+        for w in instructions(&whole) {
+            if w[0] & 0xffff != 16 || w[2] != 17 {
+                kept.extend_from_slice(w);
+            }
+            if w[0] & 0xffff == 15 {
+                listed = kept.len();
             }
         }
+        let modes = entries
+            .iter()
+            .flat_map(|e| [6 << 16 | 16, *e, 17, n[0], n[1], n[2]]);
+        kept.splice(listed..listed, modes.collect::<Vec<_>>());
+        body = kept;
     }
+    out[3] = bound;
     out.extend(body);
     Ok(out)
 }

@@ -1,0 +1,12 @@
+diff --git a/src/vulkan/engine_vulkan.cc b/src/vulkan/engine_vulkan.cc
+index f066943..787d24a 100644
+--- a/src/vulkan/engine_vulkan.cc
++++ b/src/vulkan/engine_vulkan.cc
+@@ -179,6 +179,7 @@ Result EngineVulkan::CreatePipeline(amber::Pipeline* pipeline) {
+   }
+ 
+   for (const auto& colour_info : pipeline->GetColorAttachments()) {
++    if (pipeline->IsCompute()) break;  // armless: a compute pipeline has no use for them
+     auto fmt = colour_info.buffer->GetFormat();
+     if (!device_->IsFormatSupportedByPhysicalDevice(*fmt, colour_info.type)) {
+       return Result("Vulkan color attachment format is not supported");

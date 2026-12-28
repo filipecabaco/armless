@@ -17,6 +17,7 @@ const SHARED: &[u8] = include_bytes!("shaders/shared.spv");
 const SHIFT: &[u8] = include_bytes!("shaders/shift.spv");
 
 const LAYOUT: &[u8] = include_bytes!("shaders/layout.spv");
+const ATOMICS: &[u8] = include_bytes!("shaders/atomics.spv");
 const NUMBERS: &[u8] = include_bytes!("shaders/numbers.spv");
 
 const LOCAL: u32 = 0;
@@ -645,7 +646,7 @@ fn layouts_wgsl_cannot_say_and_arrays_of_buffers() {
 #[test]
 fn operations_wgsl_has_otherwise_or_not_at_all() {
     let Some(v) = Vulkan::open() else { return };
-    let (a, b) = (v.buffer(32, HOST), v.buffer(36, HOST));
+    let (a, b) = (v.buffer(32, HOST), v.buffer(48, HOST));
     let (x, y) = (-123_456_789i32, 987_654_321i32);
     let floats = [f32::NAN, f32::INFINITY, -12.0, 0.0].map(f32::to_bits);
     let mut input = vec![x as u32, y as u32, 40, 0];
@@ -674,9 +675,81 @@ fn operations_wgsl_has_otherwise_or_not_at_all() {
             3,
             1 + 2,
             (-0.75f32).to_bits(),
-            4
+            4,
+            (-1f32).to_bits(),
+            84f32.to_bits(),
+            (-36f32).to_bits(),
         ]
     );
+}
+
+#[test]
+fn atomic_operations_know_a_sign() {
+    let Some(v) = Vulkan::open() else { return };
+    let (a, b) = (v.buffer(64, HOST), v.buffer(20, HOST));
+    let input: Vec<i8> = (0..64).map(|i| 20 - 2 * i as i8).collect();
+    a.put(&input.iter().map(|x| *x as u8).collect::<Vec<_>>());
+    b.put(&[0; 20]);
+    v.run_with(
+        ATOMICS,
+        &[(
+            0,
+            &[
+                (0, Kind::STORAGE_BUFFER, &[a]),
+                (1, Kind::STORAGE_BUFFER, &[b]),
+            ],
+        )],
+    );
+    let all: Vec<i32> = input.iter().map(|x| *x as i32 * 3).collect();
+    let (least, sum) = (*all.iter().min().unwrap(), all.iter().sum::<i32>());
+    let most_unsigned = all.iter().map(|x| *x as u32).max().unwrap();
+    assert_eq!(
+        b.words(),
+        [least as u32, 60, sum as u32, most_unsigned, 10 >> 1]
+    );
+}
+
+/// Work handed in before what it waits for, which the program itself says has come.
+#[test]
+fn work_waits_for_the_program() {
+    let Some(v) = Vulkan::open() else { return };
+    unsafe {
+        let mut kind =
+            vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
+        let s = [v.d.create_semaphore(&info, None).unwrap()];
+        let b = v.buffer(4, HOST);
+        b.put(&[0; 4]);
+        let info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(v.pool)
+            .command_buffer_count(1);
+        let c = v.d.allocate_command_buffers(&info).unwrap();
+        v.d.begin_command_buffer(c[0], &Default::default()).unwrap();
+        v.d.cmd_fill_buffer(c[0], b.b, 0, 4, 7);
+        v.d.end_command_buffer(c[0]).unwrap();
+        let (one, two) = ([1], [2]);
+        let mut values = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&one)
+            .signal_semaphore_values(&two);
+        let submit = vk::SubmitInfo::default()
+            .wait_semaphores(&s)
+            .wait_dst_stage_mask(&[vk::PipelineStageFlags::TRANSFER])
+            .command_buffers(&c)
+            .signal_semaphores(&s)
+            .push_next(&mut values);
+        v.d.queue_submit(v.queue, &[submit], vk::Fence::null())
+            .unwrap();
+        let wait = vk::SemaphoreWaitInfo::default().semaphores(&s).values(&two);
+        assert_eq!(
+            v.d.wait_semaphores(&wait, 5_000_000),
+            Err(vk::Result::TIMEOUT)
+        );
+        assert_eq!(b.words(), [0]);
+        let signal = vk::SemaphoreSignalInfo::default().semaphore(s[0]).value(1);
+        v.d.signal_semaphore(&signal).unwrap();
+        v.d.wait_semaphores(&wait, 30_000_000_000).unwrap();
+        assert_eq!(b.words(), [7]);
+    }
 }
 
 /// Two buffers in one piece of memory, copies of any number of bytes from anywhere, and a dispatch

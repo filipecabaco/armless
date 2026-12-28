@@ -17,4 +17,7 @@ void main() {
   int e;
   r[7] = floatBitsToUint(frexp(f[2], e));
   r[8] = uint(e);
+  r[9] = floatBitsToUint(tanh(f[2] * 10));
+  r[10] = floatBitsToUint(reflect(f[2], 2.0));
+  r[11] = floatBitsToUint(outerProduct(vec2(f[2], 1), vec2(2, 3))[1].x);
 }

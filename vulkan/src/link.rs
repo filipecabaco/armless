@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::io::{self, BufWriter, Read, Write};
 use std::net::TcpStream;
+use std::time::Duration;
 
 use armless_gpu::wire::{read_frame, usage, write_frame, Enc, Op, MAX_FRAME, VERSION};
 
@@ -53,8 +54,29 @@ impl Reader<'_> {
 }
 
 impl Link {
-    /// Connects to `ARMLESS_GPU`, or gpu.internal:7070.
-    pub fn open() -> io::Result<(Link, Info)> {
+    /// Connects to `ARMLESS_GPU`, or gpu.internal:7070. A host lets a guest have only so many
+    /// connections, and lets go of a closed one a little later, so one it turns away is tried
+    /// again for a second or so. `known` is whether there is a host for sure: with none, a
+    /// connection is refused too.
+    pub fn open(known: bool) -> io::Result<(Link, Info)> {
+        let mut wait = Duration::from_millis(10);
+        loop {
+            use io::ErrorKind as K;
+            match Self::open_once() {
+                Err(e)
+                    if wait < Duration::from_secs(1)
+                        && (matches!(
+                            e.kind(),
+                            K::ConnectionReset | K::BrokenPipe | K::UnexpectedEof
+                        ) || (known && e.kind() == K::ConnectionRefused)) => {},
+                done => return done,
+            }
+            std::thread::sleep(wait);
+            wait *= 2;
+        }
+    }
+
+    fn open_once() -> io::Result<(Link, Info)> {
         let to = std::env::var("ARMLESS_GPU").unwrap_or_else(|_| "gpu.internal:7070".into());
         let s = TcpStream::connect(to)?;
         s.set_nodelay(true)?;
@@ -111,7 +133,9 @@ impl Link {
 
     fn reply(&mut self) -> io::Result<Vec<u8>> {
         self.w.flush()?;
-        let mut b = read_frame(&mut self.r)?.ok_or_else(|| bad("the GPU's host went away"))?;
+        let mut b = read_frame(&mut self.r)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "the GPU's host went away")
+        })?;
         match b.first() {
             Some(0) => {
                 b.remove(0);

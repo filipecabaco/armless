@@ -1,10 +1,12 @@
 //! What a program makes on the device, and how its command buffers run.
 
 use std::alloc::Layout;
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
 use armless_gpu::wire::{usage, Enc, Op};
 use ash::vk;
@@ -56,9 +58,20 @@ pub struct Device {
     pub d: Dispatchable,
     pub queue: Box<Queue>,
     state: Mutex<State>,
-    /// Timeline semaphores' values, and a call when one changes
+    /// What waits for a semaphore the program has yet to signal, in order
+    waiting: Mutex<VecDeque<Submission<'static>>>,
+    /// Timeline semaphores' values, and a call when one changes or nothing waits any more
     pub times: Mutex<HashMap<u64, u64>>,
     pub changed: Condvar,
+}
+
+/// Command buffers to run once semaphores have their values, and what to say after.
+pub struct Submission<'a> {
+    pub waits: Vec<(u64, u64)>,
+    pub lists: Vec<Cow<'a, [Command]>>,
+    pub signals: Vec<(u64, u64)>,
+    /// A fence, or 0
+    pub fence: u64,
 }
 
 struct State {
@@ -591,6 +604,7 @@ impl Device {
                 busy: false,
                 spare: vec![],
             }),
+            waiting: Mutex::default(),
             times: Mutex::default(),
             changed: Condvar::new(),
         }
@@ -629,16 +643,88 @@ impl Device {
         object::<Buffer>(buffer).unbind(&self.state().mapped);
     }
 
+    /// Runs submissions now, or those that wait for the program once it signals.
+    ///
     /// # Safety
     /// The command buffers are this device's, and what they use is still there.
-    pub unsafe fn submit(&self, lists: &[&[Command]]) -> io::Result<()> {
-        let mut s = self.state();
-        s.upload()?;
-        s.busy = true;
-        for c in lists.iter().flat_map(|l| l.iter()) {
-            s.run(c)?;
+    pub unsafe fn submit(&self, all: Vec<Submission>) -> io::Result<()> {
+        // (Held until these have run: the queue is one, and in order)
+        let mut waiting = self.waiting.lock().unwrap();
+        let mut result = Ok(());
+        for s in all {
+            if waiting.is_empty() && self.ready(&s) {
+                result = result.and(self.run(&s));
+                continue;
+            }
+            let lists = s.lists.into_iter().map(|l| Cow::Owned(l.into_owned()));
+            waiting.push_back(Submission {
+                lists: lists.collect(),
+                ..s
+            });
         }
-        s.link.flush()
+        result
+    }
+
+    fn ready(&self, s: &Submission) -> bool {
+        let times = self.times.lock().unwrap();
+        s.waits
+            .iter()
+            .all(|(k, v)| times.get(k).is_none_or(|now| now >= v))
+    }
+
+    unsafe fn run(&self, submission: &Submission) -> io::Result<()> {
+        let mut s = self.state();
+        let mut run = || {
+            s.upload()?;
+            s.busy = true;
+            for c in submission.lists.iter().flat_map(|l| l.iter()) {
+                s.run(c)?;
+            }
+            s.link.flush()
+        };
+        let r = run();
+        drop(s);
+        for (k, v) in &submission.signals {
+            self.signal(*k, *v);
+        }
+        if submission.fence != 0 {
+            object::<Fence>(submission.fence)
+                .0
+                .store(true, Ordering::Release);
+        }
+        r
+    }
+
+    /// Signals a semaphore for the program, and runs what waited for it.
+    ///
+    /// # Safety
+    /// As `submit`, of what was submitted.
+    pub unsafe fn signal_and_run(&self, semaphore: u64, value: u64) -> io::Result<()> {
+        self.signal(semaphore, value);
+        let mut waiting = self.waiting.lock().unwrap();
+        while waiting.front().is_some_and(|s| self.ready(s)) {
+            if let Some(s) = waiting.pop_front() {
+                self.run(&s)?;
+            }
+        }
+        // (With the times held, one about to wait for this is not missed)
+        drop(self.times.lock());
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    /// Waits for everything submitted to have run.
+    ///
+    /// # Safety
+    /// As `sync`.
+    pub unsafe fn idle(&self) -> io::Result<()> {
+        let mut times = self.times.lock().unwrap();
+        while self.waiting.try_lock().map_or(true, |w| !w.is_empty()) {
+            let soon = Duration::from_millis(1);
+            times = self.changed.wait_timeout(times, soon).unwrap().0;
+        }
+        drop(times);
+        self.sync()
     }
 
     /// # Safety

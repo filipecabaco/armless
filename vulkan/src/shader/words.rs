@@ -8,7 +8,9 @@
 //! A store smaller than a word clears its bits and sets them atomically, so that invocations
 //! writing the word's other parts at the same time lose nothing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use super::tidy::instructions;
 
 /// SPIR-V's storage classes for buffers. Older modules have storage buffers in UNIFORM too, with
 /// their structures decorated BufferBlock.
@@ -68,6 +70,11 @@ struct Pass {
     matrix_stride: HashMap<(u32, u32), u32>,
     by_rows: HashSet<(u32, u32)>,
     buffers: HashMap<u32, Buffer>,
+    /// Functions for the smaller or the larger of two signed numbers, kept atomically: by the
+    /// buffer and the operation
+    signed_atomics: BTreeMap<(u32, u32), u32>,
+    /// Values rounded towards zero as they become half floats
+    towards_zero: HashSet<u32>,
     /// Whether the module has atomics
     atomics: bool,
     /// Whether buffers become words; if not, only what naga cannot read is said otherwise
@@ -90,20 +97,6 @@ struct Pass {
 }
 
 type Res<T> = Result<T, String>;
-
-fn instructions(m: &[u32]) -> Vec<&[u32]> {
-    let mut v = vec![];
-    let mut i = 5;
-    while i < m.len() {
-        let n = (m[i] >> 16) as usize;
-        if n == 0 || i + n > m.len() {
-            break;
-        }
-        v.push(&m[i..i + n]);
-        i += n;
-    }
-    v
-}
 
 fn op(code: u32, args: &[u32]) -> Vec<u32> {
     let mut v = vec![((args.len() as u32 + 1) << 16) | code];
@@ -136,6 +129,8 @@ pub fn lower(m: &[u32], always: bool) -> Res<Vec<u32>> {
         buffers: HashMap::new(),
         uniform: HashSet::new(),
         lower: true,
+        signed_atomics: BTreeMap::new(),
+        towards_zero: HashSet::new(),
         atomics: all.iter().any(|w| (227..=242).contains(&(w[0] & 0xffff))),
         places: HashMap::new(),
         next: m[3],
@@ -168,6 +163,9 @@ pub fn lower(m: &[u32], always: bool) -> Res<Vec<u32>> {
                 },
                 3 => {
                     buffer_blocks.insert(w[1]);
+                },
+                39 if w[3] == 1 => {
+                    p.towards_zero.insert(w[1]);
                 },
                 _ => {},
             },
@@ -294,7 +292,19 @@ pub fn lower(m: &[u32], always: bool) -> Res<Vec<u32>> {
             },
         );
     }
-    p.lower = always || shared || arrays || small || {
+    // An atomic of another sign than its buffer's numbers
+    let other = |w: &&[u32]| {
+        let signed = matches!(
+            w.get(1).and_then(|t| p.types.get(t)),
+            Some(Ty::Int { signed: true, .. })
+        );
+        matches!(
+            (w[0] & 0xffff, signed),
+            (236 | 238, false) | (237 | 239, true)
+        )
+    };
+    let other = all.iter().any(other);
+    p.lower = always || other || shared || arrays || small || {
         let mut blocks = p.buffers.values().map(|b| b.ty);
         !blocks.all(|t| p.natural(t).is_some())
     };
@@ -604,6 +614,7 @@ impl Pass {
         for w in &all[start..] {
             self.body(w)?;
         }
+        self.write_signed_atomics();
         let body = std::mem::replace(&mut self.out, head);
         let globals = std::mem::take(&mut self.globals);
         self.out.extend(globals);
@@ -617,6 +628,11 @@ impl Pass {
             65 | 66 if self.is_place(w[3]) => {
                 let at = self.walk(w[3], &w[4..])?;
                 self.places.insert(w[2], at);
+                return Ok(());
+            },
+            83 if self.buffers.contains_key(&w[3]) => {
+                let same = self.buffers[&w[3]].clone();
+                self.buffers.insert(w[2], same);
                 return Ok(());
             },
             83 if self.is_place(w[3]) => {
@@ -674,6 +690,19 @@ impl Pass {
             227..=242 => {
                 let (ptr, first) = if code == 228 { (w[1], 1) } else { (w[3], 3) };
                 if let Some(at) = self.places.get(&ptr).copied() {
+                    if matches!(code, 236 | 238) {
+                        let index = self.index(at).0;
+                        let f = self.signed_atomic(at.var, code);
+                        let v = if self.type_of[&w[6]] == self.uint {
+                            w[6]
+                        } else {
+                            self.val(124, self.uint, &[w[6]])
+                        };
+                        let r = self.val(57, self.uint, &[f, index, v]);
+                        self.type_of.insert(w[2], w[1]);
+                        self.emit(124, &[w[1], w[2], r]);
+                        return Ok(());
+                    }
                     let p = self.word(at)?.0;
                     let mut n = w.to_vec();
                     n[first] = p;
@@ -721,6 +750,58 @@ impl Pass {
                 self.emit(169, &[w[1], w[2], w[3], a, b]);
                 return Ok(());
             },
+            // One truth for more than one number
+            169 if self.members(w[1]).is_some()
+                || matches!(self.ty(w[1]), Ty::Matrix { .. })
+                || self.parts(self.type_of[&w[3]]).1 != self.parts(w[1]).1 =>
+            {
+                let v = self.choose(w[3], w[4], w[5], w[1]);
+                self.type_of.insert(w[2], w[1]);
+                self.emit(83, &[w[1], w[2], v]);
+                return Ok(());
+            },
+            // Normalizing one number
+            12 if w[3] == self.glsl && w[4] == 69 && self.parts(w[1]).1 == 1 => {
+                self.type_of.insert(w[2], w[1]);
+                self.emit(12, &[w[1], w[2], self.glsl, 6, w[5]]);
+                return Ok(());
+            },
+            12 if w[3] == self.glsl && matches!(w[4], 35 | 36) => return self.modf(w),
+            // Some GPUs have it as no number for a large one, whose hyperbolic tangent is 1
+            12 if w[3] == self.glsl && w[4] == 21 => {
+                let n = self.parts(w[1]).1;
+                let mut end = |v: f32| {
+                    let c = self.constant(self.float, v.to_bits());
+                    self.splat(c, self.float, n)
+                };
+                let (low, high) = (end(-20.0), end(20.0));
+                let x = self.val(12, w[1], &[self.glsl, 43, w[5], low, high]);
+                self.type_of.insert(w[2], w[1]);
+                self.emit(12, &[w[1], w[2], self.glsl, 21, x]);
+                return Ok(());
+            },
+            // Of vectors of one, which WGSL has not
+            12 if w[3] == self.glsl && matches!(w[4], 70..=72) && self.parts(w[1]).1 == 1 => {
+                let v = self.of_one(w);
+                self.type_of.insert(w[2], w[1]);
+                self.emit(83, &[w[1], w[2], v]);
+                return Ok(());
+            },
+            // The outer product: a column for each number of the second vector
+            147 => {
+                let Ty::Matrix { column, n } = self.ty(w[1]) else {
+                    return Err("words: an outer product's type".into());
+                };
+                let e = self.parts(column).0;
+                let mut columns = vec![w[1], w[2]];
+                for k in 0..n {
+                    let b = self.val(81, e, &[w[4], k]);
+                    columns.push(self.val(142, column, &[w[3], b]));
+                }
+                self.type_of.insert(w[2], w[1]);
+                self.emit(80, &columns);
+                return Ok(());
+            },
             // Shared memory some of which is atomic is not read or written as a whole
             61 if self.shared_whole(w[3]).is_some() => {
                 let v = self.gather(w[3], w[1]);
@@ -759,7 +840,10 @@ impl Pass {
         }
         match code {
             113 | 114 | 115 | 124 => {
-                let v = self.convert(code, w[1], w[3])?;
+                let mut v = self.convert(code, w[1], w[3])?;
+                if code == 115 && self.towards_zero.contains(&w[2]) {
+                    v = self.nearer_zero(v, w[1]);
+                }
                 self.emit(83, &[w[1], w[2], v]);
             },
             // Arithmetic whose result may not fit the small type it has
@@ -793,6 +877,8 @@ impl Pass {
             202 => (3, &[S, U, U], S),
             203 => (3, &[U, U, U], U),
             205 => (3, &[U], U),
+            172 | 174 | 176 | 178 => (3, &[U, U], None),
+            173 | 175 | 177 | 179 => (3, &[S, S], None),
             12 if w[3] == self.glsl && self.glsl != 0 => match w[4] {
                 5 | 7 => (5, &[S], S),
                 38 | 41 => (5, &[U, U], U),
@@ -820,6 +906,112 @@ impl Pass {
             n[first + k] = if is == signed { v } else { self.val(124, to, &[v]) };
         }
         Ok(Some((n, result)))
+    }
+
+    /// The function for a signed atomic on a buffer, which is of unsigned words: WGSL has one only
+    /// for signed words, so it is tried until no other invocation wrote meanwhile.
+    fn signed_atomic(&mut self, var: u32, code: u32) -> u32 {
+        if let Some(f) = self.signed_atomics.get(&(var, code)) {
+            return *f;
+        }
+        let f = self.id();
+        self.signed_atomics.insert((var, code), f);
+        f
+    }
+
+    fn write_signed_atomics(&mut self) {
+        if self.signed_atomics.is_empty() {
+            return;
+        }
+        let (uint, int, truth) = (self.uint, self.int, self.booleans(1));
+        let kind = self.global_type(33, &[uint, uint, uint], Ty::Other);
+        let (device, zero) = (self.u(1), self.u(0));
+        for ((var, code), f) in std::mem::take(&mut self.signed_atomics) {
+            let (index, value) = (self.id(), self.id());
+            let [start, head, body, next, end] = [(); 5].map(|()| self.id());
+            self.emit(54, &[uint, f, 0, kind]);
+            self.emit(55, &[uint, index]);
+            self.emit(55, &[uint, value]);
+            self.emit(248, &[start]);
+            let ptr = self.val(65, self.word_ptr, &[var, zero, index]);
+            let b = self.val(124, int, &[value]);
+            self.emit(249, &[head]);
+            self.emit(248, &[head]);
+            let old = self.val(227, uint, &[ptr, device, zero]);
+            let a = self.val(124, int, &[old]);
+            let least = self.val(if code == 236 { 177 } else { 173 }, truth, &[a, b]);
+            let new = self.val(169, uint, &[least, old, value]);
+            let was = self.val(230, uint, &[ptr, device, zero, zero, new, old]);
+            let done = self.val(170, truth, &[was, old]);
+            self.emit(246, &[end, next, 0]);
+            self.emit(250, &[done, end, body]);
+            self.emit(248, &[body]);
+            self.emit(249, &[next]);
+            self.emit(248, &[next]);
+            self.emit(249, &[head]);
+            self.emit(248, &[end]);
+            self.emit(254, &[old]);
+            self.emit(56, &[]);
+        }
+    }
+
+    /// `a` where `truth` holds and `b` elsewhere, of any type.
+    fn choose(&mut self, truth: u32, a: u32, b: u32, t: u32) -> u32 {
+        let members = match self.ty(t) {
+            Ty::Matrix { column, n } => Some(vec![column; n as usize]),
+            _ => self.members(t),
+        };
+        let Some(members) = members else {
+            let (of, n) = (self.type_of[&truth], self.parts(t).1);
+            let truth = if self.parts(of).1 == n { truth } else { self.splat(truth, of, n) };
+            return self.val(169, t, &[truth, a, b]);
+        };
+        let mut parts = vec![];
+        for (k, m) in members.into_iter().enumerate() {
+            let (a, b) = (
+                self.val(81, m, &[a, k as u32]),
+                self.val(81, m, &[b, k as u32]),
+            );
+            parts.push(self.choose(truth, a, b, m));
+        }
+        self.val(80, t, &parts)
+    }
+
+    /// Facing forward, reflected or refracted, along a line.
+    fn of_one(&mut self, w: &[u32]) -> u32 {
+        let (t, truth) = (w[1], self.booleans(1));
+        let (zero, one) = (self.constant(t, 0), self.constant(t, 1f32.to_bits()));
+        match w[4] {
+            70 => {
+                let dot = self.val(133, t, &[w[7], w[6]]);
+                let away = self.val(184, truth, &[dot, zero]);
+                let other = self.val(127, t, &[w[5]]);
+                self.val(169, t, &[away, w[5], other])
+            },
+            71 => {
+                let dot = self.val(133, t, &[w[6], w[5]]);
+                let twice = self.val(129, t, &[dot, dot]);
+                let by = self.val(133, t, &[twice, w[6]]);
+                self.val(131, t, &[w[5], by])
+            },
+            _ => {
+                let (i, n, eta) = (w[5], w[6], w[7]);
+                let dot = self.val(133, t, &[n, i]);
+                let square = self.val(133, t, &[dot, dot]);
+                let rest = self.val(131, t, &[one, square]);
+                let etas = self.val(133, t, &[eta, eta]);
+                let rest = self.val(133, t, &[etas, rest]);
+                let k = self.val(131, t, &[one, rest]);
+                let none = self.val(184, truth, &[k, zero]);
+                let root = self.val(12, t, &[self.glsl, 31, k]);
+                let by = self.val(133, t, &[eta, dot]);
+                let by = self.val(129, t, &[by, root]);
+                let by = self.val(133, t, &[by, n]);
+                let v = self.val(133, t, &[eta, i]);
+                let v = self.val(131, t, &[v, by]);
+                self.val(169, t, &[none, zero, v])
+            },
+        }
     }
 
     /// The type of `n` truths.
@@ -991,6 +1183,32 @@ impl Pass {
         Ok(())
     }
 
+    /// A float's fraction and its whole part: as a structure, or the whole through a pointer.
+    fn modf(&mut self, w: &[u32]) -> Res<()> {
+        let x = w[5];
+        let t = self.type_of[&x];
+        let n = self.parts(t).1;
+        let whole = self.val(12, t, &[self.glsl, 3, x]);
+        let rest = self.val(131, t, &[x, whole]);
+        // (Nothing is left of an infinite one)
+        let (bt, zero) = (self.booleans(n), self.constant(self.float, 0));
+        let zero = self.splat(zero, self.float, n);
+        let same = self.val(180, bt, &[x, whole]);
+        let rest = self.val(169, t, &[same, zero, rest]);
+        self.type_of.insert(w[2], w[1]);
+        if w[4] == 36 {
+            self.emit(80, &[w[1], w[2], rest, whole]);
+            return Ok(());
+        }
+        self.emit(83, &[w[1], w[2], rest]);
+        if self.is_place(w[6]) {
+            let at = self.walk(w[6], &[])?;
+            return self.store(at, whole);
+        }
+        self.emit(62, &[w[6], whole]);
+        Ok(())
+    }
+
     /// Sums with their carry, differences with their borrow, products with their high half
     fn wide(&mut self, w: &[u32]) -> Res<()> {
         let (code, a, b) = (w[0] & 0xffff, w[3], w[4]);
@@ -1006,6 +1224,30 @@ impl Pass {
             let c = s.u(v);
             s.splat(c, s.uint, n)
         };
+        let width = self.size(e)? * 8;
+        if width < 32 {
+            // The whole of it fits a word
+            let (x, y) = (self.extend(a, code == 152), self.extend(b, code == 152));
+            let mut bits = |v: u32| if e == self.uint { v } else { self.val(124, ut, &[v]) };
+            let (x, y) = (bits(x), bits(y));
+            let does = match code {
+                149 => 128,
+                150 => 130,
+                _ => 132,
+            };
+            let all = self.val(does, ut, &[x, y]);
+            let by = k(self, width);
+            let mut high = self.val(194, ut, &[all, by]);
+            if code == 150 {
+                let one = k(self, 1);
+                high = self.val(199, ut, &[high, one]);
+            }
+            let (low, high) = (self.val(124, t, &[all]), self.val(124, t, &[high]));
+            let (low, high) = (self.fit(low, t), self.fit(high, t));
+            self.type_of.insert(w[2], w[1]);
+            self.emit(80, &[w[1], w[2], low, high]);
+            return Ok(());
+        }
         let (low, high) = match code {
             149 | 150 => {
                 let r = self.val(if code == 149 { 128 } else { 130 }, ut, &[x, y]);
@@ -1108,6 +1350,34 @@ impl Pass {
             let mask = self.constant(e, (1 << width) - 1);
             let mask = self.splat(mask, e, n);
             self.val(199, t, &[v, mask])
+        }
+    }
+
+    /// Floats as half floats have them, rounded towards zero: packing rounds to the nearest.
+    fn nearer_zero(&mut self, v: u32, t: u32) -> u32 {
+        let (e, n) = self.parts(t);
+        if !matches!(self.ty(e), Ty::Float { width: 16 }) {
+            return v;
+        }
+        let (mask, one, truth) = (self.u(0x7fff_ffff), self.u(1), self.booleans(1));
+        let mut parts = vec![];
+        for k in 0..n {
+            let x = if n == 1 { v } else { self.val(81, e, &[v, k]) };
+            let half = self.as_word(x, e);
+            let near = self.of_word(half, e);
+            let size = [near, x].map(|v| {
+                let bits = self.val(124, self.uint, &[v]);
+                self.val(199, self.uint, &[bits, mask])
+            });
+            let past = self.val(172, truth, &size);
+            let less = self.val(130, self.uint, &[half, one]);
+            let half = self.val(169, self.uint, &[past, less, half]);
+            parts.push(self.of_word(half, e));
+        }
+        if n == 1 {
+            parts[0]
+        } else {
+            self.val(80, t, &parts)
         }
     }
 
@@ -1345,9 +1615,9 @@ impl Pass {
         }
     }
 
-    /// The pointer to the word a place is in, and how many bits into it, known or not
-    fn word(&mut self, p: Place) -> Res<(u32, Result<u32, u32>)> {
-        let (index, shift) = match p.bytes {
+    /// Which word of its buffer a place is in, and how many bits into it, known or not
+    fn index(&mut self, p: Place) -> (u32, Result<u32, u32>) {
+        match p.bytes {
             None => {
                 let k = self.u(p.at / 4);
                 let i = match p.words {
@@ -1369,7 +1639,12 @@ impl Pass {
                 let s = self.val(199, self.uint, &[b, three]);
                 (i, Err(self.val(196, self.uint, &[s, three])))
             },
-        };
+        }
+    }
+
+    /// The pointer to the word a place is in, and how many bits into it
+    fn word(&mut self, p: Place) -> Res<(u32, Result<u32, u32>)> {
+        let (index, shift) = self.index(p);
         let zero = self.u(0);
         let ptr = if self.uniform.contains(&p.var) {
             let (two, three) = (self.u(2), self.u(3));

@@ -32,7 +32,8 @@ var=CARGO_TARGET_AARCH64_UNKNOWN_LINUX_$(echo "$libc" | tr a-z A-Z)_LINKER
 flags=
 [ "$libc" = musl ] && flags="-C target-feature=-crt-static -C link-self-contained=no"
 cd "$here/../.."
-env "$var=$linker" RUSTFLAGS="$flags" cargo build --release -p armless-vulkan --target "$target"
+# (A shader the driver fails on is an error to the program, and not its end: panics unwind)
+env "$var=$linker" RUSTFLAGS="$flags" CARGO_PROFILE_RELEASE_PANIC=unwind cargo build --release -p armless-vulkan --target "$target"
 
 mkdir -p "$root/usr/lib" "$root/usr/share/vulkan/icd.d"
 cp "build/$target/release/libvulkan_armless.so" "$root/usr/lib/"

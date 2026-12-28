@@ -1,6 +1,6 @@
 //! SPIR-V to WGSL that browsers accept.
 //!
-//! A pipeline's constants are put in first (`spec`), then what WGSL cannot say is said otherwise
+//! A module is tidied (`tidy`) and a pipeline's constants are put in (`spec`), then what WGSL cannot say is said otherwise
 //! (`words`, `infinite`), naga reads the result, and branches the constants rule out are dropped
 //! (`fold`) and built-in values given as arguments (`inputs`).
 
@@ -8,10 +8,13 @@ mod fold;
 mod infinite;
 mod inputs;
 mod spec;
+mod tidy;
 mod words;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::panic::catch_unwind;
 
+use naga::proc::Layouter;
 use naga::valid::{Capabilities, GlobalUse, ValidationFlags, Validator};
 use naga::{back, front, AddressSpace, ArraySize, ResourceBinding, StorageAccess, TypeInner};
 
@@ -52,16 +55,19 @@ pub fn translate(code: &[u32], entry: &str, given: &HashMap<u32, u32>) -> Result
     if code.len() < 5 || code[0] != 0x0723_0203 {
         return Err("not SPIR-V".into());
     }
-    let code = spec::specialize(code, given)?;
+    let code = spec::specialize(&tidy::tidy(code), given)?;
+    // naga gives up on some modules by a panic, which must not be the program's end (the guest's
+    // build of the driver has them unwind)
+    let write = |always: bool| {
+        let write = || words::lower(&code, always).and_then(|c| write(&c, entry));
+        catch_unwind(write).unwrap_or_else(|_| Err("naga gave up".into()))
+    };
     // As words, every layout can be said; as they are, buffers make the simpler shader
-    let plain = words::lower(&code, false).and_then(|c| write(&c, entry));
-    plain.or_else(
-        |e| match words::lower(&code, true).and_then(|c| write(&c, entry)) {
-            Ok(s) => Ok(s),
-            Err(f) if e == f => Err(e),
-            Err(f) => Err(format!("{e}; with its buffers as words: {f}")),
-        },
-    )
+    write(false).or_else(|e| match write(true) {
+        Ok(s) => Ok(s),
+        Err(f) if e == f => Err(e),
+        Err(f) => Err(format!("{e}; with its buffers as words: {f}")),
+    })
 }
 
 fn write(code: &[u32], entry: &str) -> Result<Shader, String> {
@@ -80,6 +86,7 @@ fn write(code: &[u32], entry: &str) -> Result<Shader, String> {
     fold::dead_branches(&mut m);
     naga::compact::compact(&mut m, naga::compact::KeepUnused::No);
     inputs::as_arguments(&mut m);
+    name_parts(&mut m);
 
     // Every binding in one group: a program may use more sets than WebGPU has groups
     let mut all = BTreeMap::new();
@@ -115,11 +122,13 @@ fn write(code: &[u32], entry: &str) -> Result<Shader, String> {
     let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
         .validate(&m)
         .map_err(|e| format!("{:?}", e.into_inner()))?;
+    let mut layouts = Layouter::default();
+    layouts.update(m.to_ctx()).map_err(|e| format!("{e:?}"))?;
     let used = info.get_entry_point(0);
     let bindings = all.iter().map(|(from, h)| Binding {
         from: *from,
         writes: used[*h].intersects(GlobalUse::WRITE | GlobalUse::ATOMIC),
-        least: least(&m, m.global_variables[*h].ty),
+        least: least(&m, &layouts, m.global_variables[*h].ty),
         writable: matches!(m.global_variables[*h].space,
             AddressSpace::Storage { access } if access.contains(StorageAccess::STORE)),
     });
@@ -136,9 +145,29 @@ fn write(code: &[u32], entry: &str) -> Result<Shader, String> {
     })
 }
 
-/// A buffer type's size, with one element in an array that has no end.
-fn least(m: &naga::Module, ty: naga::Handle<naga::Type>) -> u64 {
-    if let TypeInner::Struct { members, span } = &m.types[ty].inner {
+/// Has naga write each part taken of a composite made in the shader once, by name. It would write
+/// the whole composite again for each use, and twice as much for each level of them.
+fn name_parts(m: &mut naga::Module) {
+    use naga::Expression as E;
+    for (_, f) in m.functions.iter_mut() {
+        let mut parts = HashSet::new();
+        for (h, e) in f.expressions.iter() {
+            if let E::AccessIndex { base, .. } = e {
+                if parts.contains(base) || matches!(f.expressions[*base], E::Compose { .. }) {
+                    parts.insert(h);
+                }
+            }
+        }
+        let named = parts.into_iter().map(|h| (h, "part".to_string()));
+        f.named_expressions.extend(named);
+    }
+}
+
+/// A buffer type's size in WGSL, with one element in an array that has no end: a structure's is a
+/// multiple of its alignment, which SPIR-V does not ask for.
+fn least(m: &naga::Module, layouts: &Layouter, ty: naga::Handle<naga::Type>) -> u64 {
+    let mut size = layouts[ty].size;
+    if let TypeInner::Struct { members, .. } = &m.types[ty].inner {
         if let Some(last) = members.last() {
             if let TypeInner::Array {
                 size: ArraySize::Dynamic,
@@ -146,12 +175,11 @@ fn least(m: &naga::Module, ty: naga::Handle<naga::Type>) -> u64 {
                 ..
             } = m.types[last.ty].inner
             {
-                return (last.offset + stride) as u64;
+                size = last.offset + stride;
             }
         }
-        return *span as u64;
     }
-    0
+    layouts[ty].alignment.round_up(size) as u64
 }
 
 /// The name of a module's only entry point.

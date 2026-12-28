@@ -106,12 +106,29 @@ llama.cpp from Alpine's packages, with nothing changed, gives the same text on t
 
 What the driver has:
 
-- Vulkan 1.2's compute: storage and uniform buffers, push constants, specialization constants, copies, fills, fences and timeline semaphores.
-- 8-bit and 16-bit numbers in buffers. WGSL has none, so the driver rewrites the shader to use 32-bit words.
+- Vulkan 1.2's compute: storage and uniform buffers, arrays of them, push constants, specialization constants, indirect dispatch, copies, fills, fences, events
+  and timeline semaphores.
+- 8-bit and 16-bit numbers in buffers, and any layout Vulkan allows. WGSL has neither, so the driver rewrites the shader to use 32-bit words.
 - No images, no graphics pipelines and no windows. A program that asks for them is told they aren't supported.
+- No dispatch from a workgroup other than 0, and no order between workgroups' reads and writes within one dispatch, which WebGPU doesn't have.
 
 The driver turns SPIR-V shaders into WGSL with [naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga). `ARMLESS_VK_LOG=1` in the guest's environment prints the
 Vulkan functions a program asks for that the driver lacks, and `ARMLESS_VK_DUMP=1` prints each shader's WGSL.
+
+### How it is tested
+
+The Khronos Group, which makes Vulkan, publishes its own tests. The ones about compute, buffers and memory run on the driver, once against wgpu and once against
+the browser's code on Dawn, Chrome's WebGPU:
+
+| of 117,445 tests | natively (wgpu) | WebGPU (Dawn) |
+|---|---|---|
+| pass | 15,015 | 15,009 |
+| fail | 323 | 326 |
+| skipped, because they need a feature the driver says it lacks | 102,107 | 102,110 |
+
+That was on an Apple M5 Pro. Three tests pass natively and not on WebGPU, which is stricter about barriers and pointers. All but about 40 of the failures come
+from tests that also draw a picture. [`known.txt`](../vulkan/tests/khronos/known.txt) lists each one with its reason, and
+[`run.exs`](../vulkan/tests/khronos/run.exs) runs them again, with one line of the tests patched as it explains. This isn't Khronos's conformance process, and the driver hasn't been through it.
 
 ## Write a guest program
 

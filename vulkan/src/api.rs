@@ -2,6 +2,7 @@
 #![allow(non_snake_case, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_char, c_void, CStr};
 use std::io;
@@ -20,6 +21,7 @@ use crate::shader::translate;
 /// Memory allocation callbacks: taken, and not used.
 type Callbacks = *const c_void;
 
+const INSTANCE_EXTENSION: &CStr = c"VK_KHR_get_physical_device_properties2";
 const EXTENSIONS: [&CStr; 10] = [
     c"VK_KHR_16bit_storage",
     c"VK_KHR_8bit_storage",
@@ -113,7 +115,7 @@ unsafe extern "system" fn instance_extensions(
     out: *mut vk::ExtensionProperties,
 ) -> R {
     let e = vk::ExtensionProperties {
-        extension_name: text("VK_KHR_get_physical_device_properties2"),
+        extension_name: text(&INSTANCE_EXTENSION.to_string_lossy()),
         spec_version: 2,
     };
     give(&[e], n, out)
@@ -134,12 +136,30 @@ unsafe extern "system" fn device_tools(_gpu: u64, n: *mut u32, _out: *mut c_void
     R::SUCCESS
 }
 
-unsafe extern "system" fn create_instance(_info: *const c_void, _a: Callbacks, out: *mut u64) -> R {
+unsafe extern "system" fn create_instance(
+    info: *const vk::InstanceCreateInfo,
+    _a: Callbacks,
+    out: *mut u64,
+) -> R {
+    let info = &*info;
+    if info.enabled_layer_count > 0 {
+        return R::ERROR_LAYER_NOT_PRESENT;
+    }
+    let names = slice(
+        info.pp_enabled_extension_names,
+        info.enabled_extension_count,
+    );
+    if names
+        .iter()
+        .any(|n| CStr::from_ptr(*n) != INSTANCE_EXTENSION)
+    {
+        return R::ERROR_EXTENSION_NOT_PRESENT;
+    }
     // Asked once: a program may make any number of instances
     static INFO: OnceLock<Info> = OnceLock::new();
     let info = match INFO.get() {
         Some(info) => info.clone(),
-        None => match Link::open() {
+        None => match Link::open(false) {
             Ok((_, info)) => INFO.get_or_init(|| info).clone(),
             Err(e) => {
                 eprintln!("armless-vulkan: no GPU here: {e}");
@@ -175,12 +195,16 @@ unsafe extern "system" fn physical_device_groups(
     n: *mut u32,
     out: *mut vk::PhysicalDeviceGroupProperties,
 ) -> R {
-    if !out.is_null() && *n > 0 {
+    if out.is_null() {
+        *n = 1;
+    } else if *n == 0 {
+        return R::INCOMPLETE;
+    } else {
         (*out).physical_device_count = 1;
         (*out).physical_devices[0] = vk::PhysicalDevice::from_raw(gpu_of(i));
         (*out).subset_allocation = 0;
+        *n = 1;
     }
-    *n = 1;
     R::SUCCESS
 }
 
@@ -275,6 +299,13 @@ unsafe extern "system" fn properties2(gpu: u64, out: *mut vk::PhysicalDeviceProp
                 }
             )
         },
+        T::PHYSICAL_DEVICE_ID_PROPERTIES => fill!(
+            p,
+            vk::PhysicalDeviceIDProperties {
+                device_uuid: *b"armless device  ",
+                driver_uuid: *b"armless driver  ",
+            }
+        ),
         T::PHYSICAL_DEVICE_SUBGROUP_PROPERTIES => {
             fill!(
                 p,
@@ -288,6 +319,8 @@ unsafe extern "system" fn properties2(gpu: u64, out: *mut vk::PhysicalDeviceProp
         T::PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES => fill!(
             p,
             vk::PhysicalDeviceVulkan11Properties {
+                device_uuid: *b"armless device  ",
+                driver_uuid: *b"armless driver  ",
                 max_per_set_descriptors: 1024,
                 max_memory_allocation_size: max,
                 subgroup_size: 1,
@@ -320,12 +353,36 @@ unsafe extern "system" fn properties2(gpu: u64, out: *mut vk::PhysicalDeviceProp
                 max_timeline_semaphore_value_difference: u64::MAX,
             }
         ),
+        // What there is none of
+        T::PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES => {
+            fill!(p, vk::PhysicalDeviceMultiviewProperties {})
+        },
+        T::PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES => {
+            fill!(p, vk::PhysicalDevicePointClippingProperties {})
+        },
+        T::PHYSICAL_DEVICE_PROTECTED_MEMORY_PROPERTIES => {
+            fill!(p, vk::PhysicalDeviceProtectedMemoryProperties {})
+        },
+        T::PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES => {
+            fill!(p, vk::PhysicalDeviceFloatControlsProperties {})
+        },
+        T::PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES => {
+            fill!(p, vk::PhysicalDeviceDescriptorIndexingProperties {})
+        },
+        T::PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES => {
+            fill!(p, vk::PhysicalDeviceDepthStencilResolveProperties {})
+        },
+        T::PHYSICAL_DEVICE_SAMPLER_FILTER_MINMAX_PROPERTIES => {
+            fill!(p, vk::PhysicalDeviceSamplerFilterMinmaxProperties {})
+        },
         _ => {},
     });
 }
 
 unsafe extern "system" fn features(_gpu: u64, out: *mut vk::PhysicalDeviceFeatures) {
     out.write(vk::PhysicalDeviceFeatures {
+        // WebGPU keeps every access within what is bound
+        robust_buffer_access: vk::TRUE,
         shader_int16: vk::TRUE,
         ..Default::default()
     });
@@ -451,16 +508,18 @@ unsafe extern "system" fn memory_properties(
     use vk::MemoryPropertyFlags as F;
     let mut v = vk::PhysicalDeviceMemoryProperties {
         memory_type_count: 2,
-        memory_heap_count: 1,
+        memory_heap_count: 2,
         ..Default::default()
     };
     v.memory_types[0].property_flags = F::DEVICE_LOCAL;
     v.memory_types[HOST_VISIBLE as usize].property_flags =
         F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED;
+    v.memory_types[HOST_VISIBLE as usize].heap_index = 1;
     v.memory_heaps[0] = vk::MemoryHeap {
         size: 2 << 30,
         flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
     };
+    v.memory_heaps[1].size = 2 << 30;
     out.write(v);
 }
 
@@ -571,7 +630,7 @@ unsafe extern "system" fn create_device(
     if all != R::SUCCESS {
         return all;
     }
-    match Link::open() {
+    match Link::open(true) {
         Ok((link, _)) => {
             let d = handle(Device::new(link));
             object_mut::<Device>(d).queue.device = d;
@@ -664,6 +723,9 @@ unsafe extern "system" fn create_buffer(
     _a: Callbacks,
     out: *mut u64,
 ) -> R {
+    if (*info).size.checked_next_multiple_of(ALIGN).is_none() {
+        return R::ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     *out = handle(Buffer {
         size: (*info).size,
         place: OnceLock::new(),
@@ -1156,31 +1218,45 @@ unsafe fn device_of(queue: u64) -> &'static Device {
 }
 
 unsafe extern "system" fn submit(q: u64, n: u32, infos: *const vk::SubmitInfo, fence: u64) -> R {
-    let device = device_of(q);
-    let infos = slice(infos, n);
-    let all = infos
-        .iter()
-        .flat_map(|s| slice(s.p_command_buffers, s.command_buffer_count));
-    let lists: Vec<&[Command]> = all
-        .map(|c| &object::<CommandBuffer>(c.as_raw()).commands[..])
-        .collect();
-    let r = device.submit(&lists);
-    for s in infos {
-        let semaphores = slice(s.p_signal_semaphores, s.signal_semaphore_count);
+    // (Pairs of semaphores and values: one that is not a timeline comes in order, and has none)
+    let pairs = |s: *const vk::Semaphore, n: u32, values: &[u64]| {
+        let all = slice(s, n).iter().zip(values);
+        all.map(|(s, v)| (s.as_raw(), *v)).collect::<Vec<_>>()
+    };
+    let mut all = vec![];
+    for s in slice(infos, n) {
+        let lists = slice(s.p_command_buffers, s.command_buffer_count).iter();
+        let lists = lists.map(|c| Cow::Borrowed(&object::<CommandBuffer>(c.as_raw()).commands[..]));
+        let (mut waits, mut signals) = (vec![], vec![]);
         chain(s.p_next, |t, p| {
             if t == T::TIMELINE_SEMAPHORE_SUBMIT_INFO {
                 let t = &*p.cast::<vk::TimelineSemaphoreSubmitInfo>();
+                let values = slice(t.p_wait_semaphore_values, t.wait_semaphore_value_count);
+                waits = pairs(s.p_wait_semaphores, s.wait_semaphore_count, values);
                 let values = slice(t.p_signal_semaphore_values, t.signal_semaphore_value_count);
-                for (s, v) in semaphores.iter().zip(values) {
-                    device.signal(s.as_raw(), *v);
-                }
+                signals = pairs(s.p_signal_semaphores, s.signal_semaphore_count, values);
             }
+        });
+        // One that is not a timeline has no value to come or to be told, whatever is given for it
+        for list in [&mut waits, &mut signals] {
+            list.retain(|(s, _)| device_of(q).times.lock().unwrap().contains_key(s));
+        }
+        all.push(Submission {
+            waits,
+            lists: lists.collect(),
+            signals,
+            fence: 0,
         });
     }
     if fence != 0 {
-        object::<Fence>(fence).0.store(true, Ordering::Release);
+        all.push(Submission {
+            waits: vec![],
+            lists: vec![],
+            signals: vec![],
+            fence,
+        });
     }
-    check(r)
+    check(device_of(q).submit(all))
 }
 
 unsafe extern "system" fn create_fence(
@@ -1242,11 +1318,11 @@ unsafe extern "system" fn wait_fences(d: u64, n: u32, fences: *const u64, all: u
 }
 
 unsafe extern "system" fn device_idle(d: u64) -> R {
-    check(object::<Device>(d).sync())
+    check(object::<Device>(d).idle())
 }
 
 unsafe extern "system" fn queue_idle(q: u64) -> R {
-    check(device_of(q).sync())
+    check(device_of(q).idle())
 }
 
 unsafe extern "system" fn create_semaphore(
@@ -1258,10 +1334,10 @@ unsafe extern "system" fn create_semaphore(
     *out = handle(0u64);
     chain((*info).p_next, |t, p| {
         if t == T::SEMAPHORE_TYPE_CREATE_INFO {
-            object::<Device>(d).signal(
-                *out,
-                (*p.cast::<vk::SemaphoreTypeCreateInfo>()).initial_value,
-            );
+            let info = &*p.cast::<vk::SemaphoreTypeCreateInfo>();
+            if info.semaphore_type == vk::SemaphoreType::TIMELINE {
+                object::<Device>(d).signal(*out, info.initial_value);
+            }
         }
     });
     R::SUCCESS
@@ -1312,8 +1388,7 @@ unsafe extern "system" fn wait_semaphores(
 }
 
 unsafe extern "system" fn signal_semaphore(d: u64, info: *const vk::SemaphoreSignalInfo) -> R {
-    object::<Device>(d).signal((*info).semaphore.as_raw(), (*info).value);
-    R::SUCCESS
+    check(object::<Device>(d).signal_and_run((*info).semaphore.as_raw(), (*info).value))
 }
 
 unsafe extern "system" fn create_event(
