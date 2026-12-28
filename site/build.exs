@@ -32,6 +32,8 @@ defmodule Site.Build do
      "Options, events and calls of the armless.js Armless class."},
     {"native-api", "Native API", "Use", [{:section, "Native API", promote: true}],
      "Using the armless crate from Rust: NativeHost, Runner and the egress proxy settings."},
+    {"speed", "Speed", "Use", [{:file, "docs/speed.md"}],
+     "How fast armless is, what it does about it, and what makes a machine faster: profiles, extenders and options."},
     {"gpu", "GPU", "Use", [{:file, "docs/gpu.md"}],
      "WebGPU compute for guests: the visitor's GPU in a page, the host's natively, and llama.cpp on it."},
     {"how-it-works", "How it works", "Internals", [{:section, "How it works", promote: true}],
@@ -323,7 +325,7 @@ defmodule Site.Build do
         String.starts_with?(href, ["http://", "https://", "mailto:"]) -> whole
         # permalinks added by add_ids
         String.starts_with?(href, "#") -> anchor(page, owners, whole, String.trim_leading(href, "#"))
-        true -> ~s(href="#{file_link(page, files, root, href)}")
+        true -> ~s(href="#{file_link(page, owners, files, root, href)}")
       end
     end)
   end
@@ -342,7 +344,7 @@ defmodule Site.Build do
     end
   end
 
-  defp file_link(page, files, root, href) do
+  defp file_link(page, owners, files, root, href) do
     [path, frag] =
       case String.split(href, "#", parts: 2) do
         [p] -> [p, nil]
@@ -352,7 +354,8 @@ defmodule Site.Build do
     full = Path.join(page.dir, path) |> Path.expand("/") |> String.trim_leading("/")
     suffix = if frag, do: "#" <> frag, else: ""
 
-    case Map.get(files, full) do
+    # Readme.md is cut into several pages: a heading of it is on the one that has it
+    case (full == "Readme.md" && owners[frag]) || Map.get(files, full) do
       nil ->
         abs = Path.join(root, full)
         kind = if File.dir?(abs), do: "tree", else: "blob"

@@ -325,7 +325,8 @@ depend on it too) links no Cranelift).
 
 ## How it works
 
-[docs/armless.md](docs/armless.md) has the design in full; the main points:
+[docs/armless.md](docs/armless.md) has the design in full, and [docs/speed.md](docs/speed.md) how fast it
+is and how to make a machine faster. The main points:
 
 - **Interpreter and JIT.** The interpreter decodes and runs instructions. Hot entries (1024
   runs by default, 2048 in the browser, `ARMLESS_JIT_THRESHOLD`) are compiled a page at a
@@ -337,8 +338,9 @@ depend on it too) links no Cranelift).
   Compiled code covers the integer instructions, SIMD&FP loads and stores, the common
   integer NEON operations, scalar floating point (inline when FPCR is as Linux runs it and
   the numbers are ordinary), and in-page indirect branches. Vector floating point runs lane
-  by lane through the interpreter's arithmetic; atomics and crypto instructions go to the
-  interpreter. Anything else is handed to the interpreter one instruction at a time.
+  by lane through the interpreter's arithmetic. In the browser the integer NEON operations are
+  WebAssembly's vector instructions, and AES, SHA and PMULL functions of armless's; natively crypto
+  goes to the interpreter. Atomics do in both, as does anything else, one instruction at a time.
 - **Native JIT.** `ARMLESS_JIT=native` turns it on for `runner::new_vm` (or call
   `Cpu::enable_native_jit`). It needs no hypervisor, so it works in sandboxes. Each CPU keeps
   up to `ARMLESS_JIT_CODE_MB` (default 16) MB of compiled code and starts over when full.
@@ -347,7 +349,8 @@ depend on it too) links no Cranelift).
 - **Warm JIT.** A restore starts with no compiled code. `Runner::jit_profile` lists the pages
   a machine compiled and ran, `jit::profile::merge` combines the profiles of many runs, and
   `Runner::jit_prewarm` compiles a profile's pages as soon as a machine restored from the
-  same snapshot starts. A page that holds other code than when it was profiled is skipped.
+  same snapshot starts, on every CPU. In a page these are `vm.jit_profile()` and the `jit_profile`
+  option. A page that holds other code than when it was profiled is skipped.
 - **Extenders.** What runs of a program compiled, for any machine that runs the same build of it
   (`extender.rs`). The first time a page gets hot, or a profile compiles it, an extender that knows what it holds
   adds the entry points earlier runs used, so that the page is compiled whole instead of a module
