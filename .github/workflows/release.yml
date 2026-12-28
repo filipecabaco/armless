@@ -5,7 +5,8 @@ name: release
 #   armless.wasm       the machine
 #   armless-smp.wasm   its threaded build, for cpus > 1 (needs a cross-origin isolated page)
 #   armless-gpu.js     WebGPU compute for guests (experimental; docs/gpu.md)
-# plus armless-web.tar.gz with all four, the license and the docs.
+# plus armless-web.tar.gz with all four, the license and the docs, and what a guest needs:
+#   armless-vulkan-musl.tar.gz, armless-vulkan-gnu.tar.gz   the Vulkan driver, to unpack into its root
 # Native programs use the crate itself (a git dependency on the tag).
 #
 # A push to main that changes the crate's version releases armless-v<version>, once: a version
@@ -76,6 +77,13 @@ jobs:
           cp js/armless.js js/armless-gpu.js build/armless.wasm build/armless-smp.wasm LICENSE docs/usage.md docs/browser-api.md docs/armless.md docs/gpu.md dist/armless-web/
           tar -C dist -czf dist/armless-web.tar.gz armless-web
           ls -la dist/armless-web dist/armless-web.tar.gz
+      - name: Vulkan driver for guests
+        if: steps.version.outputs.tag
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --quiet ziglang==0.17.1
+          rustup target add aarch64-unknown-linux-musl aarch64-unknown-linux-gnu
+          ZIG="$RUNNER_TEMP/zig/bin/python -m ziglang" sh vulkan/guest/package.sh dist
       - uses: actions/upload-artifact@v7
         if: steps.version.outputs.tag
         with:
@@ -104,7 +112,8 @@ jobs:
             gh release delete "$tag" --yes --cleanup-tag || true
           fi
           gh release create "$tag" --title "$tag" --target "$GITHUB_SHA" \
-            --notes "armless $tag: an AArch64 machine for the browser (armless.js + armless.wasm) and a Rust crate for native hosts. See armless.md." \
+            --notes "armless $tag: an AArch64 machine for the browser (armless.js + armless.wasm), a Rust crate for native hosts, and a Vulkan driver for guests (armless-vulkan-musl.tar.gz for Alpine, armless-vulkan-gnu.tar.gz for glibc). See https://armless.dev/docs." \
             $( [ "$tag" = armless-snapshot ] && echo --prerelease ) \
             dist/armless-web.tar.gz dist/armless-web/armless.js dist/armless-web/armless-gpu.js \
-            dist/armless-web/armless.wasm dist/armless-web/armless-smp.wasm
+            dist/armless-web/armless.wasm dist/armless-web/armless-smp.wasm \
+            dist/armless-vulkan-musl.tar.gz dist/armless-vulkan-gnu.tar.gz

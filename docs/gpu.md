@@ -22,19 +22,27 @@ slow part. A program can also skip Vulkan and [speak to that address itself](#wi
 
 ## Programs that use Vulkan
 
-Put the driver into the guest's root folder. It is built from this repository, with Rust and [Zig](https://ziglang.org):
+Unpack the driver from the [latest release](https://github.com/filipecabaco/armless/releases) into the guest's root folder:
 
 ```sh
-rustup target add aarch64-unknown-linux-musl
-sh vulkan/guest/build.sh path/to/root        # needs Zig; add gnu for a glibc guest such as Debian
+# musl for Alpine; gnu for Debian and others with glibc
+gh release download -R filipecabaco/armless -p armless-vulkan-musl.tar.gz
+tar xzf armless-vulkan-musl.tar.gz -C path/to/root
 ```
 
-That is two files, the driver and the one that names it. The guest also needs the Vulkan loader: `vulkan-loader` on Alpine, `libvulkan1` on
+That adds the driver, the file that names it, and their licenses. The guest also needs the Vulkan loader: `vulkan-loader` on Alpine, `libvulkan1` on
 Debian. Then [turn it on](#turn-it-on) and ask what the program will find:
 
 ```sh
 apk add vulkan-tools   # in the guest, or as its filesystem is made
 vulkaninfo --summary   # the GPU's name, driverName = armless, and WebGPU, Metal or Vulkan behind it
+```
+
+To build it from the repository instead, with Rust and [Zig](https://ziglang.org):
+
+```sh
+rustup target add aarch64-unknown-linux-musl
+sh vulkan/guest/build.sh path/to/root   # add gnu for glibc, with that Rust target
 ```
 
 llama.cpp from Alpine's packages, with nothing changed, gives the same text on the emulated CPU, on Metal and on WebGPU.
@@ -290,7 +298,6 @@ With `ARMLESS_GPU_TEST_REQUIRE=1` a missing GPU is a failure.
 ## Not yet
 
 - Images in Vulkan, which more programs ask for even to compute.
-- The driver in armless's releases. For now it is built from the repository.
 - Subgroups natively. wgpu doesn't take `enable subgroups;` yet, so llama.cpp uses its kernels without them. Browsers offer them.
 - Reading buffers straight from the guest's RAM, so that uploads skip the network.
 - The official Ollama program, whose build has no WebGPU backend.

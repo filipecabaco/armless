@@ -40,7 +40,7 @@ Both interpret unless asked for more: `ARMLESS_JIT=native` compiles hot code, an
 
 ## The GPU
 
-A guest program that computes with Vulkan (llama.cpp, for one) runs on the real GPU with armless's driver in its filesystem: `sh vulkan/guest/build.sh ROOT`, and the system's Vulkan loader. In a page load `armless-gpu.js`, set `network` and call `ArmlessGPU.attach(vm)`; natively add `--gpu` to a build with `--features gpu`. Compute only: no images, graphics pipelines or windows. docs/gpu.md has the rest.
+A guest program that computes with Vulkan (llama.cpp, for one) runs on the real GPU with armless's driver in its filesystem: unpack `armless-vulkan-musl.tar.gz` (Alpine) or `armless-vulkan-gnu.tar.gz` (glibc) from the release into the guest's root, and install the system's Vulkan loader there. In a page load `armless-gpu.js`, set `network` and call `ArmlessGPU.attach(vm)`; natively add `--gpu` to a build with `--features gpu`. Compute only: no images, graphics pipelines or windows. docs/gpu.md has the rest.
 
 ## Usual mistakes
 

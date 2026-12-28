@@ -52,6 +52,7 @@ A push to `main` that changes the version in `Cargo.toml` publishes a release ca
 |---|---|
 | `armless.js`, `armless.wasm`, `armless-smp.wasm` | the machine for a page |
 | `armless-gpu.js` | the GPU for a page |
-| `armless-web.tar.gz` | all of those, with the license and the docs |
+| `armless-vulkan-musl.tar.gz`, `armless-vulkan-gnu.tar.gz` | the Vulkan driver for an Alpine or a Debian guest, made by `vulkan/guest/package.sh` |
+| `armless-web.tar.gz` | the page's files, with the license and the docs |
 
 The crates are not on crates.io. Native programs use them as [git dependencies](getting-started.md#natively) on the release's tag.

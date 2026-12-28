@@ -1,6 +1,6 @@
 [package]
 name = "armless-vulkan"
-version = "0.40.1"
+version = "0.41.0"
 edition = "2021"
 publish = false
 description = "A Vulkan driver for armless guests: compute, on whatever GPU the host has, native or a browser's"
