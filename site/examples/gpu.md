@@ -4,7 +4,7 @@ description: An arm64 Linux program draws a room with Vulkan by following its li
 script: gpu.js
 stage: gpu
 pane: in this tab
-caption: 24 rays a pixel with up to 4 bounces each, 640 by 400. While it keeps running, move the pointer over the picture to move the lamp.
+caption: 24 rays a pixel with up to 4 bounces each, 640 by 400. The lamp moves by itself, and follows the pointer while it is over the picture.
 ---
 
 ## What is running

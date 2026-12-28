@@ -14,8 +14,8 @@ model's layers on the GPU, which llama.cpp reaches through Vulkan and
 [armless's driver](/docs/gpu#programs-that-use-vulkan).
 
 With `--temp 0` it always takes the likeliest next word, so the same opening gives the same story, and
-the page can compare yours with the one written natively. Tick "a new story each time" to let it choose
-at random.
+the page can compare yours with the one written natively. Tick "keep writing" to let it choose
+at random, one story after another until you press stop.
 
 ## The GPU and the emulated CPU
 

@@ -4,6 +4,7 @@
       <div class="pane-bar"><span class="pane-name">shade</span><span class="end" data-says role="status">waiting for the machine</span></div>
       <canvas class="view" width="640" height="400" role="img" aria-label="What the shader draws"></canvas>
       <div class="side-body">
+        <button type="button" class="btn btn-primary" data-live disabled>keep it running</button>
         <fieldset class="allow row">
           <legend class="side-h">Draw</legend>
           <label><input type="radio" name="file" value="room.glsl" checked disabled> room.glsl</label>

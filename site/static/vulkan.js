@@ -12,9 +12,10 @@ window.ArmlessVulkan = (() => {
   const gpu = async () => !!(await navigator.gpu?.requestAdapter().catch(() => null));
 
   // vm.spawn, its output handed over as it comes: a pipe holds 64 KB, and the program waits while
-  // it is full. The job has `done`, a promise of its exit status.
+  // it is full. The job has `done`, a promise of its exit status. With `shown`, output is left in the
+  // pipe while the tab is hidden, so a program that draws without end waits and leaves the GPU alone.
   const waiting = new WeakMap();
-  async function start(vm, spec, { out = () => {}, err = () => {} } = {}) {
+  async function start(vm, spec, { out = () => {}, err = () => {}, shown = false } = {}) {
     if (!waiting.has(vm)) {
       const jobs = new Map();
       waiting.set(vm, jobs);
@@ -27,6 +28,7 @@ window.ArmlessVulkan = (() => {
     const job = await vm.spawn(spec);
     job.done = new Promise((resolve) => {
       (function more() {
+        if (shown && document.hidden) return document.addEventListener("visibilitychange", more, { once: true });
         const { stdout, stderr, exit } = job.poll();
         if (stdout.length) out(stdout);
         if (stderr.length) err(text(stderr));
@@ -72,16 +74,20 @@ window.ArmlessVulkan = (() => {
     };
   }
 
-  // The pointer over the canvas, as shade reads it from stdin: 'm' and two i16
+  // The pointer over the canvas, as shade reads it from stdin: 'm' and two i16, 0 and 0 once it left
   function pointer(canvas, job) {
-    canvas.addEventListener("pointermove", (e) => {
-      const r = canvas.getBoundingClientRect();
+    const tell = (x, y) => {
       const m = new DataView(new ArrayBuffer(5));
       m.setUint8(0, 109);
-      m.setInt16(1, ((e.clientX - r.left) / r.width) * W, true);
-      m.setInt16(3, ((e.clientY - r.top) / r.height) * H, true);
+      m.setInt16(1, x, true);
+      m.setInt16(3, y, true);
       try { job()?.write(new Uint8Array(m.buffer)); } catch { /* it has just ended */ }
+    };
+    canvas.addEventListener("pointermove", (e) => {
+      const r = canvas.getBoundingClientRect();
+      tell(Math.max(1, ((e.clientX - r.left) / r.width) * W), ((e.clientY - r.top) / r.height) * H);
     });
+    canvas.addEventListener("pointerleave", () => tell(0, 0));
   }
 
   // Once a second, in `el`: the share of the time spent inside the machine's run loop, and the
