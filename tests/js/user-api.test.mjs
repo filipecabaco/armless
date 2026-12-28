@@ -470,7 +470,8 @@ test("every restore is seeded afresh, after the state is in", async () => {
 });
 
 test("the wall clock moves on between two readings, as names made from it need (mkstemp)", async () => {
-  const { out } = await exec({ argv: ["/bin/wall"] });
+  // (A terminal would write a newline among these bytes as two)
+  const { out } = await exec({ argv: ["/bin/wall"], plain_std: true });
   const words = new BigUint64Array(out.slice().buffer);
   const at = Array.from({ length: READINGS }, (_, i) => words[2 * i] * 1_000_000_000n + words[2 * i + 1]);
   for (let i = 1; i < READINGS; i++) assert.ok(at[i] > at[i - 1], `reading ${i}: ${at[i]} after ${at[i - 1]}`);
