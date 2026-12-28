@@ -672,14 +672,10 @@ unsafe extern "system" fn allocate(
         }
         host = Some(Host::new(p, layout));
     }
-    let seen = host.is_some();
     let kinds = usage::STORAGE | usage::UNIFORM | usage::COPY_SRC | usage::COPY_DST;
     match device.link(|l| l.create(size, kinds)) {
         Ok(id) => {
             *out = handle(Memory { id, size, host });
-            if seen {
-                device.add(*out);
-            }
             R::SUCCESS
         },
         Err(e) => check(Err(e)),
@@ -733,11 +729,8 @@ unsafe extern "system" fn create_buffer(
     R::SUCCESS
 }
 
-unsafe extern "system" fn destroy_buffer(d: u64, b: u64, _a: Callbacks) {
-    if b != 0 {
-        object::<Device>(d).unbind(b);
-        free::<Buffer>(b);
-    }
+unsafe extern "system" fn destroy_buffer(_d: u64, b: u64, _a: Callbacks) {
+    free::<Buffer>(b);
 }
 
 unsafe extern "system" fn requirements(_d: u64, b: u64, out: *mut vk::MemoryRequirements) {

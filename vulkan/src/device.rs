@@ -76,8 +76,6 @@ pub struct Submission<'a> {
 
 struct State {
     link: Link,
-    /// Memory the program sees, for what it writes there
-    mapped: Vec<u64>,
     /// What of it the GPU may have written since the program last waited: from, bytes
     written: Vec<(u64, u64, u64)>,
     /// Whether anything was submitted since then
@@ -99,8 +97,6 @@ pub struct Host {
     pub layout: Layout,
     /// What of it the GPU has
     seen: Mutex<Vec<u8>>,
-    /// Where buffers are placed, as from and to: the rest is not the GPU's to see
-    used: Mutex<Vec<(u64, u64)>>,
 }
 
 pub struct Buffer {
@@ -138,6 +134,9 @@ pub struct Pipeline {
     pub bindings: Vec<Binding>,
 }
 
+/// By set number: the set and its dynamic offsets.
+pub type Sets = BTreeMap<u32, (u64, Vec<u32>)>;
+
 /// What a dispatch binds: a buffer's id, from, bytes.
 type Bound = (u32, u64, u64);
 
@@ -146,8 +145,7 @@ pub struct CommandBuffer {
     pub d: Dispatchable,
     pub commands: Vec<Command>,
     pub pipeline: u64,
-    /// By set number: the set and its dynamic offsets
-    pub sets: BTreeMap<u32, (u64, Vec<u32>)>,
+    pub sets: Sets,
     pub push: Vec<u8>,
 }
 
@@ -162,7 +160,7 @@ pub enum Groups {
 pub enum Command {
     Dispatch {
         pipeline: u64,
-        sets: BTreeMap<u32, (u64, Vec<u32>)>,
+        sets: Sets,
         push: Vec<u8>,
         groups: Groups,
     },
@@ -257,7 +255,6 @@ impl Host {
             at,
             layout,
             seen: Mutex::new(vec![0; layout.size()]),
-            used: Mutex::default(),
         }
     }
 }
@@ -265,32 +262,8 @@ impl Host {
 impl Buffer {
     /// Places it in memory.
     ///
-    /// # Safety
-    /// `memory` is one there is.
-    pub unsafe fn bind(&self, memory: u64, at: u64) {
-        if self.place.set((memory, at)).is_ok() {
-            if let Some(h) = &object::<Memory>(memory).host {
-                h.used.lock().unwrap().push((at, at + self.size));
-            }
-        }
-    }
-
-    /// Takes it out of its memory.
-    ///
-    /// # Safety
-    /// `memories` are those there are: a program may free a buffer's memory before the buffer.
-    unsafe fn unbind(&self, memories: &[u64]) {
-        let Some((memory, at)) = self.place.get() else {
-            return;
-        };
-        if memories.contains(memory) {
-            if let Some(h) = &object::<Memory>(*memory).host {
-                let mut used = h.used.lock().unwrap();
-                if let Some(i) = used.iter().position(|u| *u == (*at, at + self.size)) {
-                    used.swap_remove(i);
-                }
-            }
-        }
+    pub fn bind(&self, memory: u64, at: u64) {
+        let _ = self.place.set((memory, at));
     }
 
     /// `bytes` of it from `at` on, or all there are.
@@ -308,29 +281,125 @@ impl Buffer {
     }
 }
 
-impl State {
-    /// Sends what the program wrote into memory it sees since the GPU last had it.
-    unsafe fn upload(&mut self) -> io::Result<()> {
-        for m in &self.mapped {
-            let m: &Memory = object(*m);
-            let Some(h) = &m.host else { continue };
-            let mut seen = h.seen.lock().unwrap();
-            let now = std::slice::from_raw_parts(h.at, seen.len());
-            for (from, to) in h.used.lock().unwrap().iter() {
-                // Whole pages: an allocation is of those
-                let mut at = *from as usize / PAGE * PAGE;
-                let to = (*to as usize).next_multiple_of(PAGE).min(now.len());
-                while at < to {
-                    let mut end = at;
-                    while end < to && !same(&now[end..end + PAGE], &seen[end..end + PAGE]) {
-                        end += PAGE;
-                    }
-                    if end > at {
-                        seen[at..end].copy_from_slice(&now[at..end]);
-                        self.link.write(m.id, at as u64, &seen[at..end])?;
-                    }
-                    at = end + PAGE;
+impl Binding {
+    /// The memory its descriptor is of, or none if it is the push constants'.
+    unsafe fn piece<'a>(&self, sets: &Sets) -> Option<io::Result<Piece<'a>>> {
+        let From::Descriptor {
+            set,
+            binding,
+            element,
+        } = self.from
+        else {
+            return None;
+        };
+        let find = || {
+            let (set, offsets) = sets
+                .get(&set)
+                .ok_or_else(|| bad("a descriptor set is not bound"))?;
+            let set: &Set = object(*set);
+            let slot = (binding, element);
+            let (buffer, mut at, bytes) = *set
+                .bound
+                .lock()
+                .unwrap()
+                .get(&slot)
+                .ok_or_else(|| bad("a descriptor was not written"))?;
+            if let Some(i) = set.dynamic().position(|s| s == slot) {
+                at += offsets.get(i).copied().unwrap_or(0) as u64;
+            }
+            object::<Buffer>(buffer).piece(at, bytes)
+        };
+        Some(find())
+    }
+}
+
+impl Command {
+    /// Calls `f` with each piece of memory it reads or writes. (What it cannot find is an error
+    /// as it runs.)
+    unsafe fn uses(&self, mut f: impl FnMut(Piece)) {
+        let mut piece = |buffer: u64, at, bytes| {
+            if let Ok(p) = object::<Buffer>(buffer).piece(at, bytes) {
+                f(p);
+            }
+        };
+        match self {
+            Command::Dispatch {
+                pipeline,
+                sets,
+                groups,
+                ..
+            } => {
+                if let Groups::In { buffer, at } = groups {
+                    piece(*buffer, *at, 12);
                 }
+                let bindings = &object::<Pipeline>(*pipeline).bindings;
+                for p in bindings.iter().filter_map(|b| b.piece(sets)?.ok()) {
+                    f(p);
+                }
+            },
+            Command::Copy { from, to, region } => {
+                piece(*from, region.src_offset, region.size);
+                piece(*to, region.dst_offset, region.size);
+            },
+            Command::Fill {
+                buffer, at, bytes, ..
+            } => piece(*buffer, *at, *bytes),
+            Command::Update { buffer, at, data } => piece(*buffer, *at, data.len() as u64),
+            Command::Event { .. } => {},
+        }
+    }
+}
+
+impl State {
+    /// Sends what the program wrote into memory these commands use since the GPU last had it.
+    /// Programs share far more memory with the GPU than one submission uses.
+    unsafe fn upload<'a>(&mut self, commands: impl Iterator<Item = &'a Command>) -> io::Result<()> {
+        let mut used = vec![];
+        for c in commands {
+            c.uses(|p| {
+                if let Some(h) = &p.memory.host {
+                    // Whole pages: an allocation is of those
+                    let from = p.at as usize / PAGE * PAGE;
+                    let to = (p.at + p.bytes).next_multiple_of(PAGE as u64) as usize;
+                    used.push((
+                        p.memory as *const Memory as u64,
+                        from,
+                        to.min(h.layout.size()),
+                    ));
+                }
+            });
+        }
+        used.sort_unstable();
+        let mut last = (0, 0);
+        for (memory, from, to) in used {
+            // What the one before it looked at is done
+            let mut at = if last.0 == memory { from.max(last.1) } else { from };
+            last = (memory, at.max(to));
+            let m: &Memory = object(memory);
+            let Some(h) = &m.host else { continue };
+            let now = std::slice::from_raw_parts(h.at, h.layout.size());
+            while at < to {
+                let mut seen = h.seen.lock().unwrap();
+                let mut end = at;
+                while end < to && !same(&now[end..end + PAGE], &seen[end..end + PAGE]) {
+                    end += PAGE;
+                }
+                if end == at {
+                    at += PAGE;
+                    continue;
+                }
+                // Where the GPU wrote to these pages too, its part comes back first
+                let both = |(w, start, n): &(u64, u64, u64)| {
+                    *w == memory && (*start as usize) < end && (start + n) as usize > at
+                };
+                if self.written.iter().any(both) {
+                    drop(seen);
+                    self.sync()?;
+                    continue;
+                }
+                seen[at..end].copy_from_slice(&now[at..end]);
+                self.link.write(m.id, at as u64, &seen[at..end])?;
+                at = end;
             }
         }
         Ok(())
@@ -471,36 +540,17 @@ impl State {
     unsafe fn dispatch(
         &mut self,
         p: &Pipeline,
-        sets: &BTreeMap<u32, (u64, Vec<u32>)>,
+        sets: &Sets,
         push: &[u8],
         groups: [u32; 3],
     ) -> io::Result<()> {
         let mut bound = vec![];
         for b in &p.bindings {
-            let From::Descriptor {
-                set,
-                binding,
-                element,
-            } = b.from
-            else {
+            let Some(to) = b.piece(sets) else {
                 bound.push(self.constants(push)?);
                 continue;
             };
-            let (set, offsets) = sets
-                .get(&set)
-                .ok_or_else(|| bad("a descriptor set is not bound"))?;
-            let set: &Set = object(*set);
-            let slot = (binding, element);
-            let (buffer, mut at, bytes) = *set
-                .bound
-                .lock()
-                .unwrap()
-                .get(&slot)
-                .ok_or_else(|| bad("a descriptor was not written"))?;
-            if let Some(i) = set.dynamic().position(|s| s == slot) {
-                at += offsets.get(i).copied().unwrap_or(0) as u64;
-            }
-            let to = object::<Buffer>(buffer).piece(at, bytes)?;
+            let to = to?;
             if b.writes {
                 self.wrote(&to);
             }
@@ -599,7 +649,6 @@ impl Device {
             }),
             state: Mutex::new(State {
                 link,
-                mapped: vec![],
                 written: vec![],
                 busy: false,
                 spare: vec![],
@@ -619,11 +668,6 @@ impl Device {
         f(&mut self.state().link)
     }
 
-    /// Notes memory the program sees.
-    pub fn add(&self, memory: u64) {
-        self.state().mapped.push(memory);
-    }
-
     /// Forgets memory, once what uses it has run.
     ///
     /// # Safety
@@ -631,16 +675,7 @@ impl Device {
     pub unsafe fn remove(&self, memory: u64) -> io::Result<()> {
         let mut s = self.state();
         let r = s.sync();
-        s.mapped.retain(|m| *m != memory);
         r.and_then(|()| s.link.destroy(object::<Memory>(memory).id))
-    }
-
-    /// Takes a buffer out of its memory.
-    ///
-    /// # Safety
-    /// `buffer` is one of this device's.
-    pub unsafe fn unbind(&self, buffer: u64) {
-        object::<Buffer>(buffer).unbind(&self.state().mapped);
     }
 
     /// Runs submissions now, or those that wait for the program once it signals.
@@ -675,7 +710,7 @@ impl Device {
     unsafe fn run(&self, submission: &Submission) -> io::Result<()> {
         let mut s = self.state();
         let mut run = || {
-            s.upload()?;
+            s.upload(submission.lists.iter().flat_map(|l| l.iter()))?;
             s.busy = true;
             for c in submission.lists.iter().flat_map(|l| l.iter()) {
                 s.run(c)?;

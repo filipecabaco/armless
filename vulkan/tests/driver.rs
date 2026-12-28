@@ -802,3 +802,51 @@ fn memory_is_shared_and_copied_by_the_byte() {
         assert_eq!(b.words(), want.collect::<Vec<_>>());
     }
 }
+
+/// Only what a submission uses is looked at for the program's changes: one written before a
+/// submission that does not use it still reaches the one that does.
+#[test]
+fn what_the_program_wrote_reaches_the_submission_that_uses_it() {
+    let Some(v) = Vulkan::open() else { return };
+    let [a, b, other, c] = [0; 4].map(|_| v.buffer(8192, HOST));
+    let copy = |from: Buffer, to: Buffer| {
+        let whole = [vk::BufferCopy::default().size(8192)];
+        v.run(|c| unsafe { v.d.cmd_copy_buffer(c, from.b, to.b, &whole) });
+    };
+    for turn in 1..4 {
+        a.put(&[turn; 8192]);
+        copy(other, c);
+        copy(a, b);
+        assert_eq!(b.get(), [turn; 8192]);
+    }
+}
+
+/// Two submissions with no wait between them, and in between the program writes beside what the
+/// first one wrote, on the same page: neither loses the other's.
+#[test]
+fn both_sides_write_to_one_page() {
+    let Some(v) = Vulkan::open() else { return };
+    let (a, b) = (v.buffer(64, HOST), v.buffer(64, HOST));
+    unsafe {
+        let info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(v.pool)
+            .command_buffer_count(2);
+        let c = v.d.allocate_command_buffers(&info).unwrap();
+        for c in &c {
+            v.d.begin_command_buffer(*c, &Default::default()).unwrap();
+        }
+        v.d.cmd_fill_buffer(c[0], a.b, 0, 32, 0x0707_0707);
+        v.d.cmd_copy_buffer(c[1], a.b, b.b, &[vk::BufferCopy::default().size(64)]);
+        let submit = |c: &vk::CommandBuffer| {
+            v.d.end_command_buffer(*c).unwrap();
+            let c = [*c];
+            let info = [vk::SubmitInfo::default().command_buffers(&c)];
+            v.d.queue_submit(v.queue, &info, vk::Fence::null()).unwrap();
+        };
+        submit(&c[0]);
+        std::ptr::write_bytes(a.p.add(32), 9, 32);
+        submit(&c[1]);
+        v.d.device_wait_idle().unwrap();
+    }
+    assert_eq!(b.get(), [[7; 32], [9; 32]].concat());
+}

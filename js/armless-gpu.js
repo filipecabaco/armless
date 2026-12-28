@@ -384,6 +384,23 @@
       return this.device.popErrorScope().catch((e) => e);
     }
 
+    /**
+     * Waits for the GPU. Firefox looks for finished work every 100 ms, or when more is submitted
+     * (bugzilla.mozilla.org/show_bug.cgi?id=1870699): there, empty submissions make it look sooner.
+     */
+    soon(promise) {
+      if (!this.options.nudge) return promise;
+      let waiting = true, ms = 0;
+      const nudge = () => {
+        if (!waiting || this.closed) return;
+        this.device.queue.submit([]);
+        ms = Math.min(8, ms + 1);
+        setTimeout(nudge, ms);
+      };
+      setTimeout(nudge, 0);
+      return promise.finally(() => { waiting = false; });
+    }
+
     submit() {
       this.recorded = 0;
       if (this.encoder) {
@@ -554,7 +571,7 @@
             done();
             throw e;
           }
-          return mapped.then(() => [new Uint8Array(staging.getMappedRange()).slice()]).finally(done);
+          return this.soon(mapped).then(() => [new Uint8Array(staging.getMappedRange()).slice()]).finally(done);
         }
         case Op.Destroy: {
           this.remove(d.u32());
@@ -562,7 +579,7 @@
         }
         case Op.Finish:
           this.submit();
-          return dev.queue.onSubmittedWorkDone().then(() => []);
+          return this.soon(dev.queue.onSubmittedWorkDone()).then(() => []);
       }
     }
   }
@@ -580,7 +597,8 @@
     const port = options.port || 7070;
     // One budget for all of this guest's connections
     const shared = budget(options);
-    const o = { log: options.log || ((m) => console.warn(m)), wgsl_features: gpu && gpu.wgslLanguageFeatures, budget: shared };
+    const o = { log: options.log || ((m) => console.warn(m)), wgsl_features: gpu && gpu.wgslLanguageFeatures, budget: shared,
+      nudge: options.nudge ?? (typeof navigator !== "undefined" && /Firefox\//.test(navigator.userAgent || "")) };
     const on = (conn) => {
       if (conn.port !== port || String(conn.host).toLowerCase() !== host) return;
       if (!gpu) {

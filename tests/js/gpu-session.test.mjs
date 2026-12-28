@@ -47,3 +47,22 @@ test("long frames still coming are bounded across a guest's connections", async 
   sessions[0].close();
   assert.deepEqual([b.pending, b.waiting.size], [0, 0]);
 });
+
+test("in Firefox, which looks for finished work when more is submitted, empty submissions follow until it is done", async () => {
+  for (const nudge of [true, false]) {
+    const { dev, adapter } = stand_in();
+    let empty = 0, finish, replies = 0;
+    dev.queue.submit = (list) => { empty += list.length === 0; };
+    dev.queue.onSubmittedWorkDone = () => new Promise((r) => { finish = r; });
+    const s = new Session({ ...conn(), write() { replies++; } }, adapter, { budget: budget({}), nudge });
+    s.data(op(Op.Finish).frame());
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(empty > 1, nudge);
+    finish();
+    await tick();
+    const then = empty;
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual([empty, replies], [then, 1], "and none after");
+    s.close();
+  }
+});
