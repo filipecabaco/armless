@@ -1,4 +1,5 @@
-/* armless site. Dark, one typeface, state by brightness, colour only for failure.
+/* armless site. Dark, one typeface, state by brightness, colour only for failure and,
+   quietly, in code.
    Space Mono throughout (SIL OFL, self-hosted). */
 
 @font-face { font-family: "Space Mono"; font-weight: 400; font-style: normal; font-display: swap; src: url("fonts/SpaceMono-400.woff2") format("woff2"); }
@@ -19,6 +20,12 @@
   --console: oklch(0.1 0.008 70);
   --console-ink: oklch(0.93 0.012 70);
   --console-select: oklch(0.34 0.012 70);
+
+  /* code: tints of the text colour, far enough from --error to not be read as it */
+  --code-word:   oklch(0.80 0.055 300);
+  --code-name:   oklch(0.84 0.050 235);
+  --code-string: oklch(0.83 0.055 145);
+  --code-value:  oklch(0.85 0.060 85);
 
   --mono: "Space Mono", ui-monospace, "SF Mono", Menlo, monospace;
   --out: cubic-bezier(0.16, 1, 0.3, 1);
@@ -202,6 +209,13 @@ pre {
   font-size: 0.8125rem; line-height: 1.7; tab-size: 2;
 }
 pre code { background: none; padding: 0; font-size: inherit; overflow-wrap: normal; white-space: pre; }
+/* Highlighted as the site is built (lumis, in site/build.exs) */
+[class^="l-comment"] { color: var(--faint); }
+[class^="l-keyword"], .l-tag { color: var(--code-word); }
+[class^="l-function"], [class^="l-type"], .l-constructor, .l-tag-attribute { color: var(--code-name); }
+[class^="l-string"], [class^="l-character"] { color: var(--code-string); }
+[class^="l-number"], [class^="l-boolean"], [class^="l-constant"], .l-property { color: var(--code-value); }
+[class^="l-punctuation"], .l-operator, .l-tag-delimiter { color: var(--muted); }
 .code { position: relative; margin: 1.2rem 0; }
 .code pre { margin: 0; padding-right: 5rem; }
 .embed .code { max-width: 58rem; }
@@ -266,7 +280,8 @@ pre code { background: none; padding: 0; font-size: inherit; overflow-wrap: norm
 .prose td { vertical-align: top; padding: 0.65rem 1rem; border-bottom: 1px solid var(--line); }
 .prose tr:last-child td { border-bottom: 0; }
 .prose td:first-child, .prose td:first-child code { white-space: nowrap; }
-.prose td:not(:first-child) { min-width: 12rem; }
+.prose td:not(:first-child) { min-width: 6.5rem; }
+.prose td:nth-child(2):last-child { min-width: 12rem; }
 .prose td code { background: var(--raised); }
 .prose tr:target td { background: var(--surface); }
 .prose tr[id] { scroll-margin-top: 1.5rem; }
@@ -283,11 +298,12 @@ pre code { background: none; padding: 0; font-size: inherit; overflow-wrap: norm
 .lost-body { max-width: 40rem; margin: 3rem auto; padding: 0 var(--gutter); }
 
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; scroll-behavior: auto !important; } }
-@media (forced-colors: active) { .btn, pre, .table-wrap, .machine { border: 1px solid CanvasText; } }
+@media (forced-colors: active) { pre span { color: CanvasText; } .btn, pre, .table-wrap, .machine { border: 1px solid CanvasText; } }
 @media print {
   .bar, .side, .toc, .pager, .skip, .demo, .foot { display: none; }
   body { background: #fff; color: #000; }
   pre { background: #fff; border: 1px solid #999; color: #000; }
+  pre span { color: inherit !important; }
 }
 
 /* Per-CPU bars in the machine pane */

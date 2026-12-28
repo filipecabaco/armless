@@ -38,7 +38,7 @@ Name is lowercase: `armless`. Copy must read as written by the maintainer: plain
 
 ## Evidence on Hand
 
-`Readme.md`, `docs/armless.md`, `docs/hypervisor.md`, `docs/profiling.md`, the test table in the README. Absent: testimonials, users, benchmark charts, a hosted demo. Do not invent them.
+`Readme.md` and `docs/`: `docs/speed.md` for speed, `docs/testing.md` for the tests. Absent: testimonials, users, benchmark charts, a hosted demo. Do not invent them.
 
 ## Product Principles
 

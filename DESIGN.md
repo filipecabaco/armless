@@ -1,6 +1,6 @@
 # Design
 
-Minimalist and dark, after vitro.run: one monospace typeface, a warm near-black ground, thin lines, state by brightness, colour only for failure. Source: `site/static/style.css`.
+Minimalist and dark, after vitro.run: one monospace typeface, a warm near-black ground, thin lines, state by brightness, colour only for failure and, quietly, in code. Source: `site/static/style.css`.
 
 ## Color
 
@@ -15,6 +15,7 @@ Minimalist and dark, after vitro.run: one monospace typeface, a warm near-black 
 | muted | `oklch(0.74 0.010 70)` | secondary text |
 | faint | `oklch(0.66 0.009 70)` | captions, inactive links, the heap-peak line |
 | error | `oklch(0.66 0.17 28)` | failure only |
+| code | words `oklch(0.80 0.055 300)`, names `oklch(0.84 0.050 235)`, strings `oklch(0.83 0.055 145)`, values `oklch(0.85 0.060 85)` | highlighted code only. Low chroma, and no hue near error's |
 | console | `oklch(0.1 0.008 70)` | the terminal |
 
 ## Type
@@ -27,12 +28,12 @@ Space Mono 400 and 700 for everything, including the console. Self-hosted subset
 - **Machine pane:** from `vm.smp_report()` and `vm.memory_report()` once a second: instructions per second across all CPUs, the number of CPUs, JIT blocks, linear memory, one bar per CPU (its share of the busiest CPU's rate, solid text colour on raised), and a chart of the total over two minutes.
 - **Docs:** plain list of pages on the left (current page underlined), the page, "on this page" on the right from 76rem. Tables scroll inside a ruled region.
 - **Buttons:** quiet until pointed at; primary is solid text colour. 44px tall on touch screens.
-- **Code blocks:** Space Mono like everything else, with a quiet copy button (added by `site.js`; without JavaScript the text is still selectable). Short inline code never breaks mid-token.
+- **Code blocks:** Space Mono like everything else, highlighted as the site is built (no script), with a quiet copy button (added by `site.js`; without JavaScript the text is still selectable). Short inline code never breaks mid-token.
 - **Console:** the guest boots and the page types `trench`, a script in the initramfs: one busybox awk per CPU draws every Nth row of a ray-cast trench run in place, a new run (seeded weave, panels, TIE fighters and bolts, ending in the exhaust port) every 120 frames. The status line says only what the page has seen happen (booting, starting, flying the trench on N CPUs, the shell is yours). Escape, then Tab, leaves the terminal; a polite live region reads the guest's last line to screen readers.
 - **Small screens:** the page list and "on this page" fold into two collapsed rows above the content.
 
 ## Rules
 
 - Nothing on the page is simulated. The console is the guest's output, the figures are armless's report.
-- No cards, no shadows, no gradients, no accent colour.
+- No cards, no shadows, no gradients, no accent colour. Highlighted code is the one exception.
 - Little copy on the landing page. Claims come from `Readme.md` and `docs/`.

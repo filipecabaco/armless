@@ -51,9 +51,11 @@ Both interpret unless asked for more: `ARMLESS_JIT=native` compiles hot code, an
 
 | For | Read |
 |---|---|
-| Options, events, calls, the native API | Readme.md |
+| Examples, in a page and natively | docs/usage.md |
+| Options, events and calls of armless.js | docs/browser-api.md |
+| The commands and the Rust crates | docs/native-api.md |
 | Which file does what | docs/map.md |
-| How it works | docs/armless.md |
+| How it works | docs/how-it-works.md, then docs/armless.md and docs/user-mode.md |
 | Speed | the skill armless-performance, docs/profiling.md |
 | How each check is run | `.github/workflows/ci.yml` |
 

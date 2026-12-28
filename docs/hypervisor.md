@@ -1,32 +1,27 @@
-# Running guests in hardware
+# Hardware virtualization
 
-With the `hypervisor` cargo feature, armless runs a machine's CPUs on the host's own cores where
-the host has a hypervisor it can drive, and keeps everything else as it is: the devices, the
-board, the runner. Elsewhere (x86_64 hosts, wasm, a container without `/dev/kvm`) the feature
-compiles to nothing or falls back, and the interpreter and the JIT run the machine as before.
+On a computer with an arm64 CPU, armless can run a guest on the CPU itself instead of emulating it. Computation then runs [about 20 times faster](speed.md#native-and-browser) or more. The devices, the
+network and the snapshots stay armless's own.
 
-| host | backend | file |
-|---|---|---|
-| macOS on Apple silicon | Hypervisor.framework | `src/cpu/hv.rs` |
-| Linux arm64 with `/dev/kvm` | KVM | `src/cpu/kvm.rs` |
+| host | uses |
+|---|---|
+| macOS on Apple silicon | Hypervisor.framework |
+| Linux arm64 with `/dev/kvm` | KVM |
 
-`src/cpu/hw.rs` is what the two share: the architectural state moving between `Cpu` and a vCPU
-(`hw_load` when `run` starts, `hw_store` when it returns), device accesses served by `phys_read` /
-`phys_write`, HVC and SMC as PSCI calls (`psci_call`), and the instructions the hardware gives no
-syndrome for (a pair, writeback, SIMD&FP to a device), which the interpreter runs one at a time.
+It needs a guest with a kernel: [user mode](user-mode.md) always emulates. Where the host can't do it, armless says why and uses the JIT or the interpreter, whichever `ARMLESS_JIT` says.
 
-## Using it
+## Turn it on
 
 ```sh
 cargo build --release --features hypervisor --bin armless-run
-ARMLESS_HV=1 build/release/armless-run --kernel Image --initrd initrd --smp 4
+ARMLESS_HV=1 build/release/armless-run --kernel Image --initrd initrd.cpio --smp 4
 ```
 
-`ARMLESS_HV=1` asks for it (or `Cpu::enable_hypervisor`); when the host can't, armless says why
-and runs as `ARMLESS_JIT` says.
+In your own program, build `armless` with the `hypervisor` feature. `runner::new_vm` reads `ARMLESS_HV`, or call `enable_hypervisor()` on each CPU.
 
-On macOS the binary must be signed with the `com.apple.security.hypervisor` entitlement (an
-ad-hoc signature is enough), or Hypervisor.framework refuses to make the VM:
+### On macOS
+
+The binary must be signed with the hypervisor entitlement. An ad-hoc signature is enough:
 
 ```sh
 cat > hv.entitlements <<'EOF'
@@ -37,87 +32,50 @@ EOF
 codesign -s - -f --entitlements hv.entitlements build/release/armless-run
 ```
 
-On Linux the process needs read and write access to `/dev/kvm`. Containers usually have none
-(OrbStack's have none, even privileged); armless then falls back.
+Sign it again after every build.
 
-## The interrupt controller
+### On Linux
 
-armless emulates a GICv2. With Hypervisor.framework armless keeps it: the guest's GIC accesses
-come out as device accesses, and armless raises the vCPU's IRQ line.
+The process needs read and write access to `/dev/kvm`. Containers usually don't have it.
 
-KVM has no GICv2 to offer on GICv3 hosts (all recent ones), so armless drives each vCPU's IRQ
-line itself (`KVM_IRQ_LINE`). Under some nested hypervisors (Apple's, which Lima VMs on a Mac use,
-and likely cloud VMs) that line wakes the vCPU but the guest never takes the interrupt. So
-before a boot, `hypervisor_probe` runs a guest of a few instructions that waits for that interrupt:
+## What it gains
 
-- taken: armless's GICv2, as with Hypervisor.framework;
-- not taken: KVM's in-kernel GICv3 (`Machine::gic_v3`). The device tree describes a GICv3 (its
-  redistributors from `board::GICR_BASE`), the devices' lines go to KVM as SPIs
-  (`Machine::irq_sink`), and KVM handles the timer and the interrupts between CPUs itself.
+A shell loop of 300,000 steps and `md5sum` of 64 MiB, in an Alpine guest:
 
-A machine on KVM's GICv3 can't be saved yet: its interrupt controller's state is in the host's
-kernel, which a snapshot doesn't hold (`StateSaver::new` refuses).
-
-## What it gave
-
-The Alpine kernel and initramfs of a snowglobe site, booted with `armless-run`; a shell loop of
-300 000 iterations and `md5sum` of 64 MiB, timed by the guest's clock:
-
-| | the JIT | in hardware | |
+| | the JIT | on the hardware | |
 |---|---|---|---|
 | macOS (M5 Pro), loop | 7.42 s | 0.22 s | 34× |
 | macOS, `md5sum` | 0.66 s | 0.11 s | 6× |
-| Linux in a Lima VM (nested KVM), loop | 8.19 s | 0.22 s | 37× |
-| Linux in a Lima VM, `md5sum` | 0.68 s | 0.13 s | 5× |
+| Linux in a VM on that Mac, loop | 8.19 s | 0.22 s | 37× |
+| Linux in a VM on that Mac, `md5sum` | 0.68 s | 0.13 s | 5× |
 
-Boot reaches `/init` at 0.08 s of guest time with Hypervisor.framework, 0.61 s with the JIT.
-Under nested KVM what exits to armless (device accesses: the UART during boot) is slow, as every
-exit goes through two hypervisors; on a host without one in between it is far cheaper.
+On macOS the kernel reached `/init` in 0.08 s, against 0.61 s with the JIT. Device access is the slow part, because each one leaves the guest. Inside another VM it is slower still.
 
-## The counter
+## Snapshots
 
-The guest's generic timer counts at a frequency it reads once, at boot, and keeps. armless emulates
-any frequency (`Machine::timer_freq`, 62.5 MHz by default), but hardware has one: the host's
-(24 MHz on Apple silicon; others differ). So:
+A snapshot made on the hardware usually goes on in the JIT or in a page. To resume one on the hardware, two things must match:
 
-- a machine that boots in hardware takes the host's frequency;
-- a snapshot carries its frequency (snapshot format version 3, written only for one other than the
-  default, so older readers still take default ones), and a restore takes it;
-- a restored machine goes on in hardware only at the host's frequency (and with armless's GIC):
-  otherwise armless says why and runs it with the interpreter and the JIT, whose counter keeps
-  the snapshot's rate. To make snapshots that resume in hardware, make them in hardware (or on a
-  host with that counter).
+- **The timer.** Linux reads the speed of its timer once, at boot. The JIT can imitate any speed, and hardware has only its own (24 MHz on Apple silicon). So make the snapshot on the hardware if you want to resume it there. If the speeds
+  differ, armless says so and uses the JIT.
+- **The CPU's features.** armless shows a guest its own set of features and hides the rest, such as pointer authentication, so that a snapshot works in both. KVM can't hide them all. If the guest saw some armless doesn't have, its snapshot restores only on hardware,
+  and a host without it stops and says why. Snapshots made on a Mac are not affected.
 
-In hardware the guest's counter goes on from armless's: the offset Hypervisor.framework's virtual
-timer (against `mach_absolute_time`) or KVM's VM-wide counter offset is given comes from the
-machine's timer bases (`Cpu::counter_offset`), the same for every CPU.
+A restored guest's wall clock starts at the moment of the snapshot.
 
-A restored guest's wall clock starts at its snapshot's moment; snowglobe's jobs set it to the
-host's time as they start, as after a resume from suspend.
+## Inside
 
-## The CPU's features
+`src/cpu/hw.rs` is what the two backends share. It moves registers between armless's CPU and the real one, serves device accesses, and answers the calls that start and stop CPUs. The interpreter runs the few device accesses the hardware can't describe.
+`src/cpu/hv.rs` is for macOS and `src/cpu/kvm.rs` for Linux.
 
-A guest in hardware is shown armless's own feature ID registers (`hw::MASKED_ID_REGS`): without
-pointer authentication, BTI, MTE, SVE, SME or FP16 it boots and behaves as under the emulator, and a
-snapshot made in hardware goes on in either. (Unmasked, a guest booted on an M5 signs its return
-addresses with keys a snapshot doesn't hold, and dies wherever it is restored.) The cache's
-registers (CTR_EL0, CLIDR_EL1, DCZID_EL0) stay the host's: they say what maintenance the hardware
-needs.
+**Interrupts.** With Hypervisor.framework armless keeps its own GICv2. KVM on recent hosts has no GICv2, so armless drives each CPU's interrupt line itself. Under some hypervisors, Apple's among them, that line never reaches the guest. So before a boot
+armless runs a guest of a few instructions to find out, and if it fails it uses KVM's own GICv3.
 
-Hypervisor.framework sets all of them but ID_AA64ISAR2_EL1, which it doesn't model before macOS 27
-(the guest reads it as zero). KVM refuses fields it doesn't let change: armless lowers them one at
-a time, and says which stay the host's. Linux 6.8 keeps FP16 and BTI, so a guest started there may
-use half-precision instructions armless can't run.
+**The counter.** The guest's counter goes on from where armless's was, by the same offset for every CPU. The timer's speed and any foreign CPU features are kept in the snapshot (format versions 3 and 4), and only when they differ from the defaults.
 
-What a guest started in hardware was shown, where it isn't armless's own, stays with the machine
-(`Machine::features`) and its snapshots (version 4). Such a snapshot restores only where its
-machine may run in hardware (`StateSaver`'s reader refuses it otherwise), its vCPUs are shown what
-the guest saw before, and it doesn't fall back to the JIT: a host that can't run it says why and
-stops. A snapshot made on an Apple silicon Mac shows armless's own, and goes on anywhere.
+**Features.** `hw::MASKED_ID_REGS` lists the registers armless shows in place of the host's. The cache registers stay the host's, because they say what maintenance the hardware needs. Hypervisor.framework can't set ID_AA64ISAR2_EL1 before macOS 27.
 
 ## Not yet
 
-- A machine on KVM's GICv3 can't be saved (its GIC is in the kernel).
-- Hypervisor.framework's own GICv3 (macOS 15 and later) is unused.
-- A bare-metal guest that uses exclusives with the MMU off (the self-test guest's `atomics`)
-  spins: real hardware does not promise exclusives on Device memory.
+- Saving a machine that uses KVM's GICv3: its state is in the host's kernel, so `StateSaver::new` refuses.
+- Hypervisor.framework's own GICv3 (macOS 15 and later).
+- Bare-metal guests that use exclusives with the MMU off. They spin, because real hardware doesn't promise exclusives there.

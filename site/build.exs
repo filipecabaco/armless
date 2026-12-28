@@ -8,47 +8,56 @@
 # site/templates. What this makes is what those routes need and the server shouldn't redo on
 # each request:
 #
-#   _out/site.etf   the content: the docs pages, cut from Readme.md (by its `##` headings) or one
-#                   of the files under docs/ (see @pages), rendered from markdown, their links made
-#                   site paths; the examples, from site/examples/<slug>.md (see @examples); the
-#                   landing page's snippet; the version; whether the machines are in the build
+#   _out/site.etf   the content: the docs pages, each a file under docs/ (the overview is the top
+#                   of Readme.md; see @pages), rendered from markdown, their code highlighted and
+#                   their links made site paths; the examples, from site/examples/<slug>.md (see
+#                   @examples); the landing page's snippet; the version; whether the machines are
+#                   in the build
 #   _out/static/    site/static as it is (scripts, styles, fonts, and demo/: the machines)
 
-Mix.install([{:mdex, "~> 0.16.0"}, {:mdex_native, "~> 0.5.0"}])
+# lumis highlights the code, with a parser for each language the docs use. A block in another
+# language is plain text.
+Mix.install(
+  [{:mdex, "~> 0.16.0"}, {:mdex_native, "~> 0.5.0"}] ++
+    for(lang <- ~w(bash cpp html javascript json rust toml wgsl)a, do: {:"lumis_wasm_#{lang}", "~> 0.26"}),
+  config: [mdex_native: [syntax_highlighter: :lumis]]
+)
 
 defmodule Site.Build do
   @repo "https://github.com/filipecabaco/armless"
 
-  # {slug, nav title, group, sources, description}
-  # A source is :intro (Readme.md before its first `##`), {:section, "Heading"}
-  # or {:file, "docs/x.md"}.
+  # {slug, nav title, group, source, description}
+  # A source is a file under docs/, or for the overview [:intro | "Heading"]: what Readme.md
+  # says before its first `##`, and its sections.
   @pages [
-    {"index", "Overview", "Start", [:intro, {:section, "What it has"}],
-     "What armless is, and what the machine has: CPU, backends, devices, filesystem, network, snapshots."},
-    {"getting-started", "Getting started", "Start",
-     [{:section, "Quick start"}, {:section, "Building"}],
-     "Run armless natively with armless-run or in a browser page with armless.js, and build the wasm files."},
-    {"browser-api", "Browser API", "Use", [{:section, "Browser API", promote: true}],
+    {"index", "Overview", "Start", [:intro, "What it has"],
+     "What armless is, and what the machine has: CPU, devices, filesystem, network, snapshots."},
+    {"getting-started", "Getting started", "Start", "docs/getting-started.md",
+     "Get armless into a page or a native program, make a filesystem for it, and build it."},
+    {"usage", "Using armless", "Start", "docs/usage.md",
+     "Examples of armless in a page, on the command line and from Rust: boot Linux, run a program, save and resume, network, GPU."},
+    {"browser-api", "Browser API", "Use", "docs/browser-api.md",
      "Options, events and calls of the armless.js Armless class."},
-    {"native-api", "Native API", "Use", [{:section, "Native API", promote: true}],
-     "Using the armless crate from Rust: NativeHost, Runner and the egress proxy settings."},
-    {"speed", "Speed", "Use", [{:file, "docs/speed.md"}],
-     "How fast armless is, what it does about it, and what makes a machine faster: profiles, extenders and options."},
-    {"gpu", "GPU", "Use", [{:file, "docs/gpu.md"}],
-     "WebGPU compute for guests: the visitor's GPU in a page, the host's natively, and llama.cpp on it."},
-    {"how-it-works", "How it works", "Internals", [{:section, "How it works", promote: true}],
-     "The interpreter, the JIT, hardware backends, the MMU, SMP, devices, snapshots and the browser memory model."},
-    {"design", "Design notes", "Internals", [{:file, "docs/armless.md"}],
+    {"native-api", "Native API", "Use", "docs/native-api.md",
+     "The armless-run and armless-exec commands, and the armless crates from Rust."},
+    {"speed", "Speed", "Use", "docs/speed.md",
+     "How fast armless is natively and in a browser, and what makes a machine faster."},
+    {"gpu", "GPU", "Use", "docs/gpu.md",
+     "WebGPU compute for guests: the visitor's GPU in a page, the computer's natively, and llama.cpp on it."},
+    {"how-it-works", "How it works", "Internals", "docs/how-it-works.md",
+     "How armless runs arm64 programs: the interpreter, the JIT, memory, devices and snapshots."},
+    {"user-mode", "User mode", "Internals", "docs/user-mode.md",
+     "Running a Linux program with no kernel: what it gets, how it works and what is missing."},
+    {"design", "Design notes", "Internals", "docs/armless.md",
      "The address map, the host interface, the 9p filesystem, the web relay, threads and the snapshot format."},
-    {"map", "Where things are", "Internals", [{:file, "docs/map.md"}],
-     "Which module to look in to change something, and which tests say it still works."},
-    {"hypervisor", "Hardware virtualization", "Internals", [{:file, "docs/hypervisor.md"}],
-     "Running guests on the host's own cores with Hypervisor.framework or KVM."},
-    {"profiling", "Measuring", "Internals", [{:file, "docs/profiling.md"}],
-     "Where the time goes: armless-run --stats, the benchmark guest, real workloads and criterion."},
-    {"testing", "Testing and releases", "Project",
-     [{:section, "Filesystem images"}, {:section, "Testing"}, {:section, "Releases"}],
-     "Building test filesystems, the test suites, and how a release is published."}
+    {"map", "Where things are", "Internals", "docs/map.md",
+     "Which file to open to change something, and which tests cover it."},
+    {"hypervisor", "Hardware virtualization", "Internals", "docs/hypervisor.md",
+     "Running guests on the computer's own CPU with Hypervisor.framework or KVM."},
+    {"profiling", "Measuring", "Internals", "docs/profiling.md",
+     "Where the time goes: armless-run --stats, the benchmark guest, real programs, and what did not pay."},
+    {"testing", "Testing and releases", "Project", "docs/testing.md",
+     "The test suites, test filesystems, and how a release is published."}
   ]
 
   # The examples, in the order they are listed: site/examples/<slug>.md, each a page with a
@@ -74,20 +83,19 @@ defmodule Site.Build do
   # Everything the server's routes render, as one term (site/server.exs reads it as it starts)
   @doc false
   def content do
-    # ARMLESS_SRC points at another checkout of the repository to cut the docs from
+    # ARMLESS_SRC points at another checkout of the repository to take the docs from
     root = System.get_env("ARMLESS_SRC") || Path.expand("..", __DIR__)
     readme = parse_readme(File.read!(Path.join(root, "Readme.md")))
 
     pages =
-      for {slug, title, group, sources, desc} <- @pages do
-        {md, src_dir, edit} = assemble(root, readme, sources)
+      for {slug, title, group, source, desc} <- @pages do
+        {md, file} = source(root, readme, source)
         {html, toc} = md |> render() |> add_ids()
-        %{slug: slug, title: title, group: group, desc: desc, html: html, toc: toc, dir: src_dir, edit: edit}
+        %{slug: slug, title: title, group: group, desc: desc, html: html, toc: toc, dir: dot(Path.dirname(file)), edit: file}
       end
 
-    owners = for p <- pages, {_, id, _} <- p.toc, into: %{}, do: {id, p.slug}
-    files = for p <- pages, f <- source_files(p), into: %{}, do: {f, p.slug}
-    pages = Enum.map(pages, &%{&1 | html: rewrite_links(&1, owners, files, root)})
+    files = Map.new(pages, &{&1.edit, &1.slug})
+    pages = Enum.map(pages, &%{&1 | html: rewrite_links(&1, files, root)})
 
     %{
       version: version(Path.join(root, "Cargo.toml")),
@@ -168,7 +176,9 @@ defmodule Site.Build do
   @doc false
   def embed(readme) do
     [_, code] = Regex.run(~r/```html\n(.*?)```/s, Map.fetch!(readme, "Quick start"))
-    code |> String.trim_trailing() |> h()
+    # the code alone: the page puts it in a <pre> of its own
+    [_, inner] = Regex.run(~r/<code[^>]*>(.*)<\/code>/s, render("```html\n" <> code <> "```"))
+    String.trim_trailing(inner)
   end
 
   defp version(cargo) do
@@ -201,67 +211,36 @@ defmodule Site.Build do
     |> Map.update!(:intro, fn intro -> intro |> String.replace(~r/\A# armless\s*/, "") end)
   end
 
-  defp assemble(root, _readme, [{:file, path}]) do
-    md = File.read!(Path.join(root, path))
-    {md |> String.replace(~r/\A# .*\n/, "") |> String.trim(), Path.dirname(path) |> dot(), path}
+  defp source(root, _readme, path) when is_binary(path) do
+    {File.read!(Path.join(root, path)) |> String.replace(~r/\A# .*\n/, "") |> String.trim(), path}
   end
 
-  defp assemble(_root, readme, sources) do
+  defp source(_root, readme, parts) do
     md =
-      sources
-      |> Enum.map(fn
-        :intro ->
-          Map.fetch!(readme, :intro)
-
-        {:section, name} ->
-          section(readme, name, "## " <> name <> "\n\n")
-
-        {:section, name, promote: true} ->
-          section(readme, name, "")
-      end)
-      |> Enum.join("\n\n")
-
-    {md, "", "Readme.md"}
-  end
-
-  defp section(readme, name, prefix) do
-    body = Map.fetch!(readme, name)
-    body = if prefix == "", do: promote(body), else: body
-    prefix <> body
-  end
-
-  # One section on its own page: its `###` headings become the page's `##`.
-  @doc false
-  def promote(body) do
-    {lines, _} =
-      body
-      |> String.split("\n")
-      |> Enum.map_reduce(false, fn line, fence ->
-        toggled = if String.starts_with?(line, "```"), do: not fence, else: fence
-
-        line =
-          if not fence and Regex.match?(~r/^[#]{3,4} /, line), do: String.replace_prefix(line, "#", ""), else: line
-
-        {line, toggled}
+      Enum.map_join(parts, "\n\n", fn
+        :intro -> Map.fetch!(readme, :intro)
+        name -> "## #{name}\n\n" <> Map.fetch!(readme, name)
       end)
 
-    Enum.join(lines, "\n")
+    {md, "Readme.md"}
   end
 
   defp dot("."), do: ""
   defp dot(d), do: d
-
-  defp source_files(%{edit: edit}), do: [edit]
 
   # ---- markdown ------------------------------------------------------------
 
   @doc false
   def render(md) do
     md
+    # ```rust,no_run and rust,ignore are for the doc tests (user/src/lib.rs)
+    |> String.replace(~r/^```rust,\S+$/m, "```rust")
     |> MDEx.to_html!(
       extension: [table: true, strikethrough: true],
-      syntax_highlight: nil
+      syntax_highlight: [formatter: {:html_linked, []}]
     )
+    # the <pre> is what scrolls, so it is what takes the focus
+    |> String.replace(~s( translate="no" tabindex="0"), "")
     |> String.replace("<table>", ~s(<div class="table-wrap" tabindex="0" role="region" aria-label="Table, scrolls sideways"><table>))
     |> String.replace("</table>", "</table></div>")
     |> String.replace("<pre", ~s(<pre tabindex="0"))
@@ -319,32 +298,16 @@ defmodule Site.Build do
   # ---- links ---------------------------------------------------------------
 
   @doc false
-  def rewrite_links(page, owners, files, root) do
+  def rewrite_links(page, files, root) do
     Regex.replace(~r/href="([^"]*)"/, page.html, fn whole, href ->
       cond do
-        String.starts_with?(href, ["http://", "https://", "mailto:"]) -> whole
-        # permalinks added by add_ids
-        String.starts_with?(href, "#") -> anchor(page, owners, whole, String.trim_leading(href, "#"))
-        true -> ~s(href="#{file_link(page, owners, files, root, href)}")
+        String.starts_with?(href, ["#", "http://", "https://", "mailto:"]) -> whole
+        true -> ~s(href="#{file_link(page, files, root, href)}")
       end
     end)
   end
 
-  defp anchor(page, owners, whole, id) do
-    case Map.get(owners, id) do
-      nil ->
-        IO.warn("#{page.slug}: no heading for ##{id}")
-        whole
-
-      owner when owner == page.slug ->
-        whole
-
-      owner ->
-        ~s(href="#{doc_path(owner)}##{id}")
-    end
-  end
-
-  defp file_link(page, owners, files, root, href) do
+  defp file_link(page, files, root, href) do
     [path, frag] =
       case String.split(href, "#", parts: 2) do
         [p] -> [p, nil]
@@ -354,8 +317,7 @@ defmodule Site.Build do
     full = Path.join(page.dir, path) |> Path.expand("/") |> String.trim_leading("/")
     suffix = if frag, do: "#" <> frag, else: ""
 
-    # Readme.md is cut into several pages: a heading of it is on the one that has it
-    case (full == "Readme.md" && owners[frag]) || Map.get(files, full) do
+    case Map.get(files, full) do
       nil ->
         abs = Path.join(root, full)
         kind = if File.dir?(abs), do: "tree", else: "blob"

@@ -22,7 +22,7 @@ In the order it pays:
 | `jit_refresh` | On by default in Firefox only, which needs it. |
 | `jit_merge`, `jit_compact`, `jit_simd`, `jit_sqrt`, `jit_smp_stores`, `long_runs`, `jit_hints`, `jit_large_tables`, `large_tlb`, `write_filter`, `low_memory` | On by default and better on. Turn one off to find out whether it causes a problem. |
 
-What each does is in the Readme's options. None of them changes what the guest computes: if one does, that is a bug to report, with the option that shows it.
+What each does is in docs/browser-api.md. None of them changes what the guest computes: if one does, that is a bug to report, with the option that shows it.
 
 A snapshot keeps the CPU features its machine started with. One made before armless had the AES and SHA instructions keeps programs from using them: make it again.
 
