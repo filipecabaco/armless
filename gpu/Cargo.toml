@@ -16,7 +16,7 @@ path = "src/bin/armless-gpu-server.rs"
 required-features = ["server"]
 
 [dependencies]
-wgpu = { version = "30", optional = true }
+wgpu = { version = "31", optional = true }
 pollster = { version = "1", optional = true }
 
 [features]

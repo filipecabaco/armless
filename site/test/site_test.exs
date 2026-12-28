@@ -173,6 +173,8 @@ defmodule SiteTest do
         ex = Site.Build.example(path)
         assert File.exists?(Path.join([Path.expand("..", __DIR__), "static", ex.script])), "#{ex.slug}: no #{ex.script}"
         assert ex.html =~ "<h2"
+        # and the code that does it
+        assert ex.html =~ ~s(id="the-code") and ex.html =~ "<pre", "#{ex.slug}: no code"
         # a picture of it, for the list
         assert File.exists?(Path.join([Path.expand("..", __DIR__), "static", "shots", ex.slug <> ".webp"])), "#{ex.slug}: no picture"
         # the script mounts the machine marked with its own name

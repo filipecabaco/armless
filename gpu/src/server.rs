@@ -442,7 +442,7 @@ impl<'a> Session<'a> {
         self.copies = 0;
         let enc = self.encoder.take()?;
         self.pending_writes = 0;
-        Some(self.queue.submit([enc.finish()]))
+        self.queue.submit([enc.finish()])
     }
 
     /// The periodic submission (`SUBMIT_EVERY`): waits for the one before it, so the GPU has
@@ -553,7 +553,7 @@ impl<'a> Session<'a> {
             },
             Op::CreateBuffer => {
                 let (id, size, usage) = (d.u32()?, d.u64()?, d.u32()?);
-                let usage = wgpu::BufferUsages::from_bits(host_usage(usage)).ok_or_else(|| bad("bad usage"))?;
+                let usage = wgpu::BufferUsages::from_bits(wgpu::wgt::BufferUsagesBits([host_usage(usage), 0])).ok_or_else(|| bad("bad usage"))?;
                 self.gpu.take_memory(size)?;
                 let b = self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: None,
@@ -583,7 +583,7 @@ impl<'a> Session<'a> {
                     self.pending_writes += data.len() as u64;
                     if self.pending_writes >= PENDING_WRITES {
                         let index = self.queue.submit([]);
-                        let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None });
+                        let _ = self.device.poll(wgpu::PollType::Wait { submission_index: index, timeout: None });
                         self.pending_writes = 0;
                     }
                 } else {

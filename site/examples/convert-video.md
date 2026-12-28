@@ -28,7 +28,45 @@ It is a real encoder on an emulated CPU, so it is much slower than ffmpeg on you
 picture or the sound of a short clip takes a second or two. Encoding MP4 is the slow one: expect it to take longer than
 the video itself.
 
-## Do it in your page
+## The code
 
-[Media](/docs/media) has the code: the filesystem, the few lines that pass files in and out, and more
-commands to use.
+This makes the machine and turns a video the visitor picked into a GIF:
+
+```js
+const vm = new Armless({
+  wasm: "armless.wasm",
+  memory_mb: 512,
+  filesystem: { json: "filesystem.json", baseurl: "blobs/" }, // Alpine with ffmpeg
+  user: { argv: ["sh"], cwd: "/root" },                       // no kernel
+});
+await new Promise((ready) => vm.on("ready", ready));
+
+// Run a program in the guest: bytes for its input, its output as a Blob
+async function run(argv, input) {
+  const job = await vm.spawn({ argv, cwd: "/root", env: ["PATH=/usr/bin:/bin"] });
+  if (input) job.write(input);
+  job.closeInput();
+  const out = [];
+  for (;;) {
+    const { stdout, exit } = job.poll();
+    out.push(stdout);
+    if (exit !== null) {
+      job.release();
+      if (exit !== 0) throw new Error(`${argv[0]} ended with ${exit}`);
+      return new Blob(out);
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+await run(["sh", "-c", "cat > in"], new Uint8Array(await file.arrayBuffer()));
+const gif = await run([
+  "ffmpeg", "-nostdin", "-loglevel", "error", "-i", "in",
+  "-t", "5", "-vf", "fps=10,scale=320:-2", "-f", "gif", "pipe:1",
+]);
+img.src = URL.createObjectURL(gif);
+```
+
+[Run any program](/docs/programs) shows how to make the filesystem, and [Media](/docs/media) has the
+arguments for MP4, pictures and sound. The page's source is
+[site/static/convert.js](https://github.com/filipecabaco/armless/blob/main/site/static/convert.js).
