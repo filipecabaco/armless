@@ -475,6 +475,19 @@ impl Fs {
         });
     }
 
+    /// Take the write budget off for what the host puts in, until `resume_budget` has it back.
+    pub(crate) fn pause_budget(&mut self) -> Option<WriteBudget> {
+        self.budget.take()
+    }
+
+    /// The write budget again, with as much of it used as when it was paused.
+    pub(crate) fn resume_budget(&mut self, paused: Option<WriteBudget>) {
+        self.budget = paused.map(|b| {
+            let held = self.held();
+            WriteBudget { base: (b.base + held).saturating_sub(b.held), held, ..b }
+        });
+    }
+
     /// Give file `ino` a size limit of its own (`max` bytes: a write that starts within it is
     /// taken whole, one that starts past it dropped, answered as written), outside the write budget: what it holds is neither counted in the
     /// budget nor refused by it. How a host lets a guest's output (a log it reads back) go on

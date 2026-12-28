@@ -349,12 +349,12 @@ impl Board {
         if !raw.starts_with(b"\x7fELF") {
             return Err("the Vulkan driver is not a library".into());
         }
-        for (path, data, mode) in [(VULKAN_DRIVER, &raw[..], 0o755), (VULKAN_ICD, VULKAN_ICD_JSON, 0o644)] {
-            self.fs_write_file(path, &[], mode)?;
-            self.set_fs_allowance(path, Some(data.len() as u64));
-            self.fs_write_file(path, data, mode)?;
-        }
-        Ok(())
+        let budget = self.with_fs(|fs| fs.pause_budget()).flatten();
+        let done = self
+            .fs_write_file(VULKAN_DRIVER, &raw, 0o755)
+            .and_then(|()| self.fs_write_file(VULKAN_ICD, VULKAN_ICD_JSON, 0o644));
+        self.with_fs(|fs| fs.resume_budget(budget));
+        done
     }
 
     /// Make a directory in the guest's filesystem from the host, with its parents, as `mkdir -p`
@@ -1848,7 +1848,9 @@ mod tests {
         alpine.board.install_vulkan_driver(&driver).unwrap();
         assert_eq!(alpine.board.read_file(VULKAN_DRIVER).unwrap(), driver);
         assert_eq!(alpine.board.read_file(VULKAN_ICD).unwrap(), VULKAN_ICD_JSON);
-        assert_eq!(alpine.board.fs_write_budget().unwrap().used(), 0);
+        let budget = alpine.board.fs_write_budget().unwrap();
+        assert_eq!((budget.limit, budget.used()), (10, 0));
+        assert!(alpine.board.fs_write_file("/new", b"more than the limit", 0o644).is_err());
         assert!(alpine.board.install_vulkan_driver(b"<html>").is_err());
     }
 
