@@ -93,10 +93,6 @@ fn idx(va: u64, level: u32) -> u64 {
     (va >> (12 + 9 * (3 - level))) & 511
 }
 
-fn eager() -> bool {
-    std::env::var("ARMLESS_USER_EAGER").is_ok_and(|v| v == "1")
-}
-
 // ---------------------------------------------------------------- frames
 
 /// The pool of frames (pages of RAM): counted, and zero while free.
@@ -1760,16 +1756,6 @@ impl Process {
         true
     }
 
-    /// The pages of file contents of `a..b` read now (ARMLESS_USER_EAGER, or for a comparison).
-    fn read_pages(&self, a: u64, b: u64) -> Result<(), Miss> {
-        let mut at = a;
-        while at < b {
-            self.page_pa(at, Acc::Read)?;
-            at += PAGE;
-        }
-        Ok(())
-    }
-
     /// Lazy pages left, and pages filled so far.
     pub fn lazy_pages(&self) -> (u64, u64) {
         (self.p.mm.borrow().lazy_left(), self.filled.get())
@@ -2123,10 +2109,6 @@ impl Process {
             data_end: if shared { at + len } else { at + data },
         });
         self.map_area(at, at + len, prot as u8 & 7, shared, back);
-        if back.is_some() && eager() {
-            // A failure here leaves the pages lazy
-            let _ = self.read_pages(at, at + len);
-        }
         v(at as i64)
     }
 
@@ -2374,11 +2356,8 @@ impl Image<'_> {
     }
 
     /// The executable `ino` of the machine's filesystem: its first bytes (its pages are had as
-    /// they are touched), else all of it (its blobs asked for when they aren't there).
+    /// they are touched).
     pub(crate) fn of(board: &armless::Board, ino: Ino) -> Result<Image<'static>, ExecError> {
-        if eager() {
-            return crate::read_all(board, ino).map(|b| Image::Bytes(b.into()));
-        }
         let head = crate::exec_read(board, |fs| fs.read(ino, 0, HEAD))?;
         Ok(Image::File(ino, head))
     }
@@ -2430,21 +2409,6 @@ impl Process {
             };
             if !data.is_empty() && !self.write_any(s.at, &data) {
                 return Err(ExecError::Fail("no memory for the program".into()));
-            }
-        }
-        if eager() {
-            let files: Vec<(u64, u64)> = {
-                let mm = self.p.mm.borrow();
-                mm.vmas
-                    .iter()
-                    .filter_map(|(&s, v)| v.file.map(|b| (s, page_up(b.data_end).min(v.end))))
-                    .collect()
-            };
-            for (s, e) in files {
-                if let Err(Miss::Need(blobs)) = self.read_pages(s, e) {
-                    self.want_blobs(&blobs);
-                    return Err(ExecError::Need(blobs));
-                }
             }
         }
         Ok(())

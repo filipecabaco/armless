@@ -125,10 +125,7 @@ atomics to the interpreter.
 
 ### Waiting for another CPU
 
-A CPU waits for another in three places: after it invalidates a page everywhere (until each running CPU did it), in the guest's `WFE`, and in armless's own spin locks. `Machine::policy` says how:
-
-- **Adaptive**, the default. Spin for 50 µs, then give up the host thread now and then. If three waits took 2 ms or more, the CPU waited for had no host core, and from then on waits give up their thread almost at once.
-- **Spin-count**, armless 0.12's way. Spin a set number of times, fewer when the host has no more cores than the machine has CPUs.
+A CPU waits for another in three places: after it invalidates a page everywhere (until each running CPU did it), in the guest's `WFE`, and in armless's own spin locks. It spins for 50 µs, then gives up the host thread now and then. If three waits took 2 ms or more, the CPU waited for had no host core, and from then on waits give up their thread almost at once.
 
 `smp_report()` says what the waits cost.
 

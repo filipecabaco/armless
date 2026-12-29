@@ -392,20 +392,6 @@ pub extern "C" fn armless_smp_host_cores(n: u32) {
     vm().machine().host_cores.store(n, Ordering::Relaxed);
 }
 
-/// How waiting CPUs behave: 0 adaptive (the default), 1 by spin count as in armless 0.12. Returns
-/// the policy before, or -1 for another value.
-#[no_mangle]
-pub extern "C" fn armless_smp_policy(policy: u32) -> i32 {
-    if policy > crate::smp::POLICY_SPIN_COUNT {
-        return -1;
-    }
-    let m = vm().machine();
-    let before = m.policy.swap(policy, Ordering::Relaxed);
-    // A policy starts with nothing learned
-    m.slow_waits.store(0, Ordering::Relaxed);
-    before as i32
-}
-
 /// Ask every CPU to stop (power off); workers' armless_run then returns 2.
 #[no_mangle]
 pub extern "C" fn armless_smp_stop() {
@@ -1144,26 +1130,6 @@ pub extern "C" fn armless_jit_link(how: u32) {
     });
 }
 
-/// Whether a page's compiled code is kept in one module (`Jit::merge`). On until turned off.
-#[no_mangle]
-pub extern "C" fn armless_jit_merge(on: u32) {
-    cpu().jit.merge = on != 0;
-}
-
-/// Keep the CPUs' state out of the low memory, where compiled code reaches it with fewer instructions
-/// (`heap::low`). Before `armless_create`.
-#[no_mangle]
-pub extern "C" fn armless_no_low_memory() {
-    #[cfg(target_arch = "wasm32")]
-    crate::heap::no_low_memory();
-}
-
-/// Whether the modules compiled from now on have branch hints (`Jit::hints`). On until turned off.
-#[no_mangle]
-pub extern "C" fn armless_jit_hints(on: u32) {
-    cpu().jit.hints = on != 0;
-}
-
 /// Whether the modules compiled from now on are made of what V8 needs the fewest machine instructions for
 /// (`gen::Options::compact`). On until turned off.
 #[no_mangle]
@@ -1176,46 +1142,6 @@ pub extern "C" fn armless_jit_compact(on: u32) {
 #[no_mangle]
 pub extern "C" fn armless_jit_simd(on: u32) {
     cpu().jit.options.simd = on != 0;
-}
-
-/// Whether the modules compiled from now on have double-precision square roots (`gen::Options::sqrt`). On until turned
-/// off.
-#[no_mangle]
-pub extern "C" fn armless_jit_sqrt(on: u32) {
-    cpu().jit.options.sqrt = on != 0;
-}
-
-/// Whether, with several CPUs, stores in the modules compiled from now on leave the exclusive monitor alone
-/// (`gen::Options::smp_stores`). On until turned off.
-#[no_mangle]
-pub extern "C" fn armless_jit_smp_stores(on: u32) {
-    cpu().jit.options.smp_stores = on != 0;
-}
-
-/// Whether the CPU looks at the clock every 4096 instructions or 1024 (`Cpu::set_long_runs`). On until turned off.
-#[no_mangle]
-pub extern "C" fn armless_long_runs(on: u32) {
-    cpu().set_long_runs(on != 0);
-}
-
-/// Whether the CPU looks for a physical page in its table of pages only if it was written since the table was last
-/// empty (`FastTlb::set_write_filter`). On until turned off.
-#[no_mangle]
-pub extern "C" fn armless_write_filter(on: u32) {
-    cpu().fast.iter_mut().for_each(|f| f.set_write_filter(on != 0));
-}
-
-/// Whether the CPU's table of pages has 8192 entries or 4096 (`FastTlb::set_large`). On until turned off, before
-/// anything is compiled.
-#[no_mangle]
-pub extern "C" fn armless_large_tlb(on: u32) {
-    cpu().fast.iter_mut().for_each(|f| f.set_large(on != 0));
-}
-
-/// Whether compiled code is found through the larger tables (`Jit::set_large_tables`). On until turned off.
-#[no_mangle]
-pub extern "C" fn armless_jit_large_tables(on: u32) {
-    cpu().jit.set_large_tables(on != 0);
 }
 
 /// Take a JIT profile (`jit::profile::write`) to compile with `armless_jit_prewarm_some`, in place of

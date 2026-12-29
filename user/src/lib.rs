@@ -2192,11 +2192,6 @@ fn dev_shm(fs: &mut Fs) {
     }
 }
 
-/// A whole file of the machine's filesystem, for exec (its blobs asked for when they aren't there).
-pub(crate) fn read_all(board: &Board, ino: Ino) -> Result<Vec<u8>, ExecError> {
-    exec_read(board, |fs| fs.read_all(ino))
-}
-
 /// What `read` gives of the machine's filesystem, for an exec: the blobs it needs are asked for.
 pub(crate) fn exec_read<T>(
     board: &Board,

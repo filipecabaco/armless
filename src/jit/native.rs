@@ -155,13 +155,6 @@ pub(crate) fn code_dump() -> Option<&'static std::sync::Mutex<(std::fs::File, st
     .as_ref()
 }
 
-/// Whether stores of the cached fields wait until something could see them (`Translator::flush`),
-/// so that one a later store replaces is never made. `ARMLESS_JIT_DEFER_STORES=0` makes each.
-fn defer_stores() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ARMLESS_JIT_DEFER_STORES").map_or(true, |v| v != "0"))
-}
-
 /// ARMLESS_JIT_PERF_MAP: `/tmp/perf-<pid>.map`, which profilers (samply, perf) read to name the
 /// host code the JIT made, one line per compiled function (`Cpu::jit_take_compiled` writes them).
 pub(crate) fn perf_map() -> Option<&'static std::fs::File> {
@@ -577,11 +570,7 @@ struct Compiler {
 impl Compiler {
     fn new() -> Option<Compiler> {
         let mut flags = settings::builder();
-        let opt = std::env::var("ARMLESS_JIT_OPT").unwrap_or_else(|_| "speed".into());
-        flags.set("opt_level", &opt).ok()?;
-        if let Ok(regalloc) = std::env::var("ARMLESS_JIT_REGALLOC") {
-            flags.set("regalloc_algorithm", &regalloc).ok()?;
-        }
+        flags.set("opt_level", "speed").ok()?;
         // Checking the IR of every function takes about a third of the compile time; the block
         // tests and fuzzers keep the translation honest.
         flags.set("enable_verifier", "false").ok()?;
@@ -811,11 +800,10 @@ struct Translator<'a, 'b> {
     consts: std::collections::HashMap<Value, i64>,
     /// The `Bases` regions with the parameters that hold their starts.
     bases: [(u64, u64, Value); BASES],
-    /// Stores of cached fields not made yet, in order (`ARMLESS_JIT_DEFER_STORES`): a later store
+    /// Stores of cached fields not made yet, in order: a later store
     /// to the field replaces one, and they are all made before anything could see the field
     /// (`flush`).
     deferred: Vec<((u64, bool), Value)>,
-    defer: bool,
 }
 
 fn val_type(t: u8) -> Option<Type> {
@@ -934,7 +922,6 @@ impl<'a, 'b> Translator<'a, 'b> {
             consts: std::collections::HashMap::new(),
             bases,
             deferred: Vec::new(),
-            defer: defer_stores(),
         }
     }
 
@@ -1331,7 +1318,7 @@ impl<'a, 'b> Translator<'a, 'b> {
             0x3a => self.cached_key(dynamic, offset, true),
             _ => None,
         };
-        if let Some(k) = key.filter(|_| self.defer) {
+        if let Some(k) = key {
             // Replaces a deferred store to the field (which nothing saw); made later
             self.deferred.retain(|&(d, _)| d != k);
             self.pop()?;

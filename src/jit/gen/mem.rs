@@ -161,7 +161,7 @@ impl Gen<'_> {
         self.tlb_compare(table, size);
         // The monitor may stay armed over the CPU's own plain stores: whatever makes another thread run on it
         // clears it, and a store-exclusive compares what is there with what the load-exclusive saw.
-        if !self.compact() || (l.smp != 0 && !self.options.smp_stores) {
+        if !self.compact() || (l.smp != 0 && self.options.native) {
             self.c.i32c(0);
             self.c.i32_load8_u(l.excl_armed);
             self.c.i64_extend_i32_u();

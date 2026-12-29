@@ -1,6 +1,6 @@
 ---
 name: armless-performance
-description: Use when armless is slow, when choosing or tuning its speed options (jit_threshold, jit_link, jit_merge, jit_refresh, jit_compact, jit_simd, jit_sqrt, jit_smp_stores, long_runs, large_tlb, write_filter, low_memory, jit_profile, extenders), when comparing it across browsers or versions, or when changing its JIT, interpreter or memory code for speed. Covers which lever to try first, measuring fairly, and what a change must prove. For a snowglobe site use snowglobe-tuning.
+description: Use when armless is slow, when choosing or tuning its speed options (jit_threshold, jit_link, jit_simd, jit_profile, extenders), when comparing it across browsers or versions, or when changing its JIT, interpreter or memory code for speed. Covers which lever to try first, measuring fairly, and what a change must prove. For a snowglobe site use snowglobe-tuning.
 ---
 
 # armless and speed
@@ -19,8 +19,7 @@ In the order it pays:
 |---|---|
 | `jit_threshold` | The one that depends on the program: 512 to 8192 (default 2048). Lower compiles sooner and more, higher less. |
 | `jit_link` | `"loop"` or `false`, to compare or to work around a browser. Don't force `true`: Safari 27.0 to 27.2 can crash on it; the default knows. |
-| `jit_refresh` | On by default in Firefox only, which needs it. |
-| `jit_merge`, `jit_compact`, `jit_simd`, `jit_sqrt`, `jit_smp_stores`, `long_runs`, `jit_hints`, `jit_large_tables`, `large_tlb`, `write_filter`, `low_memory` | On by default and better on. Turn one off to find out whether it causes a problem. |
+| `jit_simd` | On by default and better on. Turn it off to find out whether it causes a problem. |
 
 What each does is in docs/browser-api.md. None of them changes what the guest computes: if one does, that is a bug to report, with the option that shows it.
 
@@ -40,8 +39,8 @@ Tools, all in docs/profiling.md: `armless-run --stats` (what compiled, what didn
 ## Changing armless for speed
 
 1. Find where the time goes first. docs/profiling.md also lists what was tried and did not pay: read it before trying it again.
-2. Give a change to the browser's JIT an option that turns it off, on by default where it helps. Add it to `jit_settings` and `jit_setup` in js/armless.js (the page and its workers both use them), to the Readme's options with what it gained, and to the variants in tests/js/browser.mjs.
+2. Compare the build with the change against the one without it. Don't add an option to turn it off, unless a browser or a machine needs the other way: it would be one more thing to document and test for ever.
 3. Leave native runs as they were, or measure them too: `bench/run.exs --modes native,wasm`, and `sh tests/linux/native.sh DIR jit` and `hv`.
 4. Prove it in Chrome, Firefox and Safari: what helps one can slow or crash another.
-5. Results stay the same with the option on and off: the self-tests, Linux, and `tests/difftest` against QEMU. For SIMD, a new translation gets a family in `tests/js/simd-fuzz.mjs`, which runs random programs compiled and interpreted.
+5. Results stay the same: the self-tests, Linux, and `tests/difftest` against QEMU. For SIMD, a new translation gets a family in `tests/js/simd-fuzz.mjs`, which runs random programs compiled and interpreted.
 6. Write down what did not pay as well, in docs/profiling.md, with the numbers.

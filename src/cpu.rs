@@ -226,9 +226,6 @@ pub struct Cpu<H: Host> {
     /// Exclusive monitor: armed (non-zero) by a load-exclusive of physical
     /// address `excl_addr`. Plain fields so JIT-generated code can use them.
     pub(crate) excl_armed: u8,
-    /// See `run_length`. (Not natively, where it never changes: with it system calls took 3% longer.)
-    #[cfg(any(target_arch = "wasm32", feature = "wasm-api"))]
-    run_length: u64,
     pub(crate) excl_addr: u64,
     /// What the load saw: a store-exclusive succeeds only if memory still holds it.
     pub(crate) excl_value: u64,
@@ -294,11 +291,9 @@ fn same_aligned_page(pc: u64, page: u64) -> bool {
     pc.rotate_right(2) >> 10 == page
 }
 
-/// Entries of each fast table (a power of two; compiled code indexes them with it, too), and in the browser of
-/// a small one (`FastTlb::set_large`). Two pages whose numbers have the same low bits push each other out at
+/// Entries of each fast table (a power of two; compiled code indexes them with it, too). Two pages whose numbers have the same low bits push each other out at
 /// every access: one of a Postgres query's did 26 million times, up to half of its first run.
-pub(crate) const FAST_ENTRIES: usize = if cfg!(target_arch = "wasm32") { 8192 } else { SMALL_FAST_ENTRIES };
-const SMALL_FAST_ENTRIES: usize = 4096;
+pub(crate) const FAST_ENTRIES: usize = if cfg!(target_arch = "wasm32") { 8192 } else { 4096 };
 /// Executable pages remembered besides the current one (`code_page`).
 const CODE_ENTRIES: usize = 64;
 /// Read and write slots a fast table remembers filling exactly, so that a flush clears only those;
@@ -311,10 +306,7 @@ const CHUNK: usize = FAST_ENTRIES / 64;
 const PAGE_RUN: u64 = 256;
 /// Instructions between two looks at the clock, and the most that compiled code runs before it returns. In the browser
 /// the clock is a call to JavaScript, so it is looked at less often: every few microseconds.
-const RUN: u64 = if cfg!(target_arch = "wasm32") { LONG_RUN } else { SHORT_RUN };
-const SHORT_RUN: u64 = 0x400;
-#[cfg_attr(not(any(target_arch = "wasm32", feature = "wasm-api")), allow(dead_code))]
-const LONG_RUN: u64 = 0x1000;
+pub(crate) const RUN: u64 = if cfg!(target_arch = "wasm32") { 0x1000 } else { 0x400 };
 
 /// The fast-table slots that may hold an entry: the `filled` ones while there are at most
 /// FILLED_MAX, else every slot of the `chunks` filled since the last flush.
@@ -366,7 +358,7 @@ const fn no_page(i: usize) -> u64 {
 /// A page whose slot is neither `i` nor the one after, where compiled code looks for the last byte of an access
 /// that crosses into the next page, with a table of either size.
 const fn another_slot(i: usize) -> u64 {
-    (i ^ (SMALL_FAST_ENTRIES / 2)) as u64
+    (i ^ (FAST_ENTRIES / 2)) as u64
 }
 
 impl FastPage {
@@ -397,10 +389,6 @@ pub(crate) struct FastTlb {
     chunks: u64,
     /// Physical pages with a write entry filled since the last flush, by a hash (`written_bit`).
     written: [u64; WRITTEN],
-    /// Whether `forget_write_page` looks there first (`set_write_filter`); natively it never does.
-    write_filter: bool,
-    /// See `mask()`.
-    mask: usize,
     /// The linear-memory address of the RAM, in the browser.
     pub(crate) ram: u32,
 }
@@ -421,8 +409,6 @@ impl FastTlb {
             filled: Vec::with_capacity(FILLED_MAX + 1),
             chunks: 0,
             written: [0; WRITTEN],
-            write_filter: true,
-            mask: FAST_ENTRIES - 1,
             ram: 0,
         }
     }
@@ -430,28 +416,7 @@ impl FastTlb {
     /// The slot of virtual page `page`.
     #[inline(always)]
     pub(crate) fn index(&self, page: u64) -> usize {
-        page as usize & self.mask()
-    }
-
-    /// The slots in use, less one.
-    #[inline(always)]
-    pub(crate) fn mask(&self) -> usize {
-        // (No field to read natively, where it is always the same)
-        if cfg!(target_arch = "wasm32") { self.mask & (FAST_ENTRIES - 1) } else { FAST_ENTRIES - 1 }
-    }
-
-    /// Use the whole table, or its first SMALL_FAST_ENTRIES slots. Drops the entries; compiled code has the
-    /// size in it, so there may be none yet.
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    pub(crate) fn set_large(&mut self, on: bool) {
-        self.flush();
-        self.mask = if on { FAST_ENTRIES } else { SMALL_FAST_ENTRIES } - 1;
-    }
-
-    /// Whether `forget_write_page` first asks `written`.
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    pub(crate) fn set_write_filter(&mut self, on: bool) {
-        self.write_filter = on;
+        page as usize & (FAST_ENTRIES - 1)
     }
 
     /// See `FastPage::read_add`.
@@ -536,7 +501,7 @@ impl FastTlb {
 
     /// Remove write entries mapping to the physical page at `base`.
     pub(crate) fn forget_write_page(&mut self, base: u64) {
-        if WRITE_FILTER && self.write_filter {
+        if WRITE_FILTER {
             let (word, bit) = Self::written_bit(base);
             if self.written[word] & bit == 0 {
                 return; // no entry since the last flush was for it
@@ -654,8 +619,6 @@ impl<H: Host> Cpu<H> {
             tlb: Tlb::new(),
             fast: [FastTlb::new(), FastTlb::new()],
             excl_armed: 0,
-            #[cfg(any(target_arch = "wasm32", feature = "wasm-api"))]
-            run_length: RUN,
             excl_addr: 0,
             excl_value: 0,
             excl_value2: 0,
@@ -977,21 +940,6 @@ impl<H: Host> Cpu<H> {
         self.kick(changed);
     }
 
-    /// Whether the clock is looked at every LONG_RUN instructions, and compiled code may run as many, or SHORT_RUN.
-    #[cfg(any(target_arch = "wasm32", feature = "wasm-api"))]
-    pub(crate) fn set_long_runs(&mut self, on: bool) {
-        self.run_length = if on { LONG_RUN } else { SHORT_RUN };
-    }
-
-    /// Instructions between two looks at the clock, and the most compiled code runs before it returns.
-    #[inline(always)]
-    pub(crate) fn run_length(&self) -> u64 {
-        #[cfg(any(target_arch = "wasm32", feature = "wasm-api"))]
-        return self.run_length;
-        #[cfg(not(any(target_arch = "wasm32", feature = "wasm-api")))]
-        RUN
-    }
-
     /// Host time at which the earliest armed timer will fire.
     pub fn next_timer_deadline_ns(&mut self) -> Option<u64> {
         let cnt = self.counter();
@@ -1083,7 +1031,7 @@ impl<H: Host> Cpu<H> {
                 match dispatched {
                     Some(Some(exit)) => return self.leave(exit),
                     Some(None) => {
-                        if executed - last_poll >= self.run_length() {
+                        if executed - last_poll >= RUN {
                             last_poll = executed;
                             self.update_timers();
                         }
@@ -1094,7 +1042,7 @@ impl<H: Host> Cpu<H> {
             }
             // A run ends at the next timer poll too (`last_poll + 0x400`), as the straight-line runs of upstream do; a JIT
             // dispatch may have gone past it, and a run is at least one instruction, which `budget` still allows.
-            let limit = budget.min(last_poll + self.run_length());
+            let limit = budget.min(last_poll + RUN);
             self.jit.last_ran_block = false;
             let (r, n) = self.step_page(pc, limit.saturating_sub(executed).clamp(1, PAGE_RUN));
             executed += n;
@@ -1116,7 +1064,7 @@ impl<H: Host> Cpu<H> {
                 Err(Event::Sync { .. }) => unreachable!("handled in step"),
             }
             // Poll the timer every so often; it is cheap but not free.
-            if executed - last_poll >= self.run_length() {
+            if executed - last_poll >= RUN {
                 last_poll = executed;
                 self.update_timers();
             }
@@ -1330,13 +1278,8 @@ impl<H: Host> Cpu<H> {
                 wait.start(&mut self.host);
             }
             spins += 1;
-            let spin = if m.adaptive() {
-                // Spin for SPIN_NS (64 polls when oversubscribed), then give the thread up now and then
-                spins < 64 || !m.oversubscribed() && wait.within(&mut self.host, spins, smp::SPIN_NS)
-            } else {
-                spins < if m.oversubscribed() { 64 } else { 100_000 }
-            };
-            if spin {
+            // Spin for SPIN_NS (64 polls when oversubscribed), then give the thread up now and then
+            if spins < 64 || !m.oversubscribed() && wait.within(&mut self.host, spins, smp::SPIN_NS) {
                 std::hint::spin_loop();
             } else {
                 self.host.yield_now();
@@ -1749,12 +1692,7 @@ impl<H: Host> Cpu<H> {
         w.last_ns = now;
         w.last_insn = insn;
         w.spins += spins;
-        let give_up = if m.adaptive() {
-            oversubscribed || now.saturating_sub(w.start_ns) >= smp::SPIN_NS
-        } else {
-            oversubscribed
-        };
-        if give_up {
+        if oversubscribed || now.saturating_sub(w.start_ns) >= smp::SPIN_NS {
             w.yields += 1;
             self.host.yield_now();
         }
@@ -2147,51 +2085,33 @@ mod fast_tlb_tests {
         }
     }
 
-    /// What an empty slot holds is no page that is looked for there, with a table of either size.
+    /// What an empty slot holds is no page that is looked for there.
     #[test]
     fn an_empty_slot_has_no_page_of_its_own_or_the_next() {
-        for size in [SMALL_FAST_ENTRIES, 2 * SMALL_FAST_ENTRIES] {
-            for i in 0..size {
-                let slot = another_slot(i) as usize & (size - 1);
-                assert!(slot != i && slot != (i + 1) & (size - 1), "slot {i} of {size}");
-            }
+        for i in 0..FAST_ENTRIES {
+            let slot = another_slot(i) as usize & (FAST_ENTRIES - 1);
+            assert!(slot != i && slot != (i + 1) & (FAST_ENTRIES - 1), "slot {i}");
         }
     }
 
-    /// A page written has its entries dropped, by the filter and without; one that wasn't keeps the others', and is
+    /// A page written has its entries dropped; one that wasn't keeps the others', and is
     /// found again when it was written after a flush.
     #[test]
-    fn a_written_page_is_forgotten_with_the_filter_and_without() {
-        for filter in [true, false] {
-            let mut f = FastTlb::new();
-            f.set_write_filter(filter);
-            let written = |f: &FastTlb, page: u64| f.pages[f.index(page)].write_tag == page_tag(page);
-            // 0x40_1000 and the page 4096 pages on have the same bit
-            let (a, b, c) = (0x4000_1000, 0x4100_1000, 0x4000_2000);
-            for round in 0..2 {
-                f.fill_write(5, a);
-                f.fill_write(6, a);
-                f.fill_write(7, c);
-                f.forget_write_page(b);
-                assert!(written(&f, 5) && written(&f, 6) && written(&f, 7), "{filter} {round}");
-                f.forget_write_page(a);
-                assert!(!written(&f, 5) && !written(&f, 6) && written(&f, 7), "{filter} {round}");
-                f.flush();
-                assert!(!written(&f, 7));
-            }
-        }
-    }
-
-    /// A table made smaller or larger has nothing left of before, and its slots are within its size.
-    #[test]
-    fn a_table_of_another_size_starts_empty() {
+    fn a_written_page_is_forgotten() {
         let mut f = FastTlb::new();
-        for on in [false, true] {
-            fill(&mut f, 0x4_0000u64..0x4_0000 + FAST_ENTRIES as u64, 0x1000);
-            f.set_large(on);
-            assert!(empty(&f));
-            assert_eq!(f.index(u64::MAX >> 12), f.mask());
-            assert!(f.mask() < FAST_ENTRIES);
+        let written = |f: &FastTlb, page: u64| f.pages[f.index(page)].write_tag == page_tag(page);
+        // 0x40_1000 and the page 4096 pages on have the same bit
+        let (a, b, c) = (0x4000_1000, 0x4100_1000, 0x4000_2000);
+        for round in 0..2 {
+            f.fill_write(5, a);
+            f.fill_write(6, a);
+            f.fill_write(7, c);
+            f.forget_write_page(b);
+            assert!(written(&f, 5) && written(&f, 6) && written(&f, 7), "{round}");
+            f.forget_write_page(a);
+            assert!(!written(&f, 5) && !written(&f, 6) && written(&f, 7), "{round}");
+            f.flush();
+            assert!(!written(&f, 7));
         }
     }
 
@@ -2240,12 +2160,11 @@ mod wait_tests {
         }
     }
 
-    /// CPU 0 of a two-CPU machine on a host with `cores` cores, under `policy`, with nothing
+    /// CPU 0 of a two-CPU machine on a host with `cores` cores, with nothing
     /// asking for its attention (so WFE waits).
-    fn cpu0(cores: u32, policy: u32, step: u64) -> (Cpu<Clock>, Arc<Machine>, Arc<AtomicU64>) {
+    fn cpu0(cores: u32, step: u64) -> (Cpu<Clock>, Arc<Machine>, Arc<AtomicU64>) {
         let m = Arc::new(Machine::new(1 << 20, 2));
         m.host_cores.store(cores, Ordering::Relaxed);
-        m.policy.store(policy, Ordering::Relaxed);
         let yields = Arc::new(AtomicU64::new(0));
         let host = Clock {
             now: Arc::new(AtomicU64::new(1_000_000)),
@@ -2257,11 +2176,11 @@ mod wait_tests {
         (cpu, m, yields)
     }
 
-    /// A WFE wait that goes on: the adaptive policy gives up the host thread once it has spun for
+    /// A WFE wait that goes on gives up the host thread once it has spun for
     /// SPIN_NS, even with cores to spare, and an interrupt ends the wait, which is counted once.
     #[test]
     fn a_long_wfe_wait_gives_up_the_thread_and_is_counted_once() {
-        let (mut cpu, m, yields) = cpu0(8, smp::POLICY_ADAPTIVE, 10_000);
+        let (mut cpu, m, yields) = cpu0(8, 10_000);
         for _ in 0..20 {
             cpu.wfe();
         }
@@ -2279,26 +2198,10 @@ mod wait_tests {
         assert!(w.ns.load(Ordering::Relaxed) >= smp::SPIN_NS);
     }
 
-    /// The spin-count policy (armless 0.12) never gives up the thread while the host has cores
-    /// to spare, and does at each WFE when it hasn't.
-    #[test]
-    fn the_spin_count_policy_yields_only_when_oversubscribed() {
-        let (mut cpu, _, yields) = cpu0(8, smp::POLICY_SPIN_COUNT, 10_000);
-        for _ in 0..20 {
-            cpu.wfe();
-        }
-        assert_eq!(yields.load(Ordering::Relaxed), 0);
-        let (mut cpu, _, yields) = cpu0(2, smp::POLICY_SPIN_COUNT, 10_000);
-        for _ in 0..20 {
-            cpu.wfe();
-        }
-        assert_eq!(yields.load(Ordering::Relaxed), 20);
-    }
-
     /// Work between two WFEs that found nothing changed ends one wait and begins another.
     #[test]
     fn work_between_wfes_begins_another_wait() {
-        let (mut cpu, m, _) = cpu0(8, smp::POLICY_ADAPTIVE, 1_000);
+        let (mut cpu, m, _) = cpu0(8, 1_000);
         cpu.wfe();
         cpu.wfe();
         cpu.insn_count += WFE_GAP_INSNS + 1;
@@ -2314,7 +2217,7 @@ mod wait_tests {
     /// next WFE begins another (so a long sleep doesn't look like a slow wait).
     #[test]
     fn going_idle_ends_a_wfe_wait_without_its_idle_time() {
-        let (mut cpu, m, _) = cpu0(8, smp::POLICY_ADAPTIVE, 1_000);
+        let (mut cpu, m, _) = cpu0(8, 1_000);
         cpu.wfe();
         cpu.wfe();
         cpu.leave(Exit::Idle { wake_ns: None });
@@ -2335,7 +2238,7 @@ mod wait_tests {
     /// after SPIN_NS; one that lasts SLOW_WAIT_NS or more is noted as slow.
     #[test]
     fn a_tlb_wait_is_counted_and_a_slow_one_noted() {
-        let (mut cpu, m, yields) = cpu0(8, smp::POLICY_ADAPTIVE, 1_000);
+        let (mut cpu, m, yields) = cpu0(8, 1_000);
         m.cpus[1].power.store(smp::POWER_ON, Ordering::SeqCst);
         m.cpus[1].run_state.store(smp::RUN_RUNNING, Ordering::SeqCst);
         cpu.tlbi_broadcast(0x1234);

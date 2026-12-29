@@ -221,10 +221,6 @@ pub struct Options {
     pub compact: bool,
     /// SIMD instructions as WebAssembly's (`gen::vector`), which the native JIT does not read.
     pub simd: bool,
-    /// Double-precision square roots inline, for the browser (`Gen::fp_sqrt_double`).
-    pub sqrt: bool,
-    /// With several CPUs too, plain stores leave the exclusive monitor alone (`Gen::tlb_probe_unarmed`).
-    pub smp_stores: bool,
     /// Return the next module's table index to who called (`Cpu::jit_run`, which calls it) where there would be
     /// a tail call.
     pub no_tail_calls: bool,

@@ -83,9 +83,9 @@ crates.io:
 
 ```toml
 [dependencies]
-armless = { git = "https://github.com/filipecabaco/armless", tag = "armless-v0.42.0" }
+armless = { git = "https://github.com/filipecabaco/armless", tag = "armless-v0.43.0" }
 # only for user mode
-armless-user = { git = "https://github.com/filipecabaco/armless", tag = "armless-v0.42.0" }
+armless-user = { git = "https://github.com/filipecabaco/armless", tag = "armless-v0.43.0" }
 ```
 
 ## A filesystem

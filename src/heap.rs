@@ -277,11 +277,6 @@ pub fn low_cpus<T>(n: usize) -> Vec<T> {
 static LOW_NEXT: AtomicUsize = AtomicUsize::new(0);
 static LOW_FREE: AtomicUsize = AtomicUsize::new(LOW.start);
 
-/// Turn the use of the low memory off (`armless_low_memory`).
-pub fn no_low_memory() {
-    LOW_FREE.store(LOW.end, Relaxed);
-}
-
 /// An empty `Vec` with room for `n`, at `at` in the low memory if that is free and `n` of them fit before `end`.
 /// (Only the thread that makes the machine calls it, before there are others.)
 pub fn low<T>(at: usize, end: usize, n: usize) -> Vec<T> {
