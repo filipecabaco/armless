@@ -119,6 +119,26 @@ test("a HEAD with no length is sized by a request for its first byte", async () 
   }
 });
 
+test("another site's length, which may be its compressed body's, is not the guest's", async () => {
+  // As api.github.com answers a page: 2 bytes by its Content-Length, more once decoded, and the
+  // Content-Encoding that says so hidden (CORS exposes the one and not the other)
+  const answer = (type, body = "decoded") => async () => {
+    const r = new Response(body, { status: 200, headers: { "content-length": "2" } });
+    Object.defineProperty(r, "type", { value: type });
+    return r;
+  };
+  const head = async (method, headers, fetch) => {
+    const { vm, calls } = relay({ fetch });
+    await vm._http(1, method, "http://93.184.215.14/x", headers, new Uint8Array());
+    return calls.find(([n]) => n === "armless_http_respond")[5];
+  };
+  assert.doesNotMatch(await head("GET", [], answer("cors")), /content-length/);
+  assert.match(await head("GET", [], answer("basic")), /content-length\x002/);
+  assert.match(await head("GET", [["range", "bytes=0-1"]], answer("cors")), /content-length\x002/);
+  // A HEAD's is the best there is where the server doesn't say more
+  assert.match(await head("HEAD", [], answer("cors", null)), /content-length\x002/);
+});
+
 test("a guest's request for a range goes past the browser's cache", async () => {
   const { vm, fetches } = relay();
   await vm._http(1, "GET", "http://93.184.215.14/blob", [["range", "bytes=0-11342"]], new Uint8Array());

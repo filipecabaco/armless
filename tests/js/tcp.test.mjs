@@ -129,3 +129,30 @@ test("a restore ends the page's connections, and nothing late reaches a new one 
   assert.deepEqual(calls, []);
   assert.equal(vm._conns.get(7), now);
 });
+
+// The machine's events come out at the end of a slice, after the slice said how long the guest sleeps
+for (const [mode, run, wake] of [["a kernel", "armless_run", "armless_wake_ms"], ["user mode", "armless_user_run", "armless_user_wake_ms"]]) {
+  test(`a guest whose data the page answers at the end of a slice isn't left asleep (${mode})`, () => {
+    const { vm } = machine();
+    const delays = [];
+    let events = [];
+    Object.assign(vm, {
+      cpus: 1, running: true, user: mode === "user mode", options: {}, _user_idle: true, _wake_at: 0,
+      exports: { [run]: () => 1, [wake]: () => -1 },
+      _poke: Armless.prototype._poke,
+      _schedule: (delay) => delays.push(delay),
+      _drain() { for (const e of events.splice(0)) this._event(...e); },
+      _spawn_events() {},
+    });
+    const slice = (...e) => { events = e; delays.length = 0; vm._slice(); return delays; };
+    const [asleep, ...more] = slice();
+    assert.ok(asleep > 10 && !more.length, "nothing happened: it sleeps");
+
+    vm.on("tcp-connection", (c) => (c.port === 1 ? c.refuse() : c.accept()));
+    const host = new TextEncoder().encode("db.example");
+    assert.deepEqual(slice([4, 3, 5432, host]), [0], "accepted");
+    assert.deepEqual(slice([6, 3, 0, new Uint8Array(9)]), [0], "its data consumed");
+    assert.deepEqual(slice([4, 4, 1, host]), [0], "refused");
+    assert.deepEqual(slice(), [asleep], "and sleeps again");
+  });
+}

@@ -1121,3 +1121,99 @@ fn the_relays_connections_share_a_buffer_budget() {
     assert_eq!(reset, [40002], "the one that went past it");
     assert!(matches!(g.events()[..], [Event::TcpClosed { .. }]));
 }
+
+/// What a process with no kernel can read from its stream now.
+fn local_text(g: &mut Guest, id: u32) -> String {
+    String::from_utf8(g.stack.local_read(id, usize::MAX)).unwrap()
+}
+
+#[test]
+fn a_process_with_no_kernel_reaches_the_web_through_the_relay() {
+    let mut g = Guest::new();
+    g.stack.local_enable();
+    g.stack.local_relay(true);
+    let dst = g.resolve("a.test", 1).unwrap();
+    let before = g.stack.local_gen();
+    let id = g.stack.local_open(dst, 80, &g.out);
+    assert!(!g.stack.local_state(id).connecting, "open at once");
+    assert_ne!(g.stack.local_gen(), before, "which the process sees");
+    assert!(g.events().is_empty(), "nothing for the host to open");
+
+    let ask = b"GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n";
+    for round in 0..2 {
+        assert!(g.stack.local_write(id, ask, &g.out));
+        let events = g.events();
+        let [Event::HttpRequest { id: of, url, .. }] = &events[..] else {
+            panic!("one request: {events:?}");
+        };
+        assert_eq!((*of, url.as_str()), (id, "http://a.test/x"), "round {round}");
+        let length = [("content-length".to_string(), "2".to_string())];
+        g.stack.with_web(id, &g.out, |w, _, _| w.respond(200, "OK", &length));
+        g.stack.with_web(id, &g.out, |w, _, _| w.body(b"hi"));
+        g.stack.with_web(id, &g.out, |w, _, _| w.end());
+        let got = local_text(&mut g, id);
+        assert!(got.starts_with("HTTP/1.1 200 OK\r\n") && got.ends_with("\r\n\r\nhi"), "{got}");
+    }
+    // The process sends no more: the relay ends its side too, and the host hears of the end once
+    g.stack.local_shutdown(id, &g.out);
+    assert!(g.stack.local_state(id).eof);
+    g.stack.local_drop(id, &g.out);
+    let events = g.events();
+    assert!(matches!(events[..], [Event::TcpClosed { id: of }] if of == id), "{events:?}");
+}
+
+#[test]
+fn a_process_with_no_kernel_has_the_relays_proxy_and_websockets() {
+    let mut g = Guest::new();
+    g.stack.local_relay(true);
+    let proxy = g.resolve(PROXY_HOST, 1).unwrap();
+    let id = g.stack.local_open(proxy, PROXY_PORT, &g.out);
+    g.stack.local_write(id, b"CONNECT a.test:80 HTTP/1.1\r\n\r\n", &g.out);
+    assert!(local_text(&mut g, id).starts_with("HTTP/1.1 200 "));
+    g.stack.local_write(id, b"GET / HTTP/1.1\r\nHost: a.test\r\nUpgrade: websocket\r\nSec-WebSocket-Key: k\r\n\r\n", &g.out);
+    assert!(matches!(g.events()[..], [Event::WsOpen { id: of, .. }] if of == id));
+    g.stack.with_web(id, &g.out, |w, _, _| w.ws_accept(""));
+    assert!(local_text(&mut g, id).starts_with("HTTP/1.1 101 "));
+    g.stack.local_write(id, &frame(2, b"abc"), &g.out);
+    assert!(matches!(&g.events()[..], [Event::WsMessage { data, .. }] if data == b"abc"));
+}
+
+#[test]
+fn a_process_with_no_kernel_opens_streams_where_the_relay_is_off_or_not_for_them() {
+    let mut g = Guest::new();
+    let dst = g.resolve("a.test", 1).unwrap();
+    // A native host makes connections, to port 80 as to any
+    g.stack.local_open(dst, 80, &g.out);
+    // With the relay: other ports, and HTTPS on a site with no CA to end it with
+    g.stack.local_relay(true);
+    g.stack.local_open(dst, 5432, &g.out);
+    let id = g.stack.local_open(dst, 443, &g.out);
+    assert!(g.stack.local_state(id).connecting);
+    let ports: Vec<u16> = g
+        .events()
+        .iter()
+        .map(|e| match e {
+            Event::TcpOpen { host, port, .. } if host == "a.test" => *port,
+            e => panic!("{e:?}"),
+        })
+        .collect();
+    assert_eq!(ports, [80, 5432, 443]);
+}
+
+#[test]
+fn a_process_with_no_kernels_relayed_connections_share_the_buffer_budget() {
+    let mut g = Guest::new();
+    g.stack.web_budget = 100 << 10;
+    g.stack.local_relay(true);
+    let open = |g: &mut Guest| {
+        let id = g.stack.local_open([1, 2, 3, 4], 80, &g.out);
+        g.stack.local_write(id, b"POST / HTTP/1.1\r\nContent-Length: 1000000\r\n\r\n", &g.out);
+        g.stack.local_write(id, &[0; 70 << 10], &g.out);
+        id
+    };
+    let (a, b) = (open(&mut g), open(&mut g));
+    assert!(!g.stack.local_state(a).failed);
+    assert!(g.stack.local_state(b).failed, "the one that went past it");
+    g.stack.local_drop(b, &g.out);
+    assert!(matches!(g.events()[..], [Event::TcpClosed { id }] if id == b), "said once");
+}
