@@ -17,8 +17,10 @@ import { Prog, I, D, W, X, DATA, filesystem } from "./prog.mjs";
 const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const { Armless } = require(path.join(root, "js/armless.js"));
-const wasm = path.join(root, "build/armless.wasm");
-if (!fs.existsSync(wasm)) throw new Error(`${wasm} is missing: build it with sh build-wasm.sh`);
+const wasm = path.join(root, "build/armless.wasm"), wasm_smp = path.join(root, "build/armless-smp.wasm");
+/** ARMLESS_TEST_CPUS=4: the same on several CPUs, a worker each */
+const cpus = Number(process.env.ARMLESS_TEST_CPUS || 1);
+if (!fs.existsSync(cpus > 1 ? wasm_smp : wasm)) throw new Error("build/ has no wasm for these tests: sh build-wasm.sh, with SMP=1 for several CPUs");
 
 const AT_FDCWD = 0xffff_ff9c;
 const TCGETS = 0x5401;
@@ -178,7 +180,7 @@ const decode = (b) => new TextDecoder().decode(b);
 
 /** A machine for these programs; `user` (or `user_state`...) among `extra`. Not running yet. */
 function machine(extra) {
-  return new Armless({ wasm, memory_mb: 64, autostart: false, filesystem: filesystem(programs), ...extra });
+  return new Armless({ wasm, wasm_smp, cpus, memory_mb: 64, autostart: false, filesystem: filesystem(programs), ...extra });
 }
 
 /** Everything `vm` writes until it stops; runs it. Resolves to {stop, out} (out: bytes). */
@@ -236,7 +238,7 @@ async function with_exports(edit, fn) {
   WebAssembly.instantiate = async (...args) => {
     const instance = await instantiate.apply(WebAssembly, args);
     const exports = { ...instance.exports };
-    edit(exports, instance.exports.memory);
+    edit(exports, instance.exports.memory ?? args[1].env.memory);
     return { exports };
   };
   try {

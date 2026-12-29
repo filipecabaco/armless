@@ -115,7 +115,9 @@ jobs:
       # armless.js's user-mode API (argv and env, exec options, reap_orphans, user_asleep_ms) on
       # armless.wasm: the test makes its programs as machine code and its filesystem in memory
       - name: User mode through armless.js
-        run: node --test 'tests/js/*.test.mjs'
+        run: |
+          node --test 'tests/js/*.test.mjs'
+          ARMLESS_TEST_CPUS=4 node --test tests/js/user-api.test.mjs
       # Random programs of SIMD and crypto instructions leave the same compiled (jit_simd on and off) as interpreted
       - name: SIMD instructions, compiled against interpreted
         run: node tests/js/simd-fuzz.mjs 100

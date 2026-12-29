@@ -63,7 +63,7 @@ Give one of `boot`, `user` or `initial_state`.
 | `hostname` | `"armless"` | what `uname` says |
 | `reap_orphans` | off | clean up processes whose parent ended, as a container's first process should |
 
-User mode runs on one CPU in a page.
+User mode runs on several CPUs too, with the `cpus` option: the program's processes and threads run at once. See [Several CPUs](user-mode.md#several-cpus).
 
 ### Files
 

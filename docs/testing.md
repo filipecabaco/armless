@@ -24,6 +24,7 @@ The rest compare armless with something else, or need a kernel, a browser or a f
 | `node tests/js/user.mjs SITE` | a real program in user mode, by hand |
 | `elixir vulkan/tests/khronos/run.exs` | the Vulkan driver against [Khronos's tests](gpu.md#how-it-is-tested) |
 | `ARMLESS_TEST_CPUS=4 cargo test --release -p armless-user` | user mode on four CPUs |
+| `ARMLESS_TEST_CPUS=4 node --test tests/js/user-api.test.mjs` | the same through `armless.js` |
 
 [Where things are](map.md#tests) says what each test file checks, and [Measuring](profiling.md) has the benchmarks.
 

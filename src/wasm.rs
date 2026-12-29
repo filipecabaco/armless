@@ -73,6 +73,7 @@ impl Platform for JsPlatform {
     }
 
     fn jit_compile(&mut self, table_index: u32, wasm: &[u8]) -> bool {
+        COMPILES.with(|c| c.set(c.get().wrapping_add(1)));
         jit_compile(
             table_index,
             wasm.as_ptr() as usize as u32,
@@ -99,6 +100,22 @@ pub fn wall_ms() -> f64 {
     wall_clock_ms()
 }
 
+/// How many blocks this instance has had compiled: a worker marks them ready between runs, so a run that asked
+/// for some is better short.
+pub fn compiles() -> u32 {
+    COMPILES.with(|c| c.get())
+}
+
+/// The CPU this instance drives (`armless_smp_attach`)
+pub fn current_cpu() -> usize {
+    CURRENT.with(|c| c.get())
+}
+
+/// Has the host look for events now (`host_notify`).
+pub fn notify_host() {
+    host_notify();
+}
+
 fn js_clock() -> u64 {
     (wall_clock_ms() / 1000.0) as u64
 }
@@ -114,6 +131,8 @@ static VM: std::sync::atomic::AtomicPtr<Vm<JsPlatform>> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 std::thread_local! {
+    /// Blocks this instance's CPU gave to be compiled (`compiles`)
+    static COMPILES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// The CPU this instance drives (`armless_smp_attach`); CPU 0 by default.
     static CURRENT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     // Each instance's own results, read back by the JavaScript that made the call: with several

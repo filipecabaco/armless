@@ -572,15 +572,31 @@ pub(crate) fn setup_cpu<H: Host>(cpu: &mut Cpu<H>) {
     cpu.timers = false;
     // Threads take turns on one CPU, though the program is told of more (`ncpus_reported`)
     cpu.yield_idles = cpu.machine.ncpus == 1;
-    // On, with no guest kernel to start it; and in no guest code yet, nor are the others when a
+    // In no guest code yet, nor are the others when a
     // program starts or is restored (CPU 0's call), for TLB shootdowns not to wait for them
     if cpu.index == 0 {
         for c in 0..cpu.machine.ncpus {
             cpu.machine.out_of_guest(c);
         }
     }
+    start_cpu(cpu);
+}
+
+/// The CPU is on, with no guest kernel to start it, and in no guest code yet.
+fn start_cpu<H: Host>(cpu: &mut Cpu<H>) {
     cpu.left_guest();
     cpu.machine.power_on(cpu.index);
+}
+
+/// `setup_cpu` by a page's worker, for its CPU: others may be in the guest already. (CPU 0 was set up as the
+/// program was started or restored.)
+#[cfg(any(target_arch = "wasm32", feature = "wasm-api"))]
+pub(crate) fn setup_worker_cpu<H: Host>(cpu: &mut Cpu<H>) {
+    if cpu.index == 0 {
+        start_cpu(cpu);
+    } else {
+        setup_cpu(cpu);
+    }
 }
 
 impl Process {
@@ -1113,6 +1129,14 @@ impl Process {
         self.poke();
     }
 
+    /// The host calls (its input, a signal, `spawn`) while every CPU runs, CPU 0 too: it answers as one more
+    /// (`host_cpu`), which never has a thread, so that what CPU 0 runs is another CPU's to it.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn add_host_cpu(&mut self) {
+        self.on_cpu.push(None);
+        self.cpu_cur.push(0);
+    }
+
     /// Something changed that parked calls may wait on.
     pub(crate) fn poke(&mut self) {
         self.poked = true;
@@ -1330,7 +1354,8 @@ impl Process {
         }
         for c in stopped {
             while self.machine.in_guest(c) {
-                std::thread::yield_now();
+                // (std's yield does nothing in WebAssembly)
+                armless::pause_thread();
             }
         }
     }

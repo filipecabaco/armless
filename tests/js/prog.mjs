@@ -137,6 +137,27 @@ export class Prog {
 }
 
 /**
+ * Forks `n` children that each count `loops` down, waits for them all and exits with how many it saw end:
+ * with several CPUs they run at once.
+ */
+export function forks(n, loops) {
+  const p = new Prog();
+  for (let i = 0; i < n; i++) {
+    const child = p.fork();
+    p.li(11, loops);
+    p.code.push(0xf100056b, 0x54ffffe1); // subs x11, x11, #1; b.ne back 1
+    p.parent(child);
+  }
+  p.li(20, 0);
+  for (let i = 0; i < n; i++) {
+    p.sys(260, [I(-1), I(0), I(0), I(0)]); // wait4: x0 is a pid, or an error
+    p.code.push(0xf100001f, 0x9a94d694); // cmp x0, #0; cinc x20, x20, gt
+  }
+  p.code.push(0xaa1403e0); // mov x0, x20
+  return p.exit_x0().elf();
+}
+
+/**
  * A filesystem of these programs, all in memory: `json` for armless.js's `filesystem.json`
  * (v86's format 3, each program a file in /bin of its own blob) and `fetch_blob` to answer the
  * machine's requests for them.

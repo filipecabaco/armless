@@ -64,12 +64,14 @@ touched.
 
 ### Several CPUs
 
-Natively a program can use up to 8 CPUs (`--cpus`, or `Process::run_on`). Each runs guest code on a thread of its own with no lock held, and takes the process's lock only to answer a system call or a page
-fault. A CPU makes the others stop first when it changes memory they share, ends their process or signals their thread. In a page there is one CPU.
+A program can use up to 8 CPUs: `--cpus` or `Process::run_on` natively, and the `cpus` option in a page, which must be [cross-origin isolated](getting-started.md#more-than-one-cpu). Each runs guest code on a thread
+of its own (in a page, a Web Worker) with no lock held, and takes the process's lock only to answer a system call or a page fault. A CPU makes the others stop first when it changes memory they share, ends
+their process or signals their thread.
 
 With one CPU a program is still told of 4, so that Go or Java starts several threads. They take turns, and one that waits in a loop of `YIELD` instructions gives way to the next.
 
-On four CPUs, four Python processes ran 3.6 times as fast as on one, and a DuckDB table scan 3.7 times. A start that waits on itself gains little: Supabase's stack was ready in 23 s, not 25 s.
+Natively on four CPUs, four Python processes ran 3.6 times as fast as on one, and a DuckDB table scan 3.7 times. In a page, four Python processes took 12.1 s on one CPU, 7.2 s on two and 4.7 s on four
+(Chrome on an Apple M5 Pro). A start that waits on itself gains little: Supabase's stack was ready in 23 s, not 25 s.
 
 ### Sockets and the host
 
@@ -111,7 +113,6 @@ A Python prompt saved with its state restores in 120 ms. For speed, see [Native 
 ## Not yet
 
 - A handler for the program's own faults: a fault ends the process, and SIGSEGV is not delivered.
-- More than one CPU in a page.
 - Running on [the hardware](hypervisor.md).
 - Job control (stop and continue), queued real-time signals, namespaces.
 - Descriptors, signal actions and directories shared by `clone` between processes. They are copied.
@@ -120,8 +121,8 @@ A Python prompt saved with its state restores in 120 ms. For speed, see [Native 
 
 ## The wasm exports
 
-`armless.js` calls these for you. They matter only if you write a host of your own. `armless.wasm` is built from the `armless-user` crate, so it has the machine's exports and these. `armless-smp.wasm` has
-the machine's alone.
+`armless.js` calls these for you. They matter only if you write a host of your own. Both `armless.wasm` and `armless-smp.wasm` are built from the `armless-user` crate, so
+they have the machine's exports and these.
 
 Make the machine as for Linux (`armless_create`, `armless_fs_load`, `armless_seed`). Then, in place of a boot:
 
@@ -141,3 +142,11 @@ Make the machine as for Linux (`armless_create`, `armless_fs_load`, `armless_see
 | `armless_user_spawn(...)` and `armless_user_spawn_*` | programs beside it: input, output, end, signal and release |
 
 What the program prints and the files it needs come out of `armless_events`, as they do for Linux. [`user/src/wasm.rs`](../user/src/wasm.rs) documents each export.
+
+With several CPUs, each worker calls `armless_user_run` for its own CPU. It returns 1 when that CPU has nothing to run, and the worker waits at `armless_smp_wake_addr`. The page's thread calls the others, while the CPUs run:
+
+| export | |
+|---|---|
+| `armless_user_all_idle()`, `armless_user_all_wake_ms()` | whether no CPU has anything to run, and when the program is next due |
+| `armless_user_poke()` | CPUs with nothing to run look again, after the page gave the machine a file or data |
+| `armless_user_park()` | called by a worker before it stops for a snapshot |

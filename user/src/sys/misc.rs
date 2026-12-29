@@ -11,7 +11,7 @@ use super::NCPUS_REPORTED;
 impl Process {
     /// The CPUs a program is told it has (`NCPUS_REPORTED`)
     pub(crate) fn ncpus_reported(&self) -> u64 {
-        NCPUS_REPORTED.max(self.on_cpu.len() as u64)
+        NCPUS_REPORTED.max(self.machine.ncpus as u64)
     }
 
     /// FUTEX_WAKE_OP: applies the operation `enc` (the kernel's encoded `op`, `oparg`, `cmp` and

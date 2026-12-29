@@ -162,7 +162,7 @@ WebAssembly multi-memory refuses such a machine.
 ## Several CPUs in the browser
 
 `armless-smp.wasm` is built with atomics and imports a shared memory. The page's instance makes the machine and serves host calls. Each worker instantiates the same module on that memory, with its own stack and JIT function table, and calls
-`armless_run` in a loop. A shared control block parks every worker for a snapshot.
+`armless_run` (`armless_user_run` for a program with no kernel) in a loop. A shared control block parks every worker for a snapshot.
 
 A worker compiles JIT code in place, with `new WebAssembly.Module`, so it never waits for its event loop. That matters in Safari, where one turn of a worker's event loop took about 25 ms on an iPhone, against well under a
 millisecond in Chrome. Only code the browser refuses to compile that way is compiled asynchronously, and only then does the worker yield, every 4 ms.
