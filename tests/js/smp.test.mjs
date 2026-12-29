@@ -13,6 +13,16 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
 const { Armless } = require(path.join(root, "js/armless.js"));
 const wasm_smp = path.join(root, "build/armless-smp.wasm");
 
+// Another thread may have grown the memory a moment ago: `buffer` is the old one until this thread asks
+test("what lies where another CPU has just grown the memory is read, not out of bounds", () => {
+  const now = new Uint8Array(1 << 17);
+  now.set([1, 2, 3], 70000);
+  let buffer = new ArrayBuffer(1 << 16);
+  const memory = { get buffer() { return buffer; }, grow(n) { assert.equal(n, 0); buffer = now.buffer; } };
+  const read = Armless.prototype._read_buf.call({ memory, exports: { armless_buf: () => 70000 } }, 3);
+  assert.deepEqual([...read], [1, 2, 3]);
+});
+
 // CPU 0 turns CPU 1 on (PSCI CPU_ON) at the last instruction, a hlt, and waits
 const BASE = 0x200000;
 const HLT_ON_CPU_1 = new Uint32Array([

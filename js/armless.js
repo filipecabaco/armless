@@ -170,6 +170,16 @@
     return WebAssembly.compile(await load(src));
   }
 
+  /**
+   * The `n` bytes at `at` of a machine's memory, as they are. Where another thread has just grown a shared memory,
+   * `memory.buffer` may still be the shorter one from before; growing it by nothing brings it up to date.
+   * (Also in the workers' source: it uses nothing around it.)
+   */
+  function bytes_at(memory, at, n) {
+    if (at + n > memory.buffer.byteLength) memory.grow(0);
+    return new Uint8Array(memory.buffer, at, n);
+  }
+
   // ------------------------------------------------------------ vCPU worker
 
   // Runs in a Worker (or a Node worker thread). Stringified: must not use anything
@@ -221,7 +231,7 @@
         // A browser cannot give back the pages of a shared memory: the heap keeps them.
         heap_release: () => {},
         jit_compile: (slot, ptr, len) => {
-          const code = new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0).slice();
+          const code = bytes_at(memory, ptr >>> 0, len >>> 0).slice();
           stat[7]++;
           // A worker may compile and instantiate at once (a page's own thread only small modules):
           // the block is ready as soon as armless_run returns, with no turn of the event loop,
@@ -266,8 +276,8 @@
       exports.__wasm_init_tls(msg.tls);
       exports.armless_smp_attach(index);
       jit_setup(exports, jit_imports, msg.jit);
-      const mem32 = new Int32Array(memory.buffer);
       const wake = exports.armless_smp_wake_addr(index) >>> 2;
+      const mem32 = new Int32Array(bytes_at(memory, wake * 4, 4).buffer);
 
       // Pages of the JIT profile this CPU has still to compile (-1: it has no profile yet)
       let profile_left = -1, last_profile = 0;
@@ -448,7 +458,7 @@
 
   function worker_source() {
     return "var node_port = typeof self === 'undefined' ? require('worker_threads').parentPort : null;\n" +
-      jit_table.toString() + "\n" + jit_setup.toString() + "\n(" + vcpu_worker.toString() + ")(node_port);\n";
+      bytes_at.toString() + "\n" + jit_table.toString() + "\n" + jit_setup.toString() + "\n(" + vcpu_worker.toString() + ")(node_port);\n";
   }
 
   async function spawn_worker(on_message) {
@@ -1131,7 +1141,7 @@
           const at = e.armless_user_hostname(name.length);
           if (!at) throw new Error("armless: user mode: " + this._error());
           // read the memory after the call: it may have grown
-          new Uint8Array(this.memory.buffer, at, name.length).set(name);
+          bytes_at(this.memory, at, name.length).set(name);
         }
         await this._start_program("user mode", argv, user.env, user.cwd, (...args) => {
           const r = e.armless_user_exec(...args);
@@ -1274,7 +1284,7 @@
       if (!this._jobs?.size || !e.armless_user_spawn_pending) return;
       const n = e.armless_user_spawn_pending();
       if (!n) return;
-      const v = new DataView(this.memory.buffer, (e.armless_buf() >>> 0), n);
+      const v = new DataView(this._read_buf(n).buffer);
       for (let i = 0; i + 8 <= n; i += 8) {
         const pid = Number(v.getBigInt64(i, true));
         const job = this._jobs.get(pid);
@@ -1604,8 +1614,10 @@
       const ctrl = this._ctrl;
       if (!ctrl) return;
       Atomics.store(ctrl, CTRL_PAUSE, 1);
-      const mem32 = new Int32Array(this.memory.buffer);
-      for (let i = 0; i < this.cpus; i++) Atomics.notify(mem32, this.exports.armless_smp_wake_addr(i) >>> 2);
+      for (let i = 0; i < this.cpus; i++) {
+        const wake = this.exports.armless_smp_wake_addr(i) >>> 0;
+        Atomics.notify(new Int32Array(bytes_at(this.memory, wake, 4).buffer), wake >>> 2);
+      }
       while (!this.destroyed && !this.crashed &&
         Atomics.load(ctrl, CTRL_PARKED) + Atomics.load(ctrl, CTRL_EXITED) < this.cpus) await sleep(1);
     }
@@ -1780,17 +1792,17 @@
 
     _error() {
       const e = this.exports;
-      return new TextDecoder().decode(new Uint8Array(this.memory.buffer, (e.armless_error() >>> 0), e.armless_error_len()).slice());
+      return new TextDecoder().decode(bytes_at(this.memory, e.armless_error() >>> 0, e.armless_error_len()).slice());
     }
 
     /** The `n` bytes the machine has just left for the page, copied out. */
     _read_buf(n) {
-      return new Uint8Array(this.memory.buffer, this.exports.armless_buf() >>> 0, n).slice();
+      return bytes_at(this.memory, this.exports.armless_buf() >>> 0, n).slice();
     }
 
     _copy_in(bytes) {
       const p = (this.exports.armless_alloc(bytes.length) >>> 0);
-      new Uint8Array(this.memory.buffer, p, bytes.length).set(bytes);
+      bytes_at(this.memory, p, bytes.length).set(bytes);
       return p;
     }
 
@@ -1880,7 +1892,7 @@
     }
 
     _jit_compile(slot, ptr, len) {
-      const code = new Uint8Array(this.memory.buffer, ptr >>> 0, len >>> 0).slice();
+      const code = bytes_at(this.memory, ptr >>> 0, len >>> 0).slice();
       const p = WebAssembly.instantiate(code, { e: this._jit_imports }).then((r) => {
         this._jit_functions.set(slot, r.instance.exports.f);
         this.exports.armless_jit_ready(slot);
