@@ -1317,6 +1317,7 @@ impl<H: Host> Cpu<H> {
             // The threaded build's memory is shared, so blocks must import a shared memory even
             // with one CPU (the non-shared import type does not match it).
             smp: (cfg!(target_feature = "atomics") || self.machine.ncpus > 1) as u64,
+            yields: self.yield_idles as u64,
             mem: a(self.mem.as_ptr()),
             read,
             write,

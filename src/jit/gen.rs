@@ -70,6 +70,8 @@ pub struct Layout {
     pub spsel: u64,
     /// Non-zero with several CPUs: exclusives and DSB stay interpreted.
     pub smp: u64,
+    /// Value: non-zero when a spin loop's YIELDs are counted (`Cpu::yield_idles`), in the interpreter.
+    pub yields: u64,
     /// Byte: non-zero when interrupt state must be re-examined.
     pub irq_dirty: u64,
     /// Guest RAM base.
@@ -1729,10 +1731,11 @@ impl Gen<'_> {
         }
         if insn & 0xffff_f01f == 0xd503_201f {
             // Hints (NOP, YIELD, SEV, BTI, PAC* in the hint space) other than
-            // WFI/WFE, and with several CPUs other than SEV/SEVL
+            // WFI/WFE, a YIELD that is counted, and with several CPUs other than SEV/SEVL
             let crm_op2 = field(insn, 5, 7);
             return crm_op2 != 2
                 && crm_op2 != 3
+                && !(self.l.yields != 0 && crm_op2 == 1)
                 && !(self.l.smp != 0 && matches!(crm_op2, 1 | 4 | 5));
         }
         false

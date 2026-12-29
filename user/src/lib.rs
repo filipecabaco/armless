@@ -439,6 +439,8 @@ pub struct Process {
     pub(crate) cpu: usize,
     /// Per CPU, the thread whose registers are on it
     pub(crate) on_cpu: Vec<Option<usize>>,
+    /// Turns in a row that ended with the thread only waiting for others (`Exit::Idle`)
+    spinning: usize,
     /// Per CPU, where its round robin goes on from while another CPU answers (`cur`)
     pub(crate) cpu_cur: Vec<usize>,
     /// The machine's CPUs, to stop one (`take_off_cpus`)
@@ -568,6 +570,8 @@ pub(crate) fn setup_cpu<H: Host>(cpu: &mut Cpu<H>) {
     cpu.sys.cntkctl = 3;
     cpu.stop_on_exceptions = true;
     cpu.timers = false;
+    // Threads take turns on one CPU, though the program is told of more (`ncpus_reported`)
+    cpu.yield_idles = cpu.machine.ncpus == 1;
     // On, with no guest kernel to start it; and in no guest code yet, nor are the others when a
     // program starts or is restored (CPU 0's call), for TLB shootdowns not to wait for them
     if cpu.index == 0 {
@@ -895,6 +899,7 @@ impl Process {
             cur: 0,
             cpu: 0,
             on_cpu: vec![None; cpu.machine.ncpus],
+            spinning: 0,
             cpu_cur: vec![0; cpu.machine.ncpus],
             machine: cpu.machine.clone(),
             resume_deadline: None,
@@ -1284,6 +1289,17 @@ impl Process {
         }
     }
 
+    /// Whether every thread that could run only spins, each having had its turn: what they wait for
+    /// comes from the host, which is given its turn.
+    fn all_spin(&mut self) -> bool {
+        let ready = self.threads.iter().filter(|t| !t.exited && t.wait.is_none()).count();
+        let all = self.spinning > 0 && self.spinning >= ready;
+        if all {
+            self.spinning = 0;
+        }
+        all
+    }
+
     /// The next thread of the CPU's (`self.cpu`) round robin
     pub(crate) fn end_slice(&mut self) {
         self.cur = (self.cur + 1) % self.threads.len().max(1);
@@ -1336,7 +1352,7 @@ impl Process {
             if let Some(f) = &self.fault {
                 return Err(Status::Fault(f.clone()));
             }
-            if Instant::now() >= until {
+            if Instant::now() >= until || self.all_spin() {
                 return Err(Status::Running);
             }
             // Timers that are due signal (timer.rs)
@@ -1406,11 +1422,19 @@ impl Process {
             self.sync_mmu(cpu);
         }
         match exit {
-            Exit::Budget | Exit::Idle { .. } => {
+            Exit::Budget => {
+                self.spinning = 0;
+                self.end_slice();
+                false
+            },
+            // It only waits (WFI, or a loop of YIELDs)
+            Exit::Idle { .. } => {
+                self.spinning += 1;
                 self.end_slice();
                 false
             },
             Exit::Stop(StopReason::UnhandledException { esr, elr, far }) => {
+                self.spinning = 0;
                 if esr >> 26 != 0x15 {
                     // A lazy page (filled: on), or a fault
                     return self.abort(cpu, esr, elr, far);
@@ -2094,6 +2118,7 @@ impl Process {
             cur,
             cpu: 0,
             on_cpu: vec![None; cpu.machine.ncpus],
+            spinning: 0,
             cpu_cur: vec![0; cpu.machine.ncpus],
             machine: cpu.machine.clone(),
             resume_deadline: None,

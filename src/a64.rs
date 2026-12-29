@@ -454,6 +454,13 @@ impl<H: Host> Cpu<H> {
                 match crn {
                     2 => {
                         // Hints: NOP, YIELD, WFE, WFI, SEV(L), BTI, PAC*, ...
+                        if crm == 0 && op2 == 1 && self.yield_idles {
+                            self.spin_yields += 1;
+                            if self.spin_yields >= crate::cpu::SPIN_YIELDS {
+                                return Err(Event::Wfi);
+                            }
+                            return Ok(());
+                        }
                         if crm == 0 && self.machine.ncpus > 1 {
                             match op2 {
                                 1 | 2 => {
