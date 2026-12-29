@@ -1,0 +1,26 @@
+#version 450
+// A loop with a barrier, whose rounds end early for some of the group (as in llama.cpp's mul_mm.comp)
+layout(local_size_x = 8) in;
+layout(std430, binding = 0) readonly buffer A { uint rows; } a;
+layout(std430, binding = 1) buffer B { uint b[]; };
+layout(push_constant) uniform P { uint rounds; } p;
+shared uint row[8];
+void main() {
+  const uint at = gl_LocalInvocationID.x;
+  uint sum = 0;
+  for (uint r = 0; r < p.rounds; r++) {
+    // (All have read the last round's before any writes this one's)
+    barrier();
+    if (at < a.rows) row[at] = r * 10 + at;
+    barrier();
+    if (at >= a.rows) {
+      sum += 1000;
+      continue;
+    }
+    if (at == 0 && r == 1) continue;
+    // Each of the others adds what its neighbour put there this round
+    sum += row[(at + 1) % a.rows];
+    for (uint k = 0; k < at; k++) { if (k == 1) continue; sum += 100000; }
+  }
+  b[at] = sum;
+}
