@@ -13,18 +13,74 @@
 //! (`armless_user_save`, those of `Process::save`), restored in that order.
 
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use armless::wasm::{now_ms, out, set_error, slice, string, vm};
-use armless::Event;
+use armless::{Event, SpinLock};
 
 use crate::host::{self, Instant};
 use crate::spawn::SpawnPoll;
 use crate::{ExecError, ExecOptions, Process, Status, StdStreams};
 
+/// The program, once `armless_user_exec` or `armless_user_restore` made it. With several CPUs every
+/// worker answers its own CPU's exits on it, and the page's thread the host's calls, one at a time.
+/// (A spinlock: the page's thread may not sleep.)
+static PROCESS: LazyLock<SpinLock<Option<Process>>> = LazyLock::new(|| SpinLock::new(None));
+/// Which process it is, for a worker to set its CPU up for a new one
+static GENERATION: AtomicU32 = AtomicU32::new(0);
+/// The CPUs whose workers wait for a thread to run, a bit each
+static IDLE: AtomicU32 = AtomicU32::new(0);
+/// Every CPU waits: the program is idle (several CPUs)
+static ALL_IDLE: AtomicBool = AtomicBool::new(false);
+/// When `ALL_IDLE`: `armless_user_wake_ms` of the CPU that was last to wait, its bits
+static ALL_WAKE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// A new process, which the machine's CPUs run from now on.
+fn set_process(mut p: Process) {
+    if p.machine.ncpus > 1 {
+        p.add_host_cpu();
+    }
+    *PROCESS.lock() = Some(p);
+    ALL_IDLE.store(false, Ordering::SeqCst);
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+/// CPUs that wait for a thread look again.
+fn wake_idle(p: &Process) {
+    let idle = IDLE.load(Ordering::SeqCst);
+    for c in 0..p.machine.ncpus {
+        if idle & (1 << c) != 0 {
+            p.machine.kick(c);
+        }
+    }
+}
+
+/// The host's call on the process. With several CPUs the others run meanwhile: it answers as the CPU after
+/// them (`Process::add_host_cpu`), and those that wait find what it changed.
+fn with<R>(f: impl FnOnce(&mut Option<Process>) -> R) -> R {
+    let mut g = PROCESS.lock();
+    let n = g.as_ref().map_or(1, |p| p.machine.ncpus);
+    if n == 1 {
+        return f(&mut g);
+    }
+    if let Some(p) = g.as_mut() {
+        p.enter(n);
+    }
+    let r = f(&mut g);
+    if let Some(p) = g.as_mut() {
+        p.leave(n);
+        if p.has_work() {
+            wake_idle(p);
+        }
+    }
+    r
+}
+
 std::thread_local! {
-    /// The program, once `armless_user_exec` or `armless_user_restore` made it.
-    static PROCESS: RefCell<Option<Process>> = const { RefCell::new(None) };
+    /// The process this worker's CPU is set up for (`GENERATION`)
+    static SET_UP: Cell<u32> = const { Cell::new(0) };
     /// When `armless_user_run` returned 1: when to run again, in `microtick()` ms, or -1.
     static WAKE_MS: Cell<f64> = const { Cell::new(-1.0) };
     /// `armless_user_plain_std`: the next exec has no terminal.
@@ -137,7 +193,7 @@ fn exec(argv: Vec<String>, env: Vec<String>, cwd: String) -> i32 {
     }
     match r {
         Ok(p) => {
-            PROCESS.set(Some(p));
+            set_process(p);
             0
         },
         Err(ExecError::Need(_)) => 1,
@@ -156,7 +212,10 @@ fn exec(argv: Vec<String>, env: Vec<String>, cwd: String) -> i32 {
 /// no process.
 #[no_mangle]
 pub extern "C" fn armless_user_run(budget_ms: f64) -> i32 {
-    PROCESS.with_borrow_mut(|p| {
+    if vm().cpus.len() > 1 {
+        return run_cpu(armless::wasm::current_cpu(), budget_ms);
+    }
+    with(|p| {
         let Some(p) = p.as_mut() else {
             set_error("no process");
             return -1;
@@ -185,6 +244,135 @@ pub extern "C" fn armless_user_run(budget_ms: f64) -> i32 {
     })
 }
 
+/// `armless_user_run` for one of several CPUs, by its worker (`Smp::run` natively): its share of the program.
+/// It is idle (1) when no thread is left for it, whether or not others run; the worker then waits on the CPU's
+/// wake counter (`armless_smp_wake_addr`), which whoever makes a thread runnable bumps.
+fn run_cpu(i: usize, budget_ms: f64) -> i32 {
+    let bit = 1u32 << i;
+    let cpu = &mut vm().cpus[i];
+    IDLE.fetch_and(!bit, Ordering::SeqCst);
+    let generation = GENERATION.load(Ordering::SeqCst);
+    if SET_UP.get() != generation {
+        crate::setup_worker_cpu(cpu);
+        SET_UP.set(generation);
+    }
+    cpu.left_guest();
+    let until = Instant::now() + Duration::from_secs_f64(budget_ms.max(0.0) / 1e3);
+    let compiles = armless::wasm::compiles();
+    // What the host is to be told of: output, and what spawned processes did
+    let tell = |p: &mut Process| {
+        let output = p.take_output();
+        if !output.is_empty() {
+            vm().board.io.out.push(Event::Console(output));
+        }
+    };
+    loop {
+        let mut g = PROCESS.lock();
+        let Some(p) = g.as_mut() else {
+            set_error("no process");
+            return -1;
+        };
+        p.enter(i);
+        let sched = p.schedule(cpu, until);
+        let busy = p.others_busy();
+        tell(p);
+        p.leave(i);
+        let start = match sched {
+            Ok(start) => {
+                ALL_IDLE.store(false, Ordering::SeqCst);
+                if IDLE.load(Ordering::SeqCst) != 0 && p.has_work() {
+                    wake_idle(p);
+                }
+                start
+            },
+            Err(Status::Running) => return 0,
+            Err(Status::Idle(wake)) => {
+                WAKE_MS.set(wake.map_or(-1.0, |w| {
+                    now_ms() + w.saturating_duration_since(Instant::now()).as_secs_f64() * 1e3
+                }));
+                IDLE.fetch_or(bit, Ordering::SeqCst);
+                let pending = !p.spawn_pending().is_empty();
+                if !busy {
+                    ALL_WAKE_MS.store(WAKE_MS.get().to_bits(), Ordering::SeqCst);
+                }
+                drop(g);
+                if !busy && !ALL_IDLE.swap(true, Ordering::SeqCst) || pending {
+                    armless::wasm::notify_host();
+                }
+                return 1;
+            },
+            Err(Status::Exited(_)) => return 2,
+            Err(Status::Fault(f)) => {
+                set_error(f);
+                return 3;
+            },
+        };
+        drop(g);
+        let mut calls = 0;
+        loop {
+            let used = cpu.insn_count - start + calls * crate::SYSCALL_COST;
+            let exit = (used < crate::SLICE).then(|| cpu.run(crate::SLICE - used));
+            cpu.left_guest();
+            let mut g = PROCESS.lock();
+            let Some(p) = g.as_mut() else { return -1 };
+            p.enter(i);
+            let go = match exit {
+                Some(exit) => p.answer(cpu, exit),
+                None => {
+                    p.end_slice();
+                    false
+                },
+            };
+            tell(p);
+            p.leave(i);
+            if IDLE.load(Ordering::SeqCst) != 0 && p.has_work() {
+                wake_idle(p);
+            }
+            drop(g);
+            // Blocks compiled meanwhile are used once this returned: soon
+            if armless::wasm::compiles() != compiles {
+                return 0;
+            }
+            if !go {
+                break;
+            }
+            calls += 1;
+        }
+    }
+}
+
+/// This worker's CPU stops for a pause: its thread goes back to the process, for a snapshot to have it.
+#[no_mangle]
+pub extern "C" fn armless_user_park() {
+    let i = armless::wasm::current_cpu();
+    if let Some(p) = PROCESS.lock().as_mut() {
+        p.enter(i);
+        p.park(&vm().cpus[i]);
+        p.leave(i);
+    }
+}
+
+/// Several CPUs: something the host gave the machine (a blob, the network's data) may be what a thread waits
+/// for: CPUs with nothing to do look.
+#[no_mangle]
+pub extern "C" fn armless_user_poke() {
+    if let Some(p) = PROCESS.lock().as_ref() {
+        wake_idle(p);
+    }
+}
+
+/// Several CPUs: whether none has a thread to run.
+#[no_mangle]
+pub extern "C" fn armless_user_all_idle() -> u32 {
+    ALL_IDLE.load(Ordering::SeqCst) as u32
+}
+
+/// Several CPUs: `armless_user_wake_ms` for the page, while none has a thread to run.
+#[no_mangle]
+pub extern "C" fn armless_user_all_wake_ms() -> f64 {
+    f64::from_bits(ALL_WAKE_MS.load(Ordering::SeqCst))
+}
+
 /// After `armless_user_run` returned 1: the `microtick()` time at which to run it again (its
 /// earliest deadline: a sleep, a timeout), or -1 when only input or blobs can wake it.
 #[no_mangle]
@@ -196,7 +384,7 @@ pub extern "C" fn armless_user_wake_ms() -> f64 {
 /// program is idle, this tells one busy reading files from one that waits for input.
 #[no_mangle]
 pub extern "C" fn armless_user_waiting_on_blobs() -> u32 {
-    PROCESS.with_borrow(|p| p.as_ref().is_some_and(|p| p.waiting_on_blobs()) as u32)
+    with(|p| p.as_ref().is_some_and(|p| p.waiting_on_blobs()) as u32)
 }
 
 /// Whether the program waits for input (`Process::waiting_for_input`): when it is idle, this
@@ -204,7 +392,7 @@ pub extern "C" fn armless_user_waiting_on_blobs() -> u32 {
 #[no_mangle]
 pub extern "C" fn armless_user_waiting_for_input() -> u32 {
     // (Not while a spawned process is at work: the machine isn't quiet)
-    PROCESS.with_borrow(|p| {
+    with(|p| {
         p.as_ref()
             .is_some_and(|p| p.waiting_for_input() && !p.spawn_busy()) as u32
     })
@@ -213,7 +401,7 @@ pub extern "C" fn armless_user_waiting_for_input() -> u32 {
 /// The program's exit status (128 + the signal for one a signal ended), or -1 while it runs.
 #[no_mangle]
 pub extern "C" fn armless_user_exit_code() -> i32 {
-    PROCESS.with_borrow(|p| p.as_ref().and_then(|p| p.exit_code()).unwrap_or(-1))
+    with(|p| p.as_ref().and_then(|p| p.exit_code()).unwrap_or(-1))
 }
 
 /// Bytes typed into the program's terminal (the line discipline echoes and edits them as its
@@ -224,19 +412,19 @@ pub extern "C" fn armless_user_exit_code() -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn armless_user_input(ptr: u32, len: u32) {
     let data = slice(ptr, len);
-    PROCESS.with_borrow_mut(|p| p.as_mut().map(|p| p.input(data)));
+    with(|p| p.as_mut().map(|p| p.input(data)));
 }
 
 /// The end of the terminal's input: reads past what is left return 0.
 #[no_mangle]
 pub extern "C" fn armless_user_close_input() {
-    PROCESS.with_borrow_mut(|p| p.as_mut().map(|p| p.close_input()));
+    with(|p| p.as_mut().map(|p| p.close_input()));
 }
 
 /// The terminal's size (SIGWINCH for the program).
 #[no_mangle]
 pub extern "C" fn armless_user_resize(cols: u32, rows: u32) {
-    PROCESS.with_borrow_mut(|p| p.as_mut().map(|p| p.resize(cols as u16, rows as u16)));
+    with(|p| p.as_mut().map(|p| p.resize(cols as u16, rows as u16)));
 }
 
 /// Whether the first process reaps its orphans (`Process::reap_orphans`: a program that is pid 1 of
@@ -244,14 +432,14 @@ pub extern "C" fn armless_user_resize(cols: u32, rows: u32) {
 /// restored process keeps what it was saved with.
 #[no_mangle]
 pub extern "C" fn armless_user_reap_orphans(on: u32) {
-    PROCESS.with_borrow_mut(|p| p.as_mut().map(|p| p.reap_orphans = on != 0));
+    with(|p| p.as_mut().map(|p| p.reap_orphans = on != 0));
 }
 
 /// A signal for the process (`Process::kill`), as `kill(2)` sends it: SIGINT (2) when a page's
 /// stop button interrupts the program without going through the terminal.
 #[no_mangle]
 pub extern "C" fn armless_user_kill(sig: u32) {
-    PROCESS.with_borrow_mut(|p| p.as_mut().map(|p| p.kill(sig)));
+    with(|p| p.as_mut().map(|p| p.kill(sig)));
 }
 
 /// The process's state for a snapshot (`Process::save`): its length (see `armless_buf`), 0 when
@@ -261,7 +449,8 @@ pub extern "C" fn armless_user_kill(sig: u32) {
 /// take both with the CPU stopped.
 #[no_mangle]
 pub extern "C" fn armless_user_save() -> u32 {
-    PROCESS.with_borrow_mut(|p| match p.as_mut() {
+    with(|p| match p.as_mut() {
+        // (CPU 0's, whose thread went back to the process with the others': `armless_user_park`)
         Some(p) => match p.save_checked(&vm().cpus[0]) {
             Ok(state) => out(state),
             Err(e) => {
@@ -307,7 +496,7 @@ pub unsafe extern "C" fn armless_user_spawn(
     let (argv, env) = (list(&argv), list(&env));
     let cwd = if cwd.is_empty() { "/".to_string() } else { cwd };
     seed();
-    PROCESS.with_borrow_mut(|p| {
+    with(|p| {
         let Some(p) = p.as_mut() else {
             set_error("no process");
             return -1;
@@ -331,13 +520,13 @@ pub unsafe extern "C" fn armless_user_spawn(
 #[no_mangle]
 pub unsafe extern "C" fn armless_user_spawn_input(pid: i64, ptr: u32, len: u32) -> i32 {
     let data = slice(ptr, len);
-    PROCESS.with_borrow_mut(|p| p.as_mut().is_some_and(|p| p.spawn_input(pid, data)) as i32)
+    with(|p| p.as_mut().is_some_and(|p| p.spawn_input(pid, data)) as i32)
 }
 
 /// The end of the stdin of the spawned process `pid`: its reads past what is left return 0.
 #[no_mangle]
 pub extern "C" fn armless_user_spawn_close_input(pid: i64) {
-    PROCESS.with_borrow_mut(|p| p.as_mut().map(|p| p.spawn_close_input(pid)));
+    with(|p| p.as_mut().map(|p| p.spawn_close_input(pid)));
 }
 
 /// Takes what the spawned process `pid` did since the last poll: -1 for a pid that isn't a held
@@ -347,7 +536,7 @@ pub extern "C" fn armless_user_spawn_close_input(pid: i64) {
 /// `armless_buf` until the next call that fills it), and `armless_user_spawn_exit`.
 #[no_mangle]
 pub extern "C" fn armless_user_spawn_poll(pid: i64) -> i32 {
-    let polled = PROCESS.with_borrow_mut(|p| p.as_mut().and_then(|p| p.spawn_poll(pid)));
+    let polled = with(|p| p.as_mut().and_then(|p| p.spawn_poll(pid)));
     let found = polled.is_some();
     POLLED.set(polled);
     if found { 0 } else { -1 }
@@ -358,7 +547,7 @@ pub extern "C" fn armless_user_spawn_poll(pid: i64) -> i32 {
 /// `armless_buf`; the length in bytes. Ask after each `armless_user_run` to know when to poll.
 #[no_mangle]
 pub extern "C" fn armless_user_spawn_pending() -> u32 {
-    let pids = PROCESS.with_borrow(|p| p.as_ref().map(|p| p.spawn_pending()).unwrap_or_default());
+    let pids = with(|p| p.as_ref().map(|p| p.spawn_pending()).unwrap_or_default());
     out(pids.iter().flat_map(|p| p.to_le_bytes()).collect())
 }
 
@@ -384,14 +573,14 @@ pub extern "C" fn armless_user_spawn_exit() -> i32 {
 /// A signal for the process group of the spawned process `pid`: it and what it started.
 #[no_mangle]
 pub extern "C" fn armless_user_spawn_kill(pid: i64, sig: u32) {
-    PROCESS.with_borrow_mut(|p| p.as_mut().map(|p| p.spawn_kill(pid, sig)));
+    with(|p| p.as_mut().map(|p| p.spawn_kill(pid, sig)));
 }
 
 /// Done with the spawned process `pid`: its pipes let go and, once it has ended, the process taken
 /// away. It no longer polls (-1), and no longer holds a snapshot back.
 #[no_mangle]
 pub extern "C" fn armless_user_spawn_release(pid: i64) {
-    PROCESS.with_borrow_mut(|p| p.as_mut().map(|p| p.spawn_release(pid)));
+    with(|p| p.as_mut().map(|p| p.spawn_release(pid)));
 }
 
 /// How long the state the next `armless_user_restore` restores was saved for, in ms: the process's
@@ -424,7 +613,7 @@ pub unsafe extern "C" fn armless_user_restore(ptr: u32, len: u32) -> i32 {
     let state = unsafe { slice(ptr, len) };
     match Process::restore(&mut v.cpus[0], Some(v.board.clone()), state, ASLEEP.take()) {
         Ok(p) => {
-            PROCESS.set(Some(p));
+            set_process(p);
             0
         },
         Err(e) => {
@@ -495,8 +684,12 @@ mod tests {
         assert!(pending_options().is_err());
     }
 
+    /// Held by the tests that set the process, which is every thread's
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn exec_takes_the_options_once_it_has_its_files_and_then_forgets_them() {
+        let _alone = ONE_AT_A_TIME.lock();
         // SAFETY: no MAC to read (0)
         assert_eq!(
             unsafe { armless::wasm::armless_create(64, 1, armless::wasm::DEV_FS, 0) },
@@ -513,7 +706,7 @@ mod tests {
         assert_eq!(HOSTNAME.with_borrow(Vec::clone), b"pod-7a");
         vm().board.provide_raw_blob("x", elf()).unwrap();
         assert_eq!(x(), 0);
-        PROCESS.with_borrow(|p| {
+        with(|p| {
             let p = p.as_ref().unwrap();
             assert_eq!((p.std, p.hostname.as_str()), (StdStreams::Plain, "pod-7a"));
         });
@@ -529,7 +722,9 @@ mod tests {
 
     #[test]
     fn reap_orphans_sets_the_option_of_the_process_there_is() {
+        let _alone = ONE_AT_A_TIME.lock();
         // None yet: nothing to set
+        *PROCESS.lock() = None;
         armless_user_reap_orphans(1);
         let config = armless::vm::Config {
             memory_size: 64 << 20,
@@ -539,11 +734,11 @@ mod tests {
         let mut vm = armless::runner::new_vm(config).unwrap().0;
         let p = Process::exec_bytes(&mut vm.cpus[0], None, &elf(), &["p".into()], &[]).unwrap();
         assert!(!p.reap_orphans);
-        PROCESS.set(Some(p));
+        set_process(p);
         armless_user_reap_orphans(1);
-        assert!(PROCESS.with_borrow(|p| p.as_ref().unwrap().reap_orphans));
+        assert!(with(|p| p.as_ref().unwrap().reap_orphans));
         armless_user_reap_orphans(0);
-        assert!(PROCESS.with_borrow(|p| !p.as_ref().unwrap().reap_orphans));
+        assert!(with(|p| !p.as_ref().unwrap().reap_orphans));
     }
 
     #[test]

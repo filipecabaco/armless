@@ -58,7 +58,7 @@ figure is the best of 6 rounds inside the guest, and the median of 3 machines. P
 | visitors to run it with nothing to install | a page |
 | a server or a command to run guests, anywhere | the native JIT |
 | the most speed, on Apple silicon or arm64 Linux | the hardware |
-| more than one program at a time in a page | several `cpus`, with a kernel |
+| more than one program at a time in a page | several `cpus` |
 
 They mix. A snapshot saved natively resumes in a page, so you can prepare a machine on a server and hand it to the browser.
 

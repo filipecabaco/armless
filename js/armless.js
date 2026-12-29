@@ -53,7 +53,9 @@
   const CTRL_PAUSE = 0, CTRL_PARKED = 1, CTRL_QUIT = 2, CTRL_EXITED = 3,
     // The JIT profile the CPUs compile (`_give_profile`): where it is (0: none yet), its length, how many of them
     // have yet to read it, and whether a restore made it another state's
-    CTRL_PROFILE = 4, CTRL_PROFILE_LEN = 5, CTRL_PROFILE_READERS = 6, CTRL_PROFILE_DROPPED = 7, CTRL_WORDS = 8;
+    CTRL_PROFILE = 4, CTRL_PROFILE_LEN = 5, CTRL_PROFILE_READERS = 6, CTRL_PROFILE_DROPPED = 7,
+    // Whether the CPUs run a program with no kernel (user mode), which a restore may change
+    CTRL_USER = 8, CTRL_WORDS = 9;
   // What each vCPU worker's time went on (a Float64Array over a SharedArrayBuffer, STAT_WORDS a
   // CPU, each written by its worker alone): running the guest, waiting idle, letting the worker's
   // other tasks run (JIT compilations), slices run, idle waits, events posted to the page, times
@@ -289,14 +291,17 @@
       };
 
       let last_yield = now();
+      let user = Atomics.load(ctrl, 8) !== 0;
       for (;;) {
         if (Atomics.load(ctrl, 2)) break;
         if (Atomics.load(ctrl, 0)) {
+          if (user) exports.armless_user_park();
           exports.armless_smp_parked();
           Atomics.add(ctrl, 1, 1);
           Atomics.notify(ctrl, 1);
           while (Atomics.load(ctrl, 0) && !Atomics.load(ctrl, 2)) Atomics.wait(ctrl, 0, 1, 50);
           Atomics.sub(ctrl, 1, 1);
+          user = Atomics.load(ctrl, 8) !== 0;
           continue;
         }
         if (profile_left < 0 && Atomics.load(ctrl, 4)) {
@@ -312,14 +317,14 @@
         jit_functions.refresh();
         const woken = Atomics.load(mem32, wake);
         const t0 = now();
-        const result = exports.armless_run(msg.budget);
+        const result = user ? exports.armless_user_run(msg.user_ms) : exports.armless_run(msg.budget);
         while (compiled.length) exports.armless_jit_ready(compiled.pop());
         const t1 = now();
         stat[0] += t1 - t0;
         stat[3]++;
         if (result === 0 || result === 1) {
           if (result === 1) {
-            const w = exports.armless_wake_ms();
+            const w = user ? exports.armless_user_wake_ms() : exports.armless_wake_ms();
             const timeout = w < 0 ? 20 : Math.min(20, Math.max(0, w - t1));
             // Nothing to run: time for the profile, until there is
             if (timeout > 0 && profile_left > 0) {
@@ -349,7 +354,8 @@
           }
           continue;
         }
-        post({ t: "stop", result, pc: exports.armless_pc() });
+        const text = () => new TextDecoder().decode(bytes_at(memory, exports.armless_error() >>> 0, exports.armless_error_len()).slice());
+        post({ t: "stop", result, pc: exports.armless_pc(), message: user && result === 3 ? text() : null });
         break;
       }
       Atomics.add(ctrl, 3, 1);
@@ -727,6 +733,8 @@
       this._queue = Promise.resolve();
       // Running a program with no kernel (the `user` or `user_state` option)
       this.user = false;
+      // Its exit code, for once its workers are gone (several CPUs)
+      this._exit_code = -1;
       this._conns = new Map();
       this._blobs_in_flight = new Set();
       this._workers = [];
@@ -750,7 +758,6 @@
       const o = this.options;
       const smp = this.cpus > 1;
       const user = !!(o.user || o.user_state);
-      if (user && smp) throw new Error("armless: user mode runs on one CPU (cpus: 1)");
       if (smp && typeof SharedArrayBuffer === "undefined") {
         throw new Error("armless: several CPUs need SharedArrayBuffer (a cross-origin isolated page)");
       }
@@ -1196,6 +1203,18 @@
       this._stopped(5, { reason: "fault", message: this._error() });
     }
 
+    /** User mode on several CPUs: what a worker had to say (as `_user_slice` says it after a slice). */
+    _user_events() {
+      const e = this.exports;
+      this._spawn_events();
+      this._user_waiting = e.armless_user_all_idle() !== 0;
+      if (!this._user_waiting) this._user_idle = false;
+      else if (!this._user_idle && e.armless_user_waiting_for_input()) {
+        this._user_idle = true;
+        this.emit("idle");
+      }
+    }
+
     /**
      * User mode: what the program is doing. state: "running", "idle" (every thread waits:
      * `waiting_for_input` says whether for input (a REPL at its prompt) rather than only for time,
@@ -1205,13 +1224,14 @@
     get user_status() {
       if (!this.user) return null;
       const e = this.exports;
-      const code = e.armless_user_exit_code();
+      const code = e.armless_user_exit_code(), smp = this.cpus > 1;
+      const waiting = smp ? e.armless_user_all_idle() !== 0 : this._user_waiting;
       if (this.stopped) return code >= 0 ? { state: "exited", code } : { state: "fault" };
       return {
-        state: this._user_waiting ? "idle" : "running",
+        state: waiting ? "idle" : "running",
         waiting_for_input: e.armless_user_waiting_for_input() !== 0,
         waiting_on_blobs: e.armless_user_waiting_on_blobs() !== 0,
-        wake_ms: this._user_waiting ? e.armless_user_wake_ms() : -1,
+        wake_ms: !waiting ? -1 : smp ? e.armless_user_all_wake_ms() : e.armless_user_wake_ms(),
       };
     }
 
@@ -1431,6 +1451,12 @@
       // Terminated too: one may be spinning on a lock a crashed CPU holds
       for (const w of this._workers) w.terminate();
       this._workers = [];
+      // The process's lock is one: the page would wait for it for ever. No process answers from here on
+      if (this.cpus > 1 && this.user) {
+        const none = Object.keys(this.exports).filter((k) => k.startsWith("armless_user_"))
+          .map((k) => [k, () => (/_(run|exit|exec|spawn|poll|restore|wake_ms)$/.test(k) ? -1 : 0)]);
+        this.exports = { ...this.exports, ...Object.fromEntries(none), armless_user_exit_code: () => this._exit_code };
+      }
     }
 
     _cancel() {
@@ -1479,6 +1505,7 @@
       // this happened, so it doesn't
       if (this._slicing) this._poked = true;
       else if (this.cpus === 1 && this.running && this._wake_at > performance.now() + 1) this._schedule(0);
+      else if (this.cpus > 1 && this.user) this.exports.armless_user_poke();
     }
 
     _slice() {
@@ -1530,11 +1557,13 @@
       const e = this.exports;
       if (this._ctrl) {
         // Paused: continue
+        Atomics.store(this._ctrl, CTRL_USER, this.user ? 1 : 0);
         Atomics.store(this._ctrl, CTRL_PAUSE, 0);
         Atomics.notify(this._ctrl, CTRL_PAUSE);
         return;
       }
       this._ctrl = new Int32Array(new SharedArrayBuffer(CTRL_WORDS * 4));
+      this._ctrl[CTRL_USER] = this.user ? 1 : 0;
       this._stats = new Float64Array(new SharedArrayBuffer(this.cpus * STAT_WORDS * 8));
       this._give_profile();
       for (let i = 0; i < this.cpus; i++) {
@@ -1549,6 +1578,7 @@
           stack_top: stack + STACK_SIZE, tls, ctrl: this._ctrl.buffer, stats: this._stats.buffer,
           time_origin: performance.timeOrigin, table_size: TABLE_SIZE,
           jit: jit_settings(this.options), budget: BUDGET, banks: this._banks || null,
+          user_ms: this.options.user_slice_ms ?? USER_SLICE_MS,
         });
       }
     }
@@ -1596,12 +1626,22 @@
             if (late > d.max_ms) d.max_ms = late;
           }
           this._drain();
+          if (this.user) this._user_events();
           break;
         }
         case "log": console.warn(msg.msg); break;
         case "error": this._fail(new Error(msg.msg)); break;
         case "stop":
-          if (!this.stopped && !this.destroyed) {
+          if (this.user && !this.stopped && !this.destroyed) {
+            // The program ended (every CPU says so): the others leave their loops
+            Atomics.store(this._ctrl, CTRL_QUIT, 1);
+            this._drain();
+            this._spawn_events();
+            if (msg.result === 2) {
+              this._exit_code = this.exports.armless_user_exit_code();
+              this._stopped(2, { reason: "exit", code: this._exit_code });
+            } else this._stopped(5, { reason: "fault", message: msg.message });
+          } else if (!this.stopped && !this.destroyed) {
             this.exports.armless_smp_stop();
             this._stopped(msg.result, { pc: msg.pc });
           }

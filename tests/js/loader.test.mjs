@@ -38,7 +38,7 @@ function machine(Class, { exports = {}, ...state } = {}) {
 
 /** Two "CPUs" that park and go on as vcpu_worker does, counting the steps they run. */
 async function two_cpus(t) {
-  const ctrl = new Int32Array(new SharedArrayBuffer(16));
+  const ctrl = new Int32Array(new SharedArrayBuffer(9 * 4)); // (CTRL_WORDS)
   const steps = new Int32Array(new SharedArrayBuffer(4));
   const src = `const { workerData } = require("worker_threads");
     const ctrl = new Int32Array(workerData.ctrl), steps = new Int32Array(workerData.steps);

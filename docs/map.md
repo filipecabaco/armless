@@ -75,7 +75,7 @@ Which file to open to change something, and which tests cover it. Each module st
 | `tests/web.rs` | the web relay against a real TLS client |
 | `tests/difftest/` (CI) | single instructions against qemu, natively and through the wasm JIT: int, fp, simd, ldst, crypto, lse |
 | `tests/linux/`, `tests/js/` (CI) | Linux userspace in the machine, the browser build |
-| `tests/js/*.test.mjs` (CI, `node --test`) | `armless.js`'s user-mode API on the wasm build, with programs as machine code (`tests/js/prog.mjs`, the twin of `user/tests/prog/`) |
+| `tests/js/*.test.mjs` (CI, `node --test`) | `armless.js`'s user-mode API on the wasm build, on one CPU and several, with programs as machine code (`tests/js/prog.mjs`, the twin of `user/tests/prog/`) |
 | `vulkan/tests/driver.rs` (CI, on wgpu and on Dawn) | the Vulkan driver as a program uses it, against answers worked out on the CPU |
 | `vulkan/tests/khronos/run.exs` | Khronos's own tests on the driver, against `known.txt` |
 | `user/tests/exec.rs` | programs as aarch64 machine code: exec, files, memory, signals, the terminal |
@@ -85,4 +85,4 @@ Which file to open to change something, and which tests cover it. Each module st
 | `user/tests/errors.rs` | wrong arguments get Linux's errors, never a host panic |
 | `user/tests/smoke.rs` | every system call user mode answers, with zero and junk arguments, never panics |
 
-`ARMLESS_TEST_CPUS=4` runs the user-mode tests on four CPUs (CI does, after the one-CPU run).
+`ARMLESS_TEST_CPUS=4` runs the user-mode tests on four CPUs (CI does, after the one-CPU run), and those of `armless.js`'s user-mode API (`tests/js/user-api.test.mjs`).

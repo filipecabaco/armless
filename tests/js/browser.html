@@ -4,7 +4,7 @@
 <!-- Driven by browser.mjs, which hands it what to run (/plan.json) and takes what came of it. -->
 <script src="/js/armless.js"></script>
 <script type="module">
-import { Prog, D, filesystem } from "./prog.mjs";
+import { Prog, D, filesystem, forks } from "./prog.mjs";
 
 const post = (path, body) => fetch(path, { method: "POST", body: JSON.stringify(body) });
 
@@ -22,8 +22,9 @@ async function run(options) {
   const ms = performance.now() - t0, stat = (i) => vm.exports.armless_jit_stat(i);
   // With several CPUs each has its own compiled code, in its worker: not counted here
   const compiled = options.cpus > 1 ? undefined : { modules: stat(0), runs: stat(2) };
+  const run_ms = vm.smp_report()?.workers.map((w) => w.run_ms);
   vm.destroy();
-  return { stop, out, ms, compiled };
+  return { stop, out, ms, compiled, run_ms };
 }
 
 /** A user-mode program whose exit code says whether its compiled atomics and plain stores agree */
@@ -44,7 +45,8 @@ function exclusives() {
 
 try {
   for (const { name, options, user } of await (await fetch("/plan.json")).json()) {
-    const more = user ? { filesystem: exclusives(), user: { argv: ["/bin/exclusives"] } } : {};
+    const programs = { exclusives, forks: () => filesystem({ forks: forks(4, 100_000_000) }) };
+    const more = user ? { filesystem: programs[user](), user: { argv: ["/bin/" + user] } } : {};
     const result = await run({ console: false, ...options, ...more }).catch((e) => ({ error: String(e?.stack || e) }));
     await post("/result", { name, ...result });
   }

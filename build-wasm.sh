@@ -13,7 +13,6 @@
 # SMP=1 builds the threaded variant instead, ../build/armless-smp.wasm: shared
 # imported memory and atomics, for several vCPUs in Web Workers. That always
 # builds std from source (with atomics), so it needs the rust-src component.
-# It is built from armless alone: user mode runs on one CPU.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root="$here"
@@ -40,11 +39,11 @@ if [ "${SMP:-0}" = 1 ]; then
     export CARGO_TARGET_DIR="$root/build/smp-target"
     export RUSTC_BOOTSTRAP=1
     export RUSTFLAGS="-C target-feature=+atomics,+bulk-memory,+mutable-globals"
-    cargo rustc --release --lib --crate-type cdylib --target wasm32-unknown-unknown -Z build-std=std,panic_abort -- \
+    cargo rustc --release -p armless-user --lib --crate-type cdylib --target wasm32-unknown-unknown -Z build-std=std,panic_abort -- \
         -C link-args="--import-table --shared-memory --import-memory --max-memory=4294967296" \
         -C link-args="--export=__stack_pointer --export=__wasm_init_tls --export=__tls_size --export=__tls_align" \
         -C link-args="$stack $root/build/$name-zstd.o"
-    cp "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/armless.wasm" "$root/build/$name.wasm"
+    cp "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/armless_user.wasm" "$root/build/$name.wasm"
 else
     extra=""
     if [ "${BUILD_STD:-0}" = 1 ]; then

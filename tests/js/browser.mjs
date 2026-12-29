@@ -59,8 +59,13 @@ if (boot) {
   for (const jit_compact of [true, false]) for (const jit_link of [undefined, "loop"]) {
     add(`exclusives in user mode, jit_compact ${jit_compact}${jit_link ? ", linked by a loop" : ""}`,
       { memory_mb: 64, jit_threshold: 64, jit_compact, jit_link },
-      (r) => compiled(r) || (r.stop.code !== 3_000_000 && JSON.stringify(r.stop)), true);
+      (r) => compiled(r) || (r.stop.code !== 3_000_000 && JSON.stringify(r.stop)), "exclusives");
   }
+  add("exclusives in user mode, 2 CPUs", { memory_mb: 64, jit_threshold: 64, cpus: 2 },
+    (r) => r.stop.code !== 3_000_000 && JSON.stringify(r.stop), "exclusives");
+  // Four processes that count: both CPUs have their share
+  add("processes in user mode, 2 CPUs", { memory_mb: 64, cpus: 2 }, (r) => (r.stop.code !== 4 && JSON.stringify(r.stop)) ||
+    (Math.min(...r.run_ms) < Math.max(...r.run_ms) / 4 && `one CPU did it: ${r.run_ms} ms`), "forks");
   add("benchmark", { memory_mb: 512, boot: { raw: "/guest/bench.bin", addr: 0x200000 } },
     (r) => compiled(r) || (!r.out.includes("bench total") && "not finished"));
 }

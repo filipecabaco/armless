@@ -55,7 +55,7 @@ pub(crate) mod ser;
 pub(crate) mod simd;
 pub(crate) mod simd_ls;
 pub(crate) mod smp;
-pub use smp::Machine;
+pub use smp::{pause_thread, Machine, SpinLock};
 #[allow(unsafe_code)]
 pub(crate) mod spill;
 pub(crate) mod state;

@@ -10,7 +10,7 @@ An arm64 machine in Rust: compiled to WebAssembly it runs in a page through `js/
 | Mode | Runs | Start it with |
 |---|---|---|
 | Machine | a Linux kernel (or a bare-metal binary) and all above it | `boot`, or `initial_state` (a snapshot) |
-| User | one arm64 Linux program with no kernel: smaller and faster, one CPU in a page | `user`, or `initial_state` with `user_state` |
+| User | one arm64 Linux program with no kernel: smaller and faster | `user`, or `initial_state` with `user_state` |
 
 For a page that runs an app from a Docker image, use snowglobe: it makes the filesystem, the snapshot and the page. Use armless itself for anything else.
 
