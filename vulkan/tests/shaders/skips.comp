@@ -9,6 +9,8 @@ void main() {
   const uint at = gl_LocalInvocationID.x;
   uint sum = 0;
   for (uint r = 0; r < p.rounds; r++) {
+    // (All have read the last round's before any writes this one's)
+    barrier();
     if (at < a.rows) row[at] = r * 10 + at;
     barrier();
     if (at >= a.rows) {
