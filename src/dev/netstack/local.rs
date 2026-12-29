@@ -5,10 +5,13 @@
 //! The process's side is `local_*`; the host's side is the usual `accept`, `refuse`, `send`,
 //! `close`, `abort`, `buffered` and `connect`, which answer for these ids as well. A stream's
 //! bytes from the host wait here until the process reads them.
+//!
+//! Where the host is a page (`local_relay`), which can't open a stream to the outside, the web relay
+//! answers ports 80 and 443 and the proxy's, as it does a guest's.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use super::{Event, Outbox, Stack};
+use super::{Event, Outbox, Stack, Web};
 
 #[derive(Default)]
 struct Local {
@@ -26,6 +29,8 @@ struct Local {
     guest_fin: bool,
     /// `TcpClosed` is out already.
     closed_sent: bool,
+    /// Relayed as HTTP inside the machine
+    web: Option<Box<Web>>,
 }
 
 #[derive(Default)]
@@ -33,6 +38,8 @@ pub(super) struct Locals {
     /// A process with no kernel uses this network: a connection to a port nobody listens on is
     /// refused at once, and not sent to a guest that is not there.
     active: bool,
+    /// The web relay answers the process's connections to the web (see `Stack::local_relay`).
+    relay: bool,
     conns: BTreeMap<u32, Local>,
     /// TCP ports the process listens on.
     listening: BTreeSet<u16>,
@@ -61,27 +68,44 @@ impl Stack {
         self.locals.active = true;
     }
 
+    /// The process's HTTP and HTTPS go through the web relay (`HttpRequest`, `WsOpen`): for a host
+    /// that can make requests and no connections. Off, they are streams like any other.
+    pub fn local_relay(&mut self, on: bool) {
+        self.locals.relay = on;
+    }
+
+    pub(super) fn local_web(&mut self, id: u32) -> Option<&mut Option<Box<Web>>> {
+        self.locals.conns.get_mut(&id).map(|c| &mut c.web)
+    }
+
+    pub(super) fn local_webs(&self) -> impl Iterator<Item = &Box<Web>> {
+        self.locals.conns.values().filter_map(|c| c.web.as_ref())
+    }
+
     /// Anything the host did to a stream or a listener changes this.
     pub fn local_gen(&self) -> u64 {
         self.locals.gen
     }
 
     /// A connection to `ip`:`port` from the process: `TcpOpen` goes to the host, which answers
-    /// `tcp_accept` or `tcp_refuse`. The id is the connection's from now on.
+    /// `tcp_accept` or `tcp_refuse`. The id is the connection's from now on. One the web relay
+    /// answers is open at once.
     pub fn local_open(&mut self, ip: [u8; 4], port: u16, out: &Outbox) -> u32 {
-        let id = self.new_id();
-        self.locals.conns.insert(
-            id,
-            Local {
-                connecting: true,
-                ..Default::default()
-            },
-        );
-        out.push(Event::TcpOpen {
-            id,
-            host: self.host_of(ip),
-            port,
-        });
+        let (id, host) = (self.new_id(), self.host_of(ip));
+        let relay = self.locals.relay;
+        let web = relay.then(|| self.relay(id, &host, port)).flatten();
+        let connecting = web.is_none();
+        let c = Local {
+            connecting,
+            web,
+            ..Default::default()
+        };
+        self.locals.conns.insert(id, c);
+        if connecting {
+            out.push(Event::TcpOpen { id, host, port });
+        } else {
+            self.locals.gen += 1;
+        }
         id
     }
 
@@ -112,10 +136,14 @@ impl Stack {
     pub fn local_write(&mut self, id: u32, data: &[u8], out: &Outbox) -> bool {
         match self.locals.conns.get(&id) {
             Some(c) if !c.connecting && !c.refused && !c.reset && !c.guest_fin => {
-                out.push(Event::TcpData {
-                    id,
-                    data: data.to_vec(),
-                });
+                if c.web.is_some() {
+                    self.with_web(id, out, |w, tls, rng| w.from_guest(data, tls, rng));
+                } else {
+                    out.push(Event::TcpData {
+                        id,
+                        data: data.to_vec(),
+                    });
+                }
                 true
             },
             _ => false,
@@ -127,7 +155,11 @@ impl Stack {
         if let Some(c) = self.locals.conns.get_mut(&id) {
             if !c.guest_fin && !c.connecting && !c.refused && !c.reset {
                 c.guest_fin = true;
-                out.push(Event::TcpEof { id });
+                if c.web.is_some() {
+                    self.with_web(id, out, |w, _, _| w.guest_eof());
+                } else {
+                    out.push(Event::TcpEof { id });
+                }
             }
             self.finish_local(id, out);
         }

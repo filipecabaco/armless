@@ -494,6 +494,7 @@
       this.held = false;
       this.state = "open";
       this.vm._call("armless_tcp_accept", this.id);
+      this.vm._poke();
     }
     refuse() {
       if (this.state === "closed" || (this.decided && !this.held)) return;
@@ -502,6 +503,7 @@
       this.state = "closed";
       this.vm._call("armless_tcp_refuse", this.id);
       this.vm._conns.delete(this.id);
+      this.vm._poke();
     }
     write(data) {
       if (this.state === "closed") return;
@@ -1178,7 +1180,7 @@
           this._user_idle = true;
           this.emit("idle");
         }
-        return this._schedule(w < 0 ? USER_IDLE_MS : Math.min(USER_IDLE_MS, w - performance.now()));
+        return this._schedule(this._poked ? 0 : w < 0 ? USER_IDLE_MS : Math.min(USER_IDLE_MS, w - performance.now()));
       }
       if (result === 2) return this._stopped(2, { reason: "exit", code: e.armless_user_exit_code() });
       this._stopped(5, { reason: "fault", message: this._error() });
@@ -1463,17 +1465,24 @@
 
     /** Something happened that the idle guest should see now. */
     _poke() {
-      if (this.cpus === 1 && this.running && this._wake_at > performance.now() + 1) this._schedule(0);
+      // In a slice (the machine's events are handled at its end): it chose how long to sleep before
+      // this happened, so it doesn't
+      if (this._slicing) this._poked = true;
+      else if (this.cpus === 1 && this.running && this._wake_at > performance.now() + 1) this._schedule(0);
     }
 
     _slice() {
       this._timer = null;
       if (!this.running || this._held) return;
       this._jit_functions?.refresh();
+      this._slicing = true;
+      this._poked = false;
       try {
         this._run_slice();
       } catch (e) {
         this._fail(e);
+      } finally {
+        this._slicing = false;
       }
     }
 
@@ -1493,7 +1502,7 @@
       if (result === 0) return this._schedule(0);
       if (result === 1) {
         const w = e.armless_wake_ms();
-        return this._schedule(w < 0 ? 100 : Math.min(100, w - performance.now()));
+        return this._schedule(this._poked ? 0 : w < 0 ? 100 : Math.min(100, w - performance.now()));
       }
       this._stopped(result);
     }
@@ -1948,7 +1957,10 @@
           // sent it (`consume_later`); a connection no longer here drops it.
           const c = this._conns.get(id);
           if (c) c.emit("data", data);
-          if (!c?.consume_later) this._call("armless_tcp_consumed", id, data.length);
+          if (!c?.consume_later) {
+            this._call("armless_tcp_consumed", id, data.length);
+            this._poke();
+          }
           break;
         }
         case 7: this._conns.get(id)?.emit("end"); break;
@@ -2129,12 +2141,17 @@
       // unless the browser decoded the body (Content-Encoding): then it isn't the bytes that come
       let length = response.headers.get("content-length");
       if (response.headers.get("content-encoding")) length = null;
+      // Another site's response shows a page its length and hides its Content-Encoding: that length
+      // may be the compressed body's, and would cut the guest's short, so it isn't passed on. (Not
+      // for a range, which browsers ask for uncompressed)
+      const hidden = response.type === "cors" && !h.has("range") ? length : null;
+      if (hidden !== null) length = null;
       // A HEAD whose body the server would compress has no length the guest can use (the browser
       // asks for compression, and a page can't stop it), yet a HEAD is how clients size a download:
       // Ollama sizes each blob by it, and downloads nothing for a blob that says none. One byte of
       // the same URL is never compressed, and its Content-Range says the whole length
       if (length === null && /^HEAD$/i.test(method) && response.status === 200) {
-        length = await this._http_length(response.url || target, h, w);
+        length = await this._http_length(response.url || target, h, w) ?? hidden;
         if (this._web.get(id) !== w) return;
       }
       if (length !== null) pairs.push("content-length", length);

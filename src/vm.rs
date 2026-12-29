@@ -467,6 +467,11 @@ impl Board {
     pub fn local_enable(&self) -> bool {
         self.with_net(|s, _| s.local_enable()).is_some()
     }
+    /// The process's HTTP and HTTPS reach the host as `HttpRequest`/`WsOpen` events, as a guest's
+    /// do, and not as streams: for a host that can't open connections (a page).
+    pub fn set_local_relay(&self, on: bool) {
+        self.with_net(|s, _| s.local_relay(on));
+    }
     /// Changes whenever the host does something to a stream or a listener of the process.
     pub fn local_gen(&self) -> u64 {
         self.with_net(|s, _| s.local_gen()).unwrap_or(0)

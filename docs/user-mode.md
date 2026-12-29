@@ -72,6 +72,7 @@ On four CPUs, four Python processes ran 3.6 times as fast as on one, and a DuckD
 ### Sockets and the host
 
 A connection to an address outside the guest is given to the host, as from a guest with a kernel. The host reaches a server in the guest with `Board::tcp_connect`, `--publish` or `vm.connect(port)`.
+In a page, which can't open connections of its own, HTTP, HTTPS and WebSockets go through the web relay as they do for a guest with a kernel: the page makes each request with `fetch()`. HTTPS needs the relay's certificate among those the program trusts.
 Connections to the host don't survive a snapshot: after a restore they read as closed.
 
 ### Orphans

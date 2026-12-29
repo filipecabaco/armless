@@ -257,6 +257,7 @@ pub unsafe extern "C" fn armless_create(
             v.board.set_notify(Box::new(|| host_notify()));
             // armless.js says what it did with each connection's data (armless_tcp_consumed)
             v.board.set_tcp_flow_control(true);
+            v.board.set_local_relay(true);
             VM.store(Box::into_raw(Box::new(v)), Ordering::Release);
             0
         },

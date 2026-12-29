@@ -358,6 +358,20 @@ impl Stack {
 
     // ------------------------------------------------------------ web relay
 
+    /// The web relay for a connection to `host`:`port`, if it answers that one itself (the
+    /// proxy's CONNECT first, for it).
+    fn relay(&self, id: u32, host: &str, port: u16) -> Option<Box<Web>> {
+        let tls = self.tls.is_some();
+        let web = if port == PROXY_PORT && host == PROXY_HOST {
+            Web::proxy(id, tls)
+        } else if port == 80 || (port == 443 && tls) {
+            Web::new(id, port == 443, host.into())
+        } else {
+            return None;
+        };
+        Some(Box::new(web))
+    }
+
     /// Run `f` on a relayed connection and carry out what it asks.
     pub fn with_web(
         &mut self,
@@ -365,16 +379,19 @@ impl Stack {
         out: &Outbox,
         f: impl FnOnce(&mut Web, Option<&mut TlsKeys>, &mut Rng) -> web::Out,
     ) {
-        let Some(mut w) = self.conns.get_mut(&id).and_then(|c| c.web.take()) else {
+        let local = self.local_web(id).and_then(|w| w.take());
+        let Some(mut w) = local.or_else(|| self.conns.get_mut(&id)?.web.take()) else {
             return;
         };
         if let Some(t) = self.tls.as_mut() {
             t.now_ms = self.now;
         }
-        w.backlog = self.conns.get(&id).map_or(0, |c| c.buf.len());
+        w.backlog = self.buffered(id);
         let o = f(&mut w, self.tls.as_mut(), &mut self.rng);
         let buffered = w.buffered();
-        if let Some(c) = self.conns.get_mut(&id) {
+        if let Some(web) = self.local_web(id) {
+            *web = Some(w);
+        } else if let Some(c) = self.conns.get_mut(&id) {
             c.web = Some(w);
             if self.flow_control {
                 for e in &o.events {
@@ -395,9 +412,10 @@ impl Stack {
             self.close(id, out);
         }
         // Each connection's buffers are bounded, but there are MAX_CONNS of them
-        if buffered > WEB_BUFFER_CHECK && self.conns.contains_key(&id) {
+        if buffered > WEB_BUFFER_CHECK && (self.conns.contains_key(&id) || self.is_local(id)) {
             let webs = self.conns.values().filter_map(|c| c.web.as_ref());
-            if webs.map(|w| w.buffered()).sum::<usize>() > self.web_budget {
+            let all = webs.chain(self.local_webs()).map(|w| w.buffered());
+            if all.sum::<usize>() > self.web_budget {
                 self.abort(id);
                 out.push(Event::TcpClosed { id });
             }
@@ -853,14 +871,8 @@ impl Stack {
         c.guest_window = be16(t, 14) as u32;
         c.mss = segment_size(&t[20..off]);
         let host = self.host_of(dst);
-        let proxy = dport == PROXY_PORT && host == PROXY_HOST;
-        if proxy || dport == 80 || (dport == 443 && self.tls.is_some()) {
-            // The web relay answers this one itself (the proxy's CONNECT first, for it)
-            c.web = Some(Box::new(if proxy {
-                Web::proxy(id, self.tls.is_some())
-            } else {
-                Web::new(id, dport == 443, host)
-            }));
+        if let Some(web) = self.relay(id, &host, dport) {
+            c.web = Some(web);
             self.conns.insert(id, c);
             self.accept(id);
             return;
