@@ -76,6 +76,10 @@ pub enum Exit {
     Stop(StopReason),
 }
 
+/// The YIELDs of a spin loop (`Cpu::yield_idles`): more than the locks make that spin a little before
+/// they block (glibc's 100, Go's 120).
+pub(crate) const SPIN_YIELDS: u32 = 256;
+
 /// Control-flow outcomes of executing one instruction other than "fall through".
 #[derive(Debug)]
 pub enum Event {
@@ -239,6 +243,12 @@ pub struct Cpu<H: Host> {
     /// register (set by SEVL/SEV).
     pub(crate) excl_size: u32,
     pub(crate) event_register: bool,
+    /// With one CPU, a loop of YIELDs waits for something only another thread, or the host, can do:
+    /// after SPIN_YIELDS of them `run` leaves with `Exit::Idle`, for the host to run what is waited
+    /// for. Off for a guest with a kernel, which knows it has one CPU. Set before anything runs.
+    pub yield_idles: bool,
+    /// YIELDs since `run` was called (`yield_idles`)
+    pub(crate) spin_yields: u32,
     /// The PC is a block entry (target of a taken branch, exception or
     /// return, or the instruction after a JIT block): only there does the
     /// JIT look for or count blocks.
@@ -654,6 +664,8 @@ impl<H: Host> Cpu<H> {
             code_seen: 0,
             excl_size: 8,
             event_register: false,
+            yield_idles: false,
+            spin_yields: 0,
             jit_entry: true,
             jit_limit: 0,
             next_pc: 0,
@@ -1045,6 +1057,7 @@ impl<H: Host> Cpu<H> {
             return self.leave(exit);
         }
         self.update_timers();
+        self.spin_yields = 0;
         let mut executed = 0;
         let mut last_poll = 0;
         // The guest pc lives here between instructions rather than being read back from `self.pc`

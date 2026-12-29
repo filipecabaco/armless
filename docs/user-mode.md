@@ -67,6 +67,8 @@ touched.
 Natively a program can use up to 8 CPUs (`--cpus`, or `Process::run_on`). Each runs guest code on a thread of its own with no lock held, and takes the process's lock only to answer a system call or a page
 fault. A CPU makes the others stop first when it changes memory they share, ends their process or signals their thread. In a page there is one CPU.
 
+With one CPU a program is still told of 4, so that Go or Java starts several threads. They take turns, and one that waits in a loop of `YIELD` instructions gives way to the next.
+
 On four CPUs, four Python processes ran 3.6 times as fast as on one, and a DuckDB table scan 3.7 times. A start that waits on itself gains little: Supabase's stack was ready in 23 s, not 25 s.
 
 ### Sockets and the host
