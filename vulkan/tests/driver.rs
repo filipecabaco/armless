@@ -14,6 +14,7 @@ use ash::vk;
 const SQUARE: &[u8] = include_bytes!("shaders/square.spv");
 const SMALL: &[u8] = include_bytes!("shaders/small.spv");
 const SHARED: &[u8] = include_bytes!("shaders/shared.spv");
+const SKIPS: &[u8] = include_bytes!("shaders/skips.spv");
 const SHIFT: &[u8] = include_bytes!("shaders/shift.spv");
 
 const LAYOUT: &[u8] = include_bytes!("shaders/layout.spv");
@@ -410,6 +411,27 @@ fn a_group_shares_memory_and_waits_at_a_barrier() {
     let got = b.words();
     assert_eq!(got[0], sums.iter().sum::<u32>());
     assert_eq!(got[1..], sums);
+}
+
+/// Some of a group skip the rest of a loop's round and are back for the next one's barrier.
+#[test]
+fn a_barrier_in_a_loop_whose_rounds_end_early_for_some() {
+    let Some(v) = Vulkan::open() else { return };
+    let (a, b) = (v.buffer(4, HOST), v.buffer(8 * 4, HOST));
+    let (rows, rounds) = (6, 4);
+    a.put(&bytes(&[rows]));
+    let p = v.pipeline(&Shader::new(SKIPS, 2));
+    let set = v.set(&p, &[whole(a), whole(b)]);
+    v.run(|c| v.dispatch(c, &p, set, &[], &[rounds], 1));
+    let sum = |at: u32| -> u32 {
+        let round = |r: u32| match at {
+            _ if at >= rows => 1000,
+            0 if r == 1 => 0,
+            _ => r * 10 + (at + 1) % rows + (0..at).filter(|k| *k != 1).count() as u32 * 100_000,
+        };
+        (0..rounds).map(round).sum()
+    };
+    assert_eq!(b.words(), (0..8).map(sum).collect::<Vec<_>>());
 }
 
 /// WebGPU refuses memory bound twice where one side may write: the driver gives the shader a copy.

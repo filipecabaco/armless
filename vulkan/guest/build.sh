@@ -22,6 +22,8 @@ cat > "$linker" <<EOF
 args=(-dynamic)
 for a in "\$@"; do
   case "\$a" in
+    # A build script, on a computer that is itself an arm64 musl Linux: not for the guest
+    -static|-static-pie) exec cc "\$@" ;;
     *fix-cortex-a53*) ;;
     -lgcc_s) args+=(-lunwind) ;;
     *) args+=("\$a") ;;

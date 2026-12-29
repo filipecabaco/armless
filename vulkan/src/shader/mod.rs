@@ -2,11 +2,13 @@
 //!
 //! A module is tidied (`tidy`) and a pipeline's constants are put in (`spec`), then what WGSL cannot say is said otherwise
 //! (`words`, `infinite`), naga reads the result, and branches the constants rule out are dropped
-//! (`fold`) and built-in values given as arguments (`inputs`).
+//! (`fold`), rounds of a loop that end early said as branches (`skips`) and built-in values given as
+//! arguments (`inputs`).
 
 mod fold;
 mod infinite;
 mod inputs;
+mod skips;
 mod spec;
 mod tidy;
 mod words;
@@ -84,6 +86,7 @@ fn write(code: &[u32], entry: &str) -> Result<Shader, String> {
         return Err("no such entry point".into());
     }
     fold::dead_branches(&mut m);
+    skips::into_branches(&mut m);
     naga::compact::compact(&mut m, naga::compact::KeepUnused::No);
     inputs::as_arguments(&mut m);
     name_parts(&mut m);
