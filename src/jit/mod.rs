@@ -42,11 +42,11 @@ const KNOWN_ENTRIES: usize = if cfg!(target_arch = "wasm32") { 160 } else { 8 };
 /// Extra modules a page gets (see `PageInfo::extra`) before its own module is compiled again with
 /// all their entries, so that they chain to one another again. None with `Jit::merge`.
 const CONSOLIDATE: usize = 3;
-/// Entries of the lookup table and of a jump cache (powers of two), and with `Jit::large_tables`. Two
-/// entries of the code that share one take it from each other. A Supabase stack has more hot ones than the
-/// small tables: its md5 query went to the interpreter 760,000 times for code that was compiled.
-const LOOKUP: [usize; 2] = [1 << 14, 1 << 17];
-const JC_ENTRIES: [usize; 2] = [1 << 12, 1 << 15];
+/// Entries of the lookup table and of a jump cache (powers of two). Two entries of the code that share one
+/// take it from each other. A Supabase stack has more hot ones than tables an eighth as large: its md5 query went to
+/// the interpreter 760,000 times for code that was compiled.
+const LOOKUP: usize = 1 << 17;
+pub(crate) const JC_ENTRIES: usize = 1 << 15;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SlotState {
@@ -225,14 +225,8 @@ pub struct Jit {
     /// Compile a page again with every entry it has as soon as one gets hot, rather than let it be in
     /// several modules (`PageInfo::extra`) for a while. Going from one module to another looks the target up
     /// and forgets the registers in locals: in Postgres, half of all such jumps stayed on their page. The page
-    /// compiles more often, which costs Cranelift more than it does a browser: natively only if asked for,
-    /// ARMLESS_JIT_MERGE=1.
+    /// compiles more often, which costs Cranelift more than it does a browser: not natively.
     pub merge: bool,
-    /// Whether modules say which branches are rare (WebAssembly's branch hints), so that the browser keeps
-    /// the slow paths out of the way of the others.
-    pub hints: bool,
-    /// Whether the lookup table and the jump caches have their larger sizes (`set_large_tables`).
-    large_tables: bool,
     /// Compiles are a profile's (`jit_prewarm`), so they wait for the ones code needs now.
     prewarming: bool,
     /// Whether each slot's module has run since it was compiled: a profile keeps only the pages
@@ -274,10 +268,6 @@ pub struct Jit {
     /// Physical page -> the instruction words its compiled blocks cover (1024 bits). A write to
     /// the page drops its compiled code only if it touches one of them.
     covered: HashMap<u32, Box<[u64; 16]>>,
-    /// ARMLESS_JIT_DECODED_WRITES (experiment, 0: off): writes a page with decoded instructions
-    /// only takes before it is dropped (each forgets the words written), and the count per page.
-    decoded_writes_limit: u32,
-    decoded_writes: HashMap<u32, u32>,
     /// Statistics
     pub compiled: u64,
     pub invalidated: u64,
@@ -348,25 +338,18 @@ impl Jit {
             + self.jc_filled.capacity() * 4;
         let maps = (self.pages.capacity() * std::mem::size_of::<(u64, PageInfo)>())
             + self.page_keys.capacity() * 32
-            + self.covered.capacity() * (4 + 8 + 128)
-            + self.decoded_writes.capacity() * 8;
+            + self.covered.capacity() * (4 + 8 + 128);
         (tables + maps, self.pages.len())
     }
 
     pub fn new(memory_size: u64) -> Jit {
-        // ARMLESS_JIT_LARGE_TABLES=0: the smaller ones
-        let large_tables = !std::env::var("ARMLESS_JIT_LARGE_TABLES").is_ok_and(|v| v == "0");
         Jit {
-            large_tables,
-            hints: true,
             options: gen::Options {
                 max_block: MAX_BLOCK,
                 native: !cfg!(target_arch = "wasm32"),
                 regs: cfg!(target_arch = "wasm32"),
                 compact: cfg!(target_arch = "wasm32"),
                 simd: cfg!(target_arch = "wasm32"),
-                sqrt: cfg!(target_arch = "wasm32"),
-                smp_stores: cfg!(target_arch = "wasm32"),
                 no_tail_calls: false,
             },
             enabled: false,
@@ -379,15 +362,15 @@ impl Jit {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(if cfg!(target_arch = "wasm32") { 2048 } else { 1024 })
                 .max(1),
-            merge: cfg!(target_arch = "wasm32") || std::env::var("ARMLESS_JIT_MERGE").is_ok_and(|v| v == "1"),
+            merge: cfg!(target_arch = "wasm32"),
             prewarming: false,
             slot_used: vec![false; SLOTS as usize],
             slot_later: vec![false; SLOTS as usize],
             flushed: HashMap::new(),
             known: Arc::default(),
             known_compiled: 0,
-            lookup_key: vec![u64::MAX; LOOKUP[large_tables as usize]],
-            lookup_slot: vec![0; LOOKUP[large_tables as usize]],
+            lookup_key: vec![u64::MAX; LOOKUP],
+            lookup_slot: vec![0; LOOKUP],
             jc: Vec::new(),
             jc_filled: Vec::new(),
             pages: HashMap::new(),
@@ -398,11 +381,6 @@ impl Jit {
             code_page: vec![0; memory_size.div_ceil(4096) as usize],
             pre: crate::predecode::Cache::new(memory_size),
             covered: HashMap::new(),
-            decoded_writes_limit: std::env::var("ARMLESS_JIT_DECODED_WRITES")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0),
-            decoded_writes: HashMap::new(),
             compiled: 0,
             invalidated: 0,
             block_runs: 0,
@@ -454,29 +432,7 @@ impl Jit {
         self.flush_all();
         self.jc_clear();
         self.options.no_tail_calls = link == Link::Loop;
-        self.jc = if link == Link::Off { Vec::new() } else { vec![[u64::MAX, 0]; 4 * self.jc_entries()] };
-    }
-
-    fn link(&self) -> Link {
-        match (self.jc.is_empty(), self.options.no_tail_calls) {
-            (true, _) => Link::Off,
-            (false, false) => Link::TailCalls,
-            (false, true) => Link::Loop,
-        }
-    }
-
-    /// Have the larger tables (3.5 MB) or the smaller ones (0.5 MB). Drops what is compiled.
-    pub fn set_large_tables(&mut self, on: bool) {
-        self.large_tables = on;
-        self.lookup_key = vec![u64::MAX; LOOKUP[on as usize]];
-        self.lookup_slot = vec![0; LOOKUP[on as usize]];
-        self.set_link(self.link());
-    }
-
-    /// Entries of each jump cache.
-    #[inline(always)]
-    pub(crate) fn jc_entries(&self) -> usize {
-        JC_ENTRIES[self.large_tables as usize]
+        self.jc = if link == Link::Off { Vec::new() } else { vec![[u64::MAX, 0]; 4 * JC_ENTRIES] };
     }
 
     /// Note that the page `page` has code of `page_key`, translated from the blocks of `words` at `entries`: a
@@ -513,7 +469,7 @@ impl Jit {
     #[cfg_attr(not(any(target_arch = "wasm32", feature = "native-jit")), allow(dead_code))]
     #[inline(always)]
     fn jc_fill(&mut self, pc: u64, el: u8, spsel: bool, function: u64) {
-        let entries = self.jc_entries();
+        let entries = JC_ENTRIES;
         let i = Self::jc_context(el, spsel) * entries + gen::jc_index(pc, entries);
         if let Some(e) = self.jc.get_mut(i) {
             if e[0] == u64::MAX {
@@ -591,7 +547,6 @@ impl Jit {
         self.page_invalidations += 1;
         self.pre.drop_page(page);
         self.covered.remove(&(page as u32));
-        self.decoded_writes.remove(&(page as u32));
         if let Some(keys) = self.page_keys.remove(&(page as u32)) {
             for k in keys {
                 self.remove_page(k);
@@ -617,17 +572,6 @@ impl Jit {
         let first = ((pa & 0xfff) >> 2) as usize;
         let last = (((pa & 0xfff) + size as u64 - 1).min(0xfff) >> 2) as usize;
         if flags & 1 == 0 {
-            // ARMLESS_JIT_DECODED_WRITES (experiment): the first N writes to such a page forget
-            // only the words written, keeping the rest decoded and their counts towards compiling
-            if self.decoded_writes_limit > 0 {
-                let n = self.decoded_writes.entry(page as u32).or_default();
-                if *n < self.decoded_writes_limit {
-                    *n += 1;
-                    self.pre.forget_words(page, first, last);
-                    self.code_writes_kept += 1;
-                    return false;
-                }
-            }
             self.invalidate_page_by(page, Inval::Store);
             return false;
         }
@@ -651,7 +595,6 @@ impl Jit {
         }
         self.page_keys.clear();
         self.covered.clear();
-        self.decoded_writes.clear();
         self.flushed.clear();
         self.code_page.fill(0);
         self.pre.clear();
@@ -1015,7 +958,7 @@ impl<H: Host> Cpu<H> {
                 n.submit(slot, code.b.clone(), cached, bases)
             };
         }
-        let wasm = wasm::module(&gen::imports(), gen::LOCALS_REGS, code, layout.smp != 0, layout.jc != 0, self.jit.hints);
+        let wasm = wasm::module(&gen::imports(), gen::LOCALS_REGS, code, layout.smp != 0, layout.jc != 0);
         self.host.jit_compile(SLOT_BASE + slot, &wasm)
     }
 
@@ -1282,7 +1225,7 @@ impl<H: Host> Cpu<H> {
         let fast = &self.fast[el as usize];
         let [read, write] = fast.tables();
         // This context's jump cache, if there are any
-        let entries = self.jit.jc_entries();
+        let entries = JC_ENTRIES;
         let jc = self.jit.jc.get(Jit::jc_context(el, spsel) * entries..).filter(|j| !j.is_empty());
         gen::Layout {
             x: a(&raw const self.x),
@@ -1321,7 +1264,7 @@ impl<H: Host> Cpu<H> {
             mem: a(self.mem.as_ptr()),
             read,
             write,
-            fast_mask: fast.mask(),
+            fast_mask: crate::cpu::FAST_ENTRIES - 1,
             jc: jc.map_or(0, |j| a(j.as_ptr())),
             jc_entries: entries,
             banks: (self.mem.end() > crate::board::HIGH_RAM_BASE) as u64,
@@ -1337,7 +1280,7 @@ impl<H: Host> Cpu<H> {
     #[allow(unsafe_code)]
     fn jit_run(&mut self, slot: u32, budget: u64) -> JitStep {
         let before = self.insn_count;
-        self.jit_limit = before.wrapping_add(budget.clamp(1, self.run_length()));
+        self.jit_limit = before.wrapping_add(budget.clamp(1, crate::cpu::RUN));
         let pc = self.pc;
         #[cfg(target_arch = "wasm32")]
         {

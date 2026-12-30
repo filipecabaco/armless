@@ -133,6 +133,6 @@ armless-exec --fs site --learn python.ext python3 train.py
 armless-exec --fs site --extender python.ext python3 app.py
 ```
 
-None of this changes what the guest computes, and all of it can be [turned off](browser-api.md#speed-options).
+None of this changes what the guest computes. The options are in the [browser API](browser-api.md#speed-options).
 
 [Measuring](profiling.md) says how to time your own guest, and what was tried that did not pay.

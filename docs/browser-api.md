@@ -85,25 +85,13 @@ a browser. [Speed](speed.md) says what to try first.
 | `jit` | on | the JIT |
 | `jit_threshold` | 2048 | how often code runs before it is compiled |
 | `predecode_mb` | 64 | decoded instructions kept for each CPU, 64 at most. 24 by default with several CPUs. Less makes programs with much code slower: Supabase took about a quarter longer with 24 |
-| `smp_policy` | `"adaptive"` | how a CPU waits for another: spin briefly, then give up the thread. `"spin-count"` always spins a fixed count |
 
-These are on by default. Each can be set to `false` to find out whether it causes a problem:
+These two are on by default. Set one to `false` to find out whether it causes a problem:
 
 | option | what it does | off, it costs |
 |---|---|---|
 | `jit_link` | compiled pages call each other directly. `true` forces tail calls and `"loop"` avoids them. The default knows which browsers crash on them | Postgres queries take twice as long |
 | `jit_simd` | uses WebAssembly's vector instructions, and Rust for AES and SHA | `tsc` 1.2 to 1.3×, gzip 2.4×, AES-GCM 3×, SHA-256 10× |
-| `jit_merge` | keeps a page's compiled code in one module | Postgres queries take about a fifth longer |
-| `jit_compact` | finds a memory page in the fewest instructions. Not used above 4 GiB of RAM | Postgres queries take about a tenth longer |
-| `jit_sqrt` | compiles square roots | a loop of them takes about twice as long |
-| `jit_smp_stores` | with several CPUs, keeps stores fast after a lock | regular expressions in Java take about a tenth longer |
-| `long_runs` | runs 4096 instructions between looks at the clock, not 1024 | Postgres and Python take 4 to 12% longer |
-| `large_tlb` | 8192 entries in the table of memory pages, not 4096 | the first run of a PL/pgSQL loop takes 1.3 to 2× as long |
-| `write_filter` | skips table lookups that can't matter when new code is found | Supabase's commands take up to a tenth longer |
-| `jit_large_tables` | larger tables for finding compiled code: 3.5 MB, not 0.5 | large programs lose compiled code more often |
-| `jit_hints` | tells the browser which branches are rare | |
-| `low_memory` | keeps the CPU's registers where a browser reaches them with fewer instructions | |
-| `jit_refresh` | on in Firefox only, which otherwise keeps calling its slower first version of each function | in Firefox, Postgres queries take 1.2 to 1.4× as long |
 
 ## Network options
 
@@ -200,7 +188,6 @@ Always listen to `error` and `stop`. They are the only place a machine says why 
 | `extender(name)` | the same as an extender, for `extenders`. A promise with several CPUs |
 | `memory_report({ scan })` | what the page's memory holds: the guest's RAM, armless's own data, the files and the JIT. `scan` (on by default) counts the RAM in use |
 | `smp_report()` | what each CPU did and what waiting for the others cost, or null with one CPU |
-| `set_smp_policy(name)` | change `smp_policy` while it runs |
 
 ## Connections
 

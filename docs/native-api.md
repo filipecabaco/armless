@@ -65,7 +65,6 @@ Without `--fs` the program is a static arm64 Linux binary on your disk. It share
 | `ARMLESS_JIT_THRESHOLD` | how often code runs before it is compiled (1024) |
 | `ARMLESS_JIT_CODE_MB` | compiled code each CPU keeps (16) |
 | `ARMLESS_JIT_LINK=0` | compiled pages don't go straight on in one another |
-| `ARMLESS_JIT_MERGE=1` | one module for each page of code: long runs get faster and short ones slower |
 | `ARMLESS_GPU_MEMORY_MB` | GPU memory a guest may use (4096) |
 | `ARMLESS_VULKAN` | the folder with the [Vulkan drivers](gpu.md#natively) `--gpu` gives to guests, in place of those the build has |
 | `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | the proxy the guest's traffic goes through |

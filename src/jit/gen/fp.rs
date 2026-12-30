@@ -360,7 +360,7 @@ impl Gen<'_> {
             if insn & 0xffe0_ec00 == 0x1e60_2800 {
                 return self.fp_add_double(insn, rd, rn, rm);
             }
-            if insn & 0xffff_fc00 == 0x1e61_c000 && self.options.sqrt {
+            if insn & 0xffff_fc00 == 0x1e61_c000 && !self.options.native {
                 return self.fp_sqrt_double(insn, rd, rn);
             }
             return self.fp_double_sticky(insn, rd, rn, rm);

@@ -155,7 +155,7 @@ impl Default for WaitStats {
 /// Waits for a `SpinLock` that another thread held. (Process-wide: a lock knows no machine.)
 pub static LOCK_WAITS: WaitStats = WaitStats::new();
 
-/// How long a CPU spins on a wait before it gives up its host thread now and then (`POLICY_ADAPTIVE`).
+/// How long a CPU spins on a wait before it gives up its host thread now and then.
 pub const SPIN_NS: u64 = 50_000;
 /// A TLB wait this long means the CPU waited for had no host core for a while… (Only a TLB wait
 /// says so: a CPU waits there for others to run, while a guest may wait in WFE for seconds on
@@ -163,13 +163,6 @@ pub const SPIN_NS: u64 = 50_000;
 pub const SLOW_WAIT_NS: u64 = 2_000_000;
 /// …and after this many such waits the machine counts as oversubscribed, whatever the host says.
 pub const SLOW_WAITS_TO_YIELD: u32 = 3;
-
-/// How waiting CPUs behave (`Machine::policy`): spin for SPIN_NS, then give up the host thread
-/// now and then; learn from slow waits that the host has fewer cores free than it says.
-pub const POLICY_ADAPTIVE: u32 = 0;
-/// Spin a set number of times, more when the host reports more cores than vCPUs (armless 0.12).
-#[cfg_attr(not(any(feature = "wasm-api", test)), allow(dead_code))]
-pub const POLICY_SPIN_COUNT: u32 = 1;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 std::thread_local! {
@@ -354,8 +347,6 @@ pub struct Machine {
     pub stats: [AtomicU64; 4],
     /// What the CPUs' waits for one another cost (WAIT_TLB, WAIT_WFE).
     pub waits: [WaitStats; WAIT_KINDS],
-    /// How waiting CPUs behave: POLICY_ADAPTIVE or POLICY_SPIN_COUNT.
-    pub policy: AtomicU32,
     /// Waits of SLOW_WAIT_NS or more: a CPU that should have been running wasn't, so the host
     /// has fewer cores free than it says (a phone's browser, say).
     pub slow_waits: AtomicU32,
@@ -418,7 +409,6 @@ impl Machine {
             code_inval: SpinLock::new(CodeInval::default()),
             stats: Default::default(),
             waits: Default::default(),
-            policy: AtomicU32::new(POLICY_ADAPTIVE),
             slow_waits: AtomicU32::new(0),
             dma_code_invals: AtomicU64::new(0),
             sev: AtomicU32::new(0),
@@ -527,18 +517,14 @@ impl Machine {
     }
 
     /// Not more host cores than vCPUs (one is needed for the devices / main
-    /// thread): waiting CPUs should yield the host thread, not spin. With the
-    /// adaptive policy, also once waits have shown the CPUs don't all run at
-    /// once, whatever the host reported (SLOW_WAITS_TO_YIELD).
+    /// thread): waiting CPUs should yield the host thread, not spin. Also once
+    /// waits have shown the CPUs don't all run at once, whatever the host
+    /// reported (SLOW_WAITS_TO_YIELD).
     pub fn oversubscribed(&self) -> bool {
         let cores = self.host_cores.load(Ordering::Relaxed);
         cores == 0
             || self.ncpus as u32 >= cores
-            || self.adaptive() && self.slow_waits.load(Ordering::Relaxed) >= SLOW_WAITS_TO_YIELD
-    }
-
-    pub fn adaptive(&self) -> bool {
-        self.policy.load(Ordering::Relaxed) == POLICY_ADAPTIVE
+            || self.slow_waits.load(Ordering::Relaxed) >= SLOW_WAITS_TO_YIELD
     }
 
     /// A wait of `kind` ended: count it, and note a TLB wait that shows a CPU went without a host core.
@@ -554,13 +540,12 @@ impl Machine {
         let s = |i: usize| self.stats[i].load(Ordering::Relaxed);
         format!(
             concat!(
-                "{{\"cpus\":{},\"host_cores\":{},\"policy\":\"{}\",\"oversubscribed\":{},\"slow_waits\":{},",
+                "{{\"cpus\":{},\"host_cores\":{},\"oversubscribed\":{},\"slow_waits\":{},",
                 "\"tlbi\":{},\"ic_invals\":{},\"kicks\":{},\"insns\":{:?},",
                 "\"waits\":{{\"tlb\":{},\"wfe\":{},\"lock\":{}}}}}"
             ),
             self.ncpus,
             self.host_cores.load(Ordering::Relaxed),
-            if self.adaptive() { "adaptive" } else { "spin-count" },
             self.oversubscribed(),
             self.slow_waits.load(Ordering::Relaxed),
             s(0),
@@ -589,10 +574,9 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    /// Slow waits teach an adaptive machine that its CPUs don't all run at once, whatever the
-    /// host reported; the spin-count policy goes by the host's word alone.
+    /// Slow waits teach a machine that its CPUs don't all run at once, whatever the host reported.
     #[test]
-    fn slow_waits_make_an_adaptive_machine_oversubscribed() {
+    fn slow_waits_make_a_machine_oversubscribed() {
         let m = Machine::new(1 << 20, 2);
         m.host_cores.store(8, Ordering::Relaxed);
         assert!(!m.oversubscribed());
@@ -608,8 +592,7 @@ mod tests {
             m.waited(WAIT_TLB, 10, 1, SLOW_WAIT_NS);
         }
         assert!(m.oversubscribed());
-        m.policy.store(POLICY_SPIN_COUNT, Ordering::Relaxed);
-        assert!(!m.oversubscribed());
+        let m = Machine::new(1 << 20, 2);
         m.host_cores.store(2, Ordering::Relaxed);
         assert!(m.oversubscribed(), "two vCPUs on two cores");
     }
@@ -622,13 +605,11 @@ mod tests {
         m.waited(WAIT_TLB, 100, 2, 1_500_000);
         m.waited(WAIT_TLB, 50, 0, 500_000);
         let r = m.report_json(&[7, 9]);
-        assert!(r.starts_with("{\"cpus\":2,\"host_cores\":4,\"policy\":\"adaptive\",\"oversubscribed\":false,\"slow_waits\":0,"), "{r}");
+        assert!(r.starts_with("{\"cpus\":2,\"host_cores\":4,\"oversubscribed\":false,\"slow_waits\":0,"), "{r}");
         assert!(r.contains("\"insns\":[7, 9]"), "{r}");
         assert!(r.contains("\"tlb\":{\"waits\":2,\"spins\":150,\"yields\":2,\"ms\":2.000,\"max_ms\":1.500}"), "{r}");
         assert!(r.contains("\"wfe\":{\"waits\":0,"), "{r}");
         assert!(r.contains("\"lock\":{\"waits\":"), "{r}");
-        m.policy.store(POLICY_SPIN_COUNT, Ordering::Relaxed);
-        assert!(m.report_json(&[0, 0]).contains("\"policy\":\"spin-count\""));
     }
 
     /// A lock another thread holds is waited for, and the wait counted.

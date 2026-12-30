@@ -81,7 +81,9 @@ The report has each phase's median and spread. With `--compare`, a change within
 | `ARMLESS_JIT_PERF_MAP=1` | writes `/tmp/perf-<pid>.map`, so that samply can name compiled guest code |
 | `ARMLESS_JIT_INVAL_STATS=1` | says at the end why compiled code was dropped |
 | `ARMLESS_JIT_HELPER_STATS=1` | counts what is handed to the interpreter |
-| `ARMLESS_JIT_OPT`, `ARMLESS_JIT_REGALLOC` | how Cranelift compiles |
+| `ARMLESS_JIT_CODE_DUMP=DIR` | writes the compiled code to `DIR`, to disassemble |
+| `ARMLESS_EXEC_TRACE=1` | `armless-exec` prints every system call. `ARMLESS_EXEC_TRACE_NR=131,133` prints only those |
+| `ARMLESS_EXEC_WAITS=1` | `armless-exec` says what each thread waits for when it stops |
 
 ## Real programs
 

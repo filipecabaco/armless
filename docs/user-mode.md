@@ -93,7 +93,6 @@ The wall clock is always the host's. `armless-exec --restore` uses the age of th
 
 A program started beside the first one (`spawn`) must be released before a save, since a snapshot can't keep the host's end of its pipes.
 
-States saved by armless 0.14 and later still load.
 
 ## What it saves
 

@@ -106,8 +106,8 @@ const LOCKS = new Uint32Array([
   0x17ffffff, // b 0xc8 <sleep>
 ]);
 
-test("a lock keeps two CPUs apart, and stores between exclusives count, with jit_smp_stores and without", { skip: !fs.existsSync(wasm_smp) && "no build/armless-smp.wasm" }, async () => {
-  for (const o of [{}, { jit_smp_stores: false }, { long_runs: false }, { jit_compact: false }, { jit: false }]) {
+test("a lock keeps two CPUs apart, and stores between exclusives count, compiled in each form and interpreted", { skip: !fs.existsSync(wasm_smp) && "no build/armless-smp.wasm" }, async () => {
+  for (const o of [{}, { jit_compact: false }, { jit: false }]) {
     const vm = new Armless({
       wasm_smp, memory_mb: 64, cpus: 2, console: false, jit_threshold: 16, boot: { raw: new Uint8Array(LOCKS.buffer), addr: BASE }, ...o,
     });

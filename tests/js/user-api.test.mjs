@@ -741,7 +741,7 @@ test("compiled pages go on in one another, unless jit_link is off", async () => 
   assert.ok(entries.loop * 20 < entries.false, `entries into compiled code: ${JSON.stringify(entries)}`);
 });
 
-test("a page's compiled code is kept in one module, unless jit_merge is off", async () => {
+test("a page's compiled code is kept in one module", async () => {
   const p = new Prog();
   // add x0, x0, #1; ret
   for (const at of [0x100, 0x200, 0x300]) p.put(at, new Uint8Array(new Uint32Array([0x91000400, 0xd65f03c0]).buffer));
@@ -751,18 +751,13 @@ test("a page's compiled code is kept in one module, unless jit_merge is off", as
     p.li(11, 3_000_000);
     p.code.push(0xd63f0020, 0xf100056b, 0x54ffffc1); // blr x1; subs x11, x11, #1; b.ne back 2
   }
-  const files = filesystem({ calls: p.exit_x0().elf() }), modules = {};
-  for (const jit_merge of [undefined, true, false]) {
-    const vm = await run_calls({ jit_merge, jit_threshold: 64, filesystem: files }, 9_000_000);
-    modules[jit_merge] = vm.exports.armless_jit_stat(8);
-    vm.destroy();
-  }
-  assert.equal(modules.undefined, 2, JSON.stringify(modules)); // the program's page and its data's
-  assert.equal(modules.true, 2, JSON.stringify(modules));
-  assert.ok(modules.false > 2, JSON.stringify(modules));
+  const files = filesystem({ calls: p.exit_x0().elf() });
+  const vm = await run_calls({ jit_threshold: 64, filesystem: files }, 9_000_000);
+  assert.equal(vm.exports.armless_jit_stat(8), 2); // the program's page and its data's
+  vm.destroy();
 });
 
-test("code that shares an entry of the small jump cache has its own in the large one, unless jit_large_tables is off", async () => {
+test("code 4096 entries of the jump cache apart doesn't share one", async () => {
   const p = new Prog(), [a, b] = [0x100, 0x10120];
   // add x0, x0, #1; ret
   for (const at of [a, b]) p.put(at, new Uint8Array(new Uint32Array([0x91000400, 0xd65f03c0]).buffer));
@@ -771,14 +766,11 @@ test("code that shares an entry of the small jump cache has its own in the large
   p.li(11, 2_000_000);
   p.li(0, 0);
   p.code.push(0xd63f0020, 0xd63f0060, 0xf100056b, 0x54ffffa1); // blr x1; blr x3; subs x11, x11, #1; b.ne back 3
-  const files = filesystem({ calls: p.exit_x0().elf() }), entries = {};
-  for (const jit_large_tables of [undefined, true, false]) {
-    const vm = await run_calls({ jit_large_tables, jit_threshold: 64, filesystem: files }, 4_000_000);
-    entries[jit_large_tables] = vm.exports.armless_jit_stat(2);
-    vm.destroy();
-  }
-  assert.ok(entries.true * 20 < entries.false, `entries into compiled code: ${JSON.stringify(entries)}`);
-  assert.ok(entries.undefined * 20 < entries.false, `entries into compiled code: ${JSON.stringify(entries)}`);
+  const files = filesystem({ calls: p.exit_x0().elf() });
+  const vm = await run_calls({ jit_threshold: 64, filesystem: files }, 4_000_000);
+  // (Sharing one, each call goes through the run loop: 4 million entries into compiled code)
+  assert.ok(vm.exports.armless_jit_stat(2) < 200_000, `${vm.exports.armless_jit_stat(2)} entries into compiled code`);
+  vm.destroy();
 });
 
 /** What the modules compiled while `fn` runs are made of */
@@ -792,39 +784,24 @@ async function compiled_bytes(fn) {
   return seen;
 }
 
-test("compiled code has branch hints, unless jit_hints is off", async () => {
-  for (const jit_hints of [undefined, true, false]) {
-    const seen = await compiled_bytes(async () => (await run_calls({ jit_hints, jit_threshold: 64 })).destroy());
-    assert.ok(seen.length > 0);
-    const hinted = seen.filter((b) => b.includes("metadata.code.branch_hint")).length;
-    assert.equal(hinted, jit_hints === false ? 0 : seen.length, `jit_hints: ${jit_hints}`);
-  }
+test("compiled code has branch hints", async () => {
+  const seen = await compiled_bytes(async () => (await run_calls({ jit_threshold: 64 })).destroy());
+  assert.ok(seen.length > 0);
+  assert.ok(seen.every((b) => b.includes("metadata.code.branch_hint")));
 });
 
-test("compiled code finds the registers in the low memory, unless low_memory is off", async () => {
-  for (const low_memory of [undefined, true, false]) {
-    const seen = await compiled_bytes(async () => (await run_calls({ low_memory, jit_threshold: 64 })).destroy());
-    assert.ok(seen.length > 0);
-    // i32.const 0; i64.load align=3 offset=(LEB128): the offsets below 28 KiB, where the CPUs are
-    let low = 0;
-    for (const b of seen) {
-      for (let i = 0; (i = b.indexOf(Buffer.from([0x41, 0, 0x29, 3]), i)) >= 0; i += 4) {
-        const at = (b[i + 4] & 127) | ((b[i + 5] & 127) << 7);
-        if (b[i + 4] >= 128 && b[i + 5] < 128 && at >= 1024) low++;
-      }
+test("compiled code finds the registers in the low memory", async () => {
+  const seen = await compiled_bytes(async () => (await run_calls({ jit_threshold: 64 })).destroy());
+  assert.ok(seen.length > 0);
+  // i32.const 0; i64.load align=3 offset=(LEB128): the offsets below 28 KiB, where the CPUs are
+  let low = 0;
+  for (const b of seen) {
+    for (let i = 0; (i = b.indexOf(Buffer.from([0x41, 0, 0x29, 3]), i)) >= 0; i += 4) {
+      const at = (b[i + 4] & 127) | ((b[i + 5] & 127) << 7);
+      if (b[i + 4] >= 128 && b[i + 5] < 128 && at >= 1024) low++;
     }
-    assert.equal(low > 0, low_memory !== false, `low_memory: ${low_memory}: ${low}`);
   }
-});
-
-test("compiled code returns to the run loop a quarter as often, unless long_runs is off", async () => {
-  const entries = {};
-  for (const long_runs of [undefined, true, false]) {
-    const vm = await run_calls({ long_runs, jit_threshold: 64 });
-    entries[long_runs] = vm.exports.armless_jit_stat(2);
-    vm.destroy();
-  }
-  for (const on of [undefined, true]) assert.ok(entries[on] * 3 < entries.false, `entries into compiled code: ${JSON.stringify(entries)}`);
+  assert.ok(low > 0);
 });
 
 test("compiled code has vector instructions, unless jit_simd is off", async () => {
@@ -839,7 +816,7 @@ test("compiled code has vector instructions, unless jit_simd is off", async () =
   }
 });
 
-test("a compiled square root and its flags are the interpreter's, with jit_sqrt and without", async () => {
+test("a compiled square root and its flags are the interpreter's", async () => {
   const p = new Prog();
   // Exact ones, before anything was inexact; then inexact, and what is no ordinary number
   const values = [4, 0, -0, 2, 9, 1e-310, 1e300, 0.1, -1, NaN, Infinity, -Infinity, 5e-324, 2.2250738585072014e-308, 3];
@@ -865,7 +842,7 @@ test("a compiled square root and its flags are the interpreter's, with jit_sqrt 
   p.code.push(0xcac08000, 0x92405c00); // eor x0, x0, x0, ror #32; and x0, x0, #0xffffff
   const files = filesystem({ calls: p.exit_x0().elf() }), sqrt = Buffer.from([0xbf, 0x9f]); // f64.reinterpret_i64; f64.sqrt
   const codes = [];
-  for (const o of [{ jit: false }, {}, { jit_sqrt: true }, { jit_sqrt: false }, { jit_simd: false }]) {
+  for (const o of [{ jit: false }, {}, { jit_simd: false }]) {
     const seen = await compiled_bytes(async () => {
       const vm = new Armless({ wasm, memory_mb: 64, autostart: false, jit_threshold: 64, filesystem: files, user: { argv: ["/bin/calls"] }, ...o });
       await vm.ready;
@@ -874,12 +851,12 @@ test("a compiled square root and its flags are the interpreter's, with jit_sqrt 
       codes.push((await stopped).code);
       vm.destroy();
     });
-    assert.equal(seen.some((b) => b.includes(sqrt)), o.jit !== false && o.jit_sqrt !== false, JSON.stringify(o));
+    assert.equal(seen.some((b) => b.includes(sqrt)), o.jit !== false, JSON.stringify(o));
   }
   assert.ok(codes[0] > 0 && codes.every((c) => c === codes[0]), codes.join());
 });
 
-test("compiled code looks pages up in a table of 8192, unless large_tlb is off", async () => {
+test("compiled code looks pages up in a table of 8192", async () => {
   const p = new Prog();
   p.put(0x100, new Uint8Array(8));
   p.arg(1, D(0x100));
@@ -889,11 +866,8 @@ test("compiled code looks pages up in a table of 8192, unless large_tlb is off",
   const files = filesystem({ calls: p.exit_x0().elf() });
   // i32.const (entries - 1); i32.and; i32.const 5; i32.shl
   const lookup = (last) => Buffer.from([0x41, 0xff, last, 0x71, 0x41, 5, 0x74]);
-  for (const large_tlb of [undefined, true, false]) {
-    const seen = await compiled_bytes(async () => (await run_calls({ large_tlb, jit_threshold: 64, filesystem: files }, 7)).destroy());
-    const has = (last) => seen.some((b) => b.includes(lookup(last)));
-    assert.deepEqual([has(0x3f), has(0x1f)], [large_tlb !== false, large_tlb === false], `large_tlb: ${large_tlb}`);
-  }
+  const seen = await compiled_bytes(async () => (await run_calls({ jit_threshold: 64, filesystem: files }, 7)).destroy());
+  assert.ok(seen.some((b) => b.includes(lookup(0x3f))));
 });
 
 /** The rounds of a loop after which it runs compiled (what is compiled is there in a later slice) */

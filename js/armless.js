@@ -62,7 +62,6 @@
   // it let them run, JIT compilations it asked for
   const STAT_RUN_MS = 0, STAT_IDLE_MS = 1, STAT_YIELD_MS = 2, STAT_SLICES = 3, STAT_IDLE_WAITS = 4,
     STAT_EVENTS = 5, STAT_YIELDS = 6, STAT_COMPILES = 7, STAT_WORDS = 8;
-  const SMP_POLICIES = { adaptive: 0, "spin-count": 1 };
   // Bytes buffered towards the guest before a sender waits
   const TCP_BACKLOG = 1 << 20;
 
@@ -419,23 +418,19 @@
     return WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]));
   }
 
-  /** What the options say about compiling, for `jit_table` and `jit_setup`: the page's CPU and each worker's */
+  /**
+   * What the options say about compiling, for `jit_table` and `jit_setup`: the page's CPU and each worker's.
+   * (`jit_refresh` and `jit_compact` are for the tests: both ways are in use, the one that suits the browser and
+   * the RAM.)
+   */
   function jit_settings(o) {
     return {
       on: !!o.jit,
       threshold: o.jit_threshold | 0,
       link: o.jit ? jit_links(o.jit_link) : NO_LINKS,
       refresh: jit_refreshes(o.jit_refresh),
-      merge: o.jit_merge !== false,
-      large_tables: o.jit_large_tables !== false,
-      hints: o.jit_hints !== false,
       compact: o.jit_compact !== false,
       simd: o.jit_simd !== false && has_simd(),
-      sqrt: o.jit_sqrt !== false,
-      smp_stores: o.jit_smp_stores !== false,
-      long_runs: o.long_runs !== false,
-      large_tlb: o.large_tlb !== false,
-      write_filter: o.write_filter !== false,
     };
   }
 
@@ -448,17 +443,9 @@
       imports["armless_jit_" + name] = exports["armless_jit_" + name];
     }
     // (on unless turned off)
-    if (!settings.large_tables) exports.armless_jit_large_tables(0);
-    if (!settings.hints) exports.armless_jit_hints(0);
     if (!settings.compact) exports.armless_jit_compact(0);
     if (!settings.simd) exports.armless_jit_simd(0);
-    if (!settings.sqrt) exports.armless_jit_sqrt(0);
-    if (!settings.smp_stores) exports.armless_jit_smp_stores(0);
-    if (!settings.long_runs) exports.armless_long_runs(0);
-    if (!settings.large_tlb) exports.armless_large_tlb(0);
-    if (!settings.write_filter) exports.armless_write_filter(0);
     exports.armless_jit_link(settings.link);
-    exports.armless_jit_merge(settings.merge ? 1 : 0);
     exports.armless_jit_config(settings.on ? 1 : 0, settings.threshold);
   }
 
@@ -802,7 +789,6 @@
         | (o.free_page_reporting ? DEV_BALLOON : 0);
       let mac = 0;
       if (o.mac) mac = this._copy_in(Uint8Array.from(o.mac.split(":").map((x) => parseInt(x, 16))));
-      if (o.low_memory === false) e.armless_no_low_memory();
       if (e.armless_create(o.memory_mb, this.cpus, flags, mac) !== 0) throw new Error("armless: " + this._error());
       this._jit_imports = { m: this.memory, t: this.table };
       jit_setup(e, this._jit_imports, jit);
@@ -835,7 +821,6 @@
         }
       }
       if (smp) e.armless_smp_host_cores(typeof navigator !== "undefined" && navigator.hardwareConcurrency || 0);
-      if (smp && o.smp_policy != null) this.set_smp_policy(o.smp_policy);
 
       if (o.filesystem) {
         const fsj = o.filesystem.json ?? o.filesystem.basefs;
@@ -960,9 +945,9 @@
 
     /**
      * With several CPUs, what they did and what their waits for one another cost: the CPUs'
-     * instructions, each kind of wait (a TLB invalidation, the guest's WFE, a lock), how waiting
-     * CPUs behave (`policy`) and what was learned (`slow_waits`), and, from the workers, where their
-     * time went and how late their device events reached this thread. null with one CPU.
+     * instructions, each kind of wait (a TLB invalidation, the guest's WFE, a lock), the
+     * waits it learned are slow (`slow_waits`), and, from the workers, where their time went and
+     * how late their device events reached this thread. null with one CPU.
      */
     smp_report() {
       if (this.cpus < 2) return null;
@@ -986,21 +971,6 @@
         workers,
         event_delay: { count: d.count, ms: Math.round(d.ms * 10) / 10, max_ms: Math.round(d.max_ms * 10) / 10 },
       };
-    }
-
-    /**
-     * How waiting CPUs behave: "adaptive" (the default: they spin a little, then give up their
-     * thread now and then, and learn when the host has fewer cores free than it says) or
-     * "spin-count" (as armless 0.12: spin a set number of times, more when the host reports more
-     * cores than CPUs). Returns the policy before. Also the `smp_policy` option.
-     */
-    set_smp_policy(policy) {
-      const e = this.exports;
-      const n = SMP_POLICIES[policy];
-      if (n === undefined) throw new Error(`armless: smp_policy is "adaptive" or "spin-count", not ${JSON.stringify(policy)}`);
-      if (!e.armless_smp_policy || this.cpus < 2) return null;
-      const before = e.armless_smp_policy(n);
-      return Object.keys(SMP_POLICIES).find((k) => SMP_POLICIES[k] === before) ?? null;
     }
 
     /**
@@ -1578,7 +1548,7 @@
           stack_top: stack + STACK_SIZE, tls, ctrl: this._ctrl.buffer, stats: this._stats.buffer,
           time_origin: performance.timeOrigin, table_size: TABLE_SIZE,
           jit: jit_settings(this.options), budget: BUDGET, banks: this._banks || null,
-          user_ms: this.options.user_slice_ms ?? USER_SLICE_MS,
+          user_ms: USER_SLICE_MS,
         });
       }
     }

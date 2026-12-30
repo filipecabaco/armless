@@ -26,11 +26,11 @@ snowglobe uses armless to turn Docker images into static sites that restore a ru
 
 ## Operating Context
 
-Source and releases live at github.com/filipecabaco/armless (remote `origin`). A push to `main` that bumps the version in `Cargo.toml` publishes a release `armless-v<version>` with `armless.js`, `armless.wasm`, `armless-smp.wasm` and `armless-web.tar.gz`. The crate is not on crates.io (`publish = false`); native users depend on it as a git dependency on the tag. License: BSD 2-Clause. Multi-CPU in the browser needs a cross-origin isolated page (COOP/COEP), which GitHub Pages cannot send as headers.
+Source and releases live at github.com/filipecabaco/armless (remote `origin`). A push to `main` that bumps the version in `Cargo.toml` publishes a release `armless-v<version>` with `armless.js`, `armless.wasm`, `armless-smp.wasm` and `armless-web.tar.gz`. The crate is not on crates.io (`publish = false`); native users depend on it as a git dependency on the tag. License: BSD 2-Clause. Multi-CPU in the browser needs a cross-origin isolated page (COOP/COEP headers). armless.dev is served by `site/server.exs`, which sends them.
 
 ## Capabilities and Constraints
 
-Facts live in `Readme.md` and `docs/`. Do not state a number, speed or compatibility claim that is not in them. The landing page boots a live machine: Linux 6.8 (the CI test kernel) from an initramfs with busybox, on 4 CPUs where the page can be cross-origin isolated (a service worker adds the headers GitHub Pages can't send) and on 1 CPU otherwise. The Pages workflow builds the kernel and busybox; `site/demo.exs` takes armless from its latest release and packs the initramfs. No benchmark figures should be quoted without checking `docs/profiling.md`.
+Facts live in `Readme.md` and `docs/`. Do not state a number, speed or compatibility claim that is not in them. The landing page boots a live machine: Linux 6.18 from an initramfs with busybox, on as many CPUs as the device can spare where the page is cross-origin isolated and on 1 CPU otherwise. The Pages workflow builds the kernel and busybox; `site/demo.exs` takes armless from its latest release and packs the initramfs. No benchmark figures should be quoted without checking `docs/profiling.md`.
 
 ## Brand Commitments
 
