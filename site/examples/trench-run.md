@@ -41,7 +41,8 @@ vm.on("console", (bytes) => term.write(bytes));
 term.onData((text) => vm.console_input(text));
 ```
 
-More than one CPU needs a cross-origin isolated page. GitHub Pages can't send those headers, so
-this site's service worker adds them. The page's source is
+More than one CPU needs a cross-origin isolated page, which takes two response headers. This site's
+server sends them. On a host that can't, a service worker can add them:
+[sw.js](https://github.com/filipecabaco/armless/blob/main/site/static/sw.js). The page's source is
 [site/static/machine.js](https://github.com/filipecabaco/armless/blob/main/site/static/machine.js),
 and the guest is [site/guest](https://github.com/filipecabaco/armless/tree/main/site/guest).
