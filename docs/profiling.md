@@ -91,10 +91,10 @@ The report has each phase's median and spread. With `--compare`, a change within
 elixir bench/sites.exs ../snowglobe                   # every site built in ../snowglobe/dist
 elixir bench/sites.exs ../snowglobe --save main
 elixir bench/sites.exs ../snowglobe --compare main    # after a change
-elixir bench/sites.exs ../snowglobe --sites java --profile
+elixir bench/sites.exs ../snowglobe --sites clojure --profile
 ```
 
-This runs [snowglobe](https://github.com/filipecabaco/snowglobe) sites with their own commands, on the native JIT: Python, Java, Elixir, Postgres, Supabase, Node, Rust and shell tools. It reports each site's time, what the JIT compiled, and which
+This runs [snowglobe](https://github.com/filipecabaco/snowglobe) sites with their own commands, on the native JIT: Python, Clojure, Elixir, Postgres, Supabase, Node, Rust and shell tools. It reports each site's time, what the JIT compiled, and which
 instructions still go to the interpreter.
 
 Runs start cold, because snowglobe learns from every run and later ones would be faster by themselves. `--warm` starts them all from the same profile. `--armless DIR` measures another checkout.
