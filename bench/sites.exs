@@ -1,14 +1,14 @@
 #!/usr/bin/env elixir
 # Real workloads: built snowglobe sites (https://github.com/filipecabaco/snowglobe) running their
 # own exercise commands natively, on this armless checkout. Where bench/run.exs measures phases of
-# a synthetic guest, this measures what a visitor's commands cost: Python with Rich, a JVM's
-# jshell, Elixir's iex and its BEAM JIT, PostgreSQL, Node with TypeScript, Rust and shell tools.
+# a synthetic guest, this measures what a visitor's commands cost: Python with Rich, Clojure on
+# a JVM, Elixir's iex and its BEAM JIT, PostgreSQL, Node with TypeScript, Rust and shell tools.
 #
 #   elixir bench/sites.exs ../snowglobe                       # every site in ../snowglobe/dist
-#   elixir bench/sites.exs ../snowglobe --sites java,python --runs 3
+#   elixir bench/sites.exs ../snowglobe --sites clojure,python --runs 3
 #   elixir bench/sites.exs ../snowglobe --save before         # keep as build/bench/sites-before.json
 #   elixir bench/sites.exs ../snowglobe --compare before
-#   elixir bench/sites.exs ../snowglobe --sites java --profile  # samply: interpreted vs compiled
+#   elixir bench/sites.exs ../snowglobe --sites clojure --profile  # samply: interpreted vs compiled
 #   elixir bench/sites.exs ../snowglobe --armless ../armless-main --save main  # another checkout
 #
 # Runs start cold: snowglobe would otherwise prewarm the JIT from the profile its earlier runs
